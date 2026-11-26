@@ -1,7 +1,7 @@
 {
-  "version": "160.0.8165.0",
-  "tag": "chromium/8165",
+  "version": "160.0.8179.0",
+  "tag": "chromium/8179",
   "archive": "pdfium-linux-x64.tgz",
-  "url": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8165/pdfium-linux-x64.tgz",
-  "sha256": "ba7865e16c0271daab75256790be06c26272190afe6e2a70eae0bb39bb99089c"
+  "url": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-linux-x64.tgz",
+  "sha256": "b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b"
 }

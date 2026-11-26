@@ -20,9 +20,9 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
-# （packaging/linux/pdfium.json）と一緒に固定する。0.9.5の最新featureは8125で、本体の8165とは
-# 公開ヘッダーが同一（docs/pdf-support.md）。
-pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_8125"] }
+# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8179とは
+# Cの公開ヘッダーが同一（docs/pdf-support.md）。
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。

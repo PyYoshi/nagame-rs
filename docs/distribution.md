@@ -121,7 +121,9 @@ PDF対応の組み込み後（同日）に、`just dist-test` でPDFの描画テ
 
 2026-11-18の依存更新（Rust 1.100.0、PDFium `chromium/8165`、Ubuntu 24.04のベースイメージのdigest、Cargoの依存）の後にも、`just dist-test`（単体テスト77件）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
 
-`readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
+2026-11-27の依存更新（PDFium `chromium/8179`、`pdfium-render` 0.9.6、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.594.0、Cargoの依存）の後にも、`just dist-test`（単体テスト77件）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
+
+`readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18・2026-11-27の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
 
 AppImageは [Smoke.Containerfile](../packaging/linux/Smoke.Containerfile) のUbuntu 24.04内で確認する。この環境にはシステムのlibheifやプラグインを導入しない。`just dist-check-appimage` は既存の実コーデックテストから8/10bit AVIF/HEICを生成し、AppImageのSHA256、展開・FUSE不要モード、同梱プラグインの構成、Xvfb＋Mesa VulkanでのGUI起動とPNG・AVIF/HEIC・PDF（スクリプトが生成する1ページの合成PDF）、拡張子と中身が違うファイル（中身がPNGの `.avif`、中身がAVIFの `.png`）の読み込み完了を検証する。ピクセル比較・入力操作の回帰テストではなく、配布物の起動とデコードの検証。
 
