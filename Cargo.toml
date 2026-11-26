@@ -27,6 +27,9 @@ pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdf
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
 x11rb = { version = "0.13", default-features = false }
+# Waylandのコンポジターがサーバー側装飾（xdg-decoration）を提供するかを起動時に調べる
+# （src/window_frame.rs）。GPUI 0.2.2と同じ0.31系。
+wayland-client = "0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # src/memory.rsのメモリー逼迫の監視（PSIのpoll）と、glibcのアロケーター設定に使う。

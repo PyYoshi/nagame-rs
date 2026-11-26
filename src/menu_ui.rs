@@ -268,14 +268,17 @@ impl Viewer {
         self.menu_selected = 0;
         self.menu_anchor = position;
     }
-    pub(super) fn menu_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn menu_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let controls = self.title_controls(window, cx);
         div()
             .h(px(HEIGHT))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(TITLE_GAP))
-            .px(px(BAR_PADDING))
+            .pl(px(BAR_PADDING))
+            // ウィンドウの操作ボタンは右端に付ける。
+            .when(controls.is_none(), |bar| bar.pr(px(BAR_PADDING)))
             .bg(rgb(0x20242b))
             .children(Menu::BAR.into_iter().map(|menu| {
                 div()
@@ -296,6 +299,7 @@ impl Viewer {
                         this.command(Command::Menu(menu), window, cx)
                     }))
             }))
+            .children(controls)
             .into_any_element()
     }
     pub(super) fn menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {

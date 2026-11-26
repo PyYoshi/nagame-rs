@@ -178,3 +178,7 @@ PNGの生成・更新後は `just optimize-png` でoxipngによる可逆圧縮�
 Waylandではグローバル位置を取得・指定できないため、サイズと最大化状態を復元する。起動直後に出力情報が未取得の場合は保存サイズを維持し、実際の制約はコンポジターのconfigureに任せる。画面情報がある場合は矩形を画面内へ補正する。X11のGPUI 0.2.2は仮想スクリーン全体を返すため、モニター間の空白領域までは判定しない。
 
 X11ではGPUIへの初期座標指定がWMの自動配置で変更されるため、マップ後に [EWMHの `_NET_MOVERESIZE_WINDOW`](https://specifications.freedesktop.org/wm/latest/ar01s04.html) を送る。GPUI 0.2.2のX11 raw window handleは未実装なので、`x11rb` で `_NET_CLIENT_LIST` と `_NET_WM_PID` から自身のプロセスのウィンドウだけを特定する。配置の最終判断はWMが行う。GPUIが初期最大化を反映しないX11ではマップ後に最大化する。これらはWaylandでは実行しない。
+
+## ウィンドウ装飾
+
+GPUI 0.2.2は `WindowOptions::window_decorations` が未指定ならサーバー側装飾を要求し、コンポジターが [xdg-decoration](https://wayland.app/protocols/xdg-decoration-unstable-v1) を提供しなくても `Decorations::Server` を返し続ける。その場合はタイトルバーも枠も誰も描かない。GNOME（Mutter）のWaylandセッションがこれに当たる。そこで起動時に `wayland-client` で別に接続してレジストリに `zxdg_decoration_manager_v1` があるかを調べ、ない場合だけクライアント側装飾を要求する。`window.window_decorations()` が `Client` の場合だけ、`src/window_frame.rs` がメニューバーの右端に最小化・最大化・閉じるボタン（`window_controls()` が対応を示すもの）を置き、見出しの右の空き部分を移動用の領域にする。押したまま動かしたときに `start_window_move` を呼び、ダブルクリックで最大化を切り替え、右クリックでコンポジターのウィンドウメニューを開く。最大化・全画面・吸着していない辺には、幅5pxのリサイズ用の領域を重ねる。影や透明の余白（`set_client_inset`）は使わず、描画領域の計算を変えない。サーバー側装飾が得られるKDE・X11では何も追加しない。

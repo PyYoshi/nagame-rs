@@ -17,6 +17,7 @@ mod settings_ui;
 #[cfg(feature = "ui-smoke")]
 mod ui_smoke;
 mod viewer_io;
+mod window_frame;
 mod window_state;
 
 use gpui::{prelude::*, *};
@@ -142,6 +143,8 @@ struct Viewer {
     capture_binding: Option<bindings::Shortcut>,
     settings_error: Option<String>,
     window_state: window_state::WindowState,
+    /// クライアント側装飾のタイトル部分を押している間。動かしたらウィンドウの移動を始める。
+    title_drag: bool,
 }
 
 impl Viewer {
@@ -215,6 +218,7 @@ impl Viewer {
             capture_binding: None,
             settings_error,
             window_state,
+            title_drag: false,
         };
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_state.record(
@@ -1322,7 +1326,7 @@ impl Render for Viewer {
                     this.open(path.clone(), cx);
                 }
             }))
-            .child(self.menu_bar(cx))
+            .child(self.menu_bar(window, cx))
             .child(
                 div()
                     .id("viewport")
@@ -1469,6 +1473,7 @@ impl Render for Viewer {
                     )
                 },
             )
+            .when_some(self.resize_edges(window), |root, edges| root.child(edges))
     }
 }
 
@@ -1534,6 +1539,7 @@ fn main() {
         let result = cx.open_window(
             WindowOptions {
                 app_id: Some("nagame".into()),
+                window_decorations: window_frame::requested_decorations(cx),
                 window_bounds: Some(if window_state.maximized {
                     WindowBounds::Maximized(bounds)
                 } else {

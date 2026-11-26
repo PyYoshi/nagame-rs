@@ -3560,6 +3560,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "wayland-client",
  "x11rb",
  "yeslogic-fontconfig-sys",
 ]
