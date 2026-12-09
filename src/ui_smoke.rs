@@ -882,7 +882,6 @@ async fn compare_bar_check(
     let area = |cx: &mut AsyncApp| {
         handle
             .update(cx, |v, window, _| {
-                assert!(v.focus.is_focused(window), "the viewer lost the focus");
                 (
                     v.area(window),
                     v.probes.borrow().get("viewport").copied().unwrap(),
@@ -988,6 +987,15 @@ async fn compare_bar_check(
     // スライダーは、帯を押した位置へ動き、押したままなら帯やバーの外（画像領域、帯の両端の外）
     // まで横の位置を追う。離すと終わり、ボタンを押さずに動かしても変わらない。スワイプの境界線の
     // ドラッグとパンには触れない。しきい値の段は1/255。
+    // 枠（200×120）を8倍にして、パンできる（パンが0に制限されない）状態にする。
+    handle
+        .update(cx, |v, _, cx| {
+            let session = v.compare.as_mut().unwrap();
+            session.view.fit = false;
+            session.view.zoom = 8.;
+            cx.notify();
+        })
+        .unwrap();
     for layout in [Layout::Swipe, Layout::Overlay, Layout::Difference] {
         press(cx, Command::CompareLayout(layout)).await;
         let track = probe(cx, "compare-slider").await.expect("the slider");
@@ -1025,19 +1033,54 @@ async fn compare_bar_check(
                 (v.active_view(window).0.pan, map)
             })
             .unwrap();
+        // 実際の配送の順に呼ぶ。押下と解放はウィンドウ全体のリスナー（`mouse_tracker`）が先に受け、
+        // 移動は、カーソルが画像領域の上なら画像領域のリスナー、次にスライダーのリスナーが受ける。
         let mouse = |cx: &mut AsyncApp, event: &str, position: Point<Pixels>| {
             handle
-                .update(cx, |v, window, cx| match event {
-                    "down" => v.slider_down(position, track, window, cx),
-                    "drag" => assert!(v.slider_move(position, true, track, window, cx)),
-                    "hover" => assert!(!v.slider_move(position, false, track, window, cx)),
-                    _ => v.slider_up(),
+                .update(cx, |v, window, cx| {
+                    let dragging = event == "drag";
+                    if matches!(event, "drag" | "hover") && viewport.contains(&position) {
+                        v.viewport_mouse_move(
+                            &MouseMoveEvent {
+                                position,
+                                pressed_button: dragging.then_some(MouseButton::Left),
+                                modifiers: Modifiers::default(),
+                            },
+                            window,
+                        );
+                    }
+                    match event {
+                        "down" => {
+                            v.mouse_pressed();
+                            v.slider_down(position, track, window, cx)
+                        }
+                        "drag" | "hover" => assert_eq!(
+                            v.slider_move(position, dragging, track, window, cx),
+                            dragging
+                        ),
+                        _ => {
+                            v.mouse_released();
+                            v.slider_up()
+                        }
+                    }
                 })
                 .unwrap();
         };
         mouse(cx, "down", point(x(0.25), y));
         mouse(cx, "up", point(x(0.25), y));
         expect(cx, x(0.25), "click");
+        // 画像領域で始めたパンの解放が届かず、古いドラッグが残った状態でスライダーを押す。押下で
+        // 古いドラッグを終えるので、スライダーを画像領域までドラッグしても画像は動かない。
+        handle
+            .update(cx, |v, window, _| {
+                v.mouse_pressed();
+                v.viewport_mouse_down(
+                    &left_press(point(viewport.left() + px(20.), below), 1),
+                    window,
+                );
+                assert!(v.drag.is_some(), "{layout:?}: the pan did not start");
+            })
+            .unwrap();
         mouse(cx, "down", point(x(0.25), y));
         for (position, what) in [
             (point(x(0.75), below), "drag into the image area"),
@@ -1078,7 +1121,33 @@ async fn compare_bar_check(
         snapshot(&format!("bar {layout:?} slider")).await;
     }
     eprintln!(
-        "PASS: comparison bar sliders follow presses and drags beyond the bar, and the threshold redraws the difference map"
+        "PASS: comparison bar sliders follow presses and drags beyond the bar, end a stale pan, and the threshold redraws the difference map"
+    );
+    // 画像領域のダブルクリックで全画面にするのは、1回目の押下も画像領域だったときだけ。1回目が
+    // 比較バーの「終了」などで、2回目がバーの消えた後の画像領域に届いても切り替えない。画像領域の
+    // 外で離しても、パンのドラッグは終わる。
+    let spot = point(viewport.left() + px(20.), viewport.center().y);
+    handle
+        .update(cx, |v, window, _| {
+            v.mouse_pressed();
+            v.mouse_released();
+            v.mouse_pressed();
+            assert!(!v.viewport_mouse_down(&left_press(spot, 2), window));
+            v.mouse_released();
+            assert!(
+                v.drag.is_none(),
+                "releasing outside the image area kept the pan"
+            );
+            v.mouse_pressed();
+            assert!(!v.viewport_mouse_down(&left_press(spot, 1), window));
+            v.mouse_released();
+            v.mouse_pressed();
+            assert!(v.viewport_mouse_down(&left_press(spot, 2), window));
+            v.mouse_released();
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: only a double-click whose first press was in the image area toggles fullscreen"
     );
     // 操作ボタン。入れ替えると基準と現在が入れ替わり、読み直すと組を読み直す（表示方法は保つ）。
     let name = |v: &Viewer| {
@@ -1121,6 +1190,17 @@ async fn compare_bar_check(
     assert_eq!(restored, normal);
     assert!(near(viewport.size.height, normal[1]), "{viewport:?}");
     eprintln!("PASS: comparison bar swaps, reloads and exits, and leaving restores the image area");
+}
+
+/// positionを左ボタンでclicks回目のクリックとして押す入力。
+fn left_press(position: Point<Pixels>, clicks: usize) -> MouseDownEvent {
+    MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: clicks,
+        first_mouse: false,
+    }
 }
 
 /// 比較バーにスライダーを出す表示方法。

@@ -145,7 +145,7 @@ PDFiumは補助プロセス（同じ実行ファイルを `--pdf-helper` で起�
 - 描画: `compare_content` は全メンバーの表示用リサイズを準備し、画像を退役させることがあるため、`render` の退役の処理より前に呼ぶ。比較中は通常側の `resampling` を無効にする。全メンバーを共有の `Viewport`（枠は幅・高さの最大値）で左上に揃え、位置と寸法を物理画素へ丸める。`img` は `ObjectFit::Fill` でIDを付けない。スワイプは現在を全面に描き、原点0のラッパーで基準を切り抜く（2枚の位置を同じ値にして丸めを揃える）。補間の上限は `Budget::resample / (メンバー数 + 1)`（差分マップの拡大の分を含む）。差分マップは表示寸法と `Field` の寸法の小さい方で背景で作り（縮小は最大値）、`Field` より大きく表示するときは専用の `resample::State` で最近傍で拡大する。差分マップ以外の表示方法では、その拡大結果を手放す。
 - 逼迫: 段階2で `Session::reduce` が全メンバーの補間結果と差分マップの拡大を捨てる。
 - 入力: `Viewer::key` は情報画面の後に `compare_key`（Tab・Shift+Tab・Esc）を処理し、`command` は先頭で `compare_command` に振り分ける。比較中は `reversed_manga_controls` が偽になる（左右は調整値の増減）。
-- 比較バー: 比較中だけメニューバーの下に `compare_bar` を置き、`Viewer::area` はその高さ（`compare_ui::BAR_HEIGHT`）を引く。倍率・パン・ペイン・スワイプの境界は `area` から求めるので、通常の表示の値は変わらない。ボタンは `command`（`CompareLayout`・`CompareShow`・`CompareSwap`・`Reload`・`Compare`）を通す。スライダーは `canvas` のヒットボックスの上の押下で始め、ウィンドウ全体のマウスのリスナーで帯の外まで追い（`slider_down`・`slider_move`・`slider_up`）、値は `Command::CompareSlide` で変える。ドラッグの状態は `Session.slider_drag` で、スワイプの境界線の `split_drag` と分ける。しきい値の凡例は `diff::COLOUR_STOPS` から描き、色表を二重に持たない。
+- 比較バー: 比較中だけメニューバーの下に `compare_bar` を置き、`Viewer::area` はその高さ（`compare_ui::BAR_HEIGHT`）を引く。倍率・パン・ペイン・スワイプの境界は `area` から求めるので、通常の表示の値は変わらない。ボタンは `command`（`CompareLayout`・`CompareShow`・`CompareSwap`・`Reload`・`Compare`）を通す。スライダーは `canvas` のヒットボックスの上の押下で始め、ウィンドウ全体のマウスのリスナーで帯の外まで追い（`slider_down`・`slider_move`・`slider_up`）、値は `Command::CompareSlide` で変える。ドラッグの状態は `Session.slider_drag` で、スワイプの境界線の `split_drag` と分け、スライダーの押下でパンと境界のドラッグを終える。しきい値の凡例は `diff::COLOUR_STOPS` から描き、色表を二重に持たない。
 
 ### テクスチャの退役
 
@@ -165,7 +165,7 @@ PDFを開くとアルバムはそのページ列になり（`document`、`direct
 
 `Viewport` はフィット、倍率、パンを保持し、`clamp` で画像が画面外へ消えないよう制限する。見開きの前進は `Loaded.pages` 枚単位で進み、後退は `decoder::dimensions` による直前画像の寸法も使う。横長単独設定、読む方向、左右キーの反転を混同しない。
 
-キーボードは `Viewer::key` が設定画面、メニュー、情報画面、比較中の固定キー（`compare_key`）の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。通常の表示にはツールバーを持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。比較モード中だけ、メニューバーの下に比較バーを出す（[比較モード](#比較モード)）。
+キーボードは `Viewer::key` が設定画面、メニュー、情報画面、比較中の固定キー（`compare_key`）の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。画像領域の要素はカーソルがその上にあるときだけマウスの解放と移動を受け取るため、ウィンドウ全体の押下と解放は `Viewer::mouse_tracker` がカーソルの位置によらず受け、パンと境界のドラッグを画像領域の外で離しても終える。画像領域のダブルクリックで全画面にするのは、1回目の押下も画像領域だったときに限る（比較バーの「終了」やメニューの項目の2回目の押下が、消えた後の画像領域に届くため）。通常の表示にはツールバーを持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。比較モード中だけ、メニューバーの下に比較バーを出す（[比較モード](#比較モード)）。
 
 ## 設定と外部出力
 
