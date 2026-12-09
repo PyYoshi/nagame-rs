@@ -3,12 +3,18 @@
 //! 測らずに終了コード1で終わる。
 #[path = "../decoder.rs"]
 mod decoder;
+#[path = "../heap.rs"]
+mod heap;
 // ベンチマークはデコーダーのエラー文を共有するが、UI向けの翻訳ヘルパーは使わない。
 #[allow(dead_code)]
 #[path = "../i18n.rs"]
 mod i18n;
 #[path = "../icon.rs"]
 mod icon;
+
+// 本体と同じく、JPEG XLの復号が確保する量に上限を付ける。
+#[global_allocator]
+static HEAP: heap::Capped = heap::Capped;
 
 fn main() {
     for path in std::env::args_os().skip(1) {

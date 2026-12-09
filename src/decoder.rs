@@ -1,8 +1,8 @@
 //! ファイルを復号し、向きと回転を反映したBGRAフレームへ変換する。
 //! GIFは `GifFrames` で1フレームずつ取り出し、アニメーションの逐次再生に使う。
-//! ICNSと、ICOのPNGの要素は `icon` が選んだ1枚を復号する。
+//! ICNSと、ICOのPNGの要素は `icon` が選んだ1枚を復号する。JPEG XLはjxlクレート（jxl-rs）で復号する。
 
-use crate::{i18n::tr, icon};
+use crate::{heap, i18n::tr, icon};
 use image::{AnimationDecoder, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::{
     fs::File,
@@ -16,6 +16,11 @@ pub const MAX_SIDE: u32 = 16384;
 /// JPEG 2000の復号が使う作業メモリーの、展開後のRGBAに対する倍率。hayro-jpeg2000 0.6.0で
 /// 4096×4096の画像を復号すると、最大メモリー使用量が展開後の約11倍になる。
 const JP2_WORK: u64 = 12;
+
+/// JPEG XLの復号1回が確保してよい量（出力の画像を含む）の、展開上限に対する倍率。通常の
+/// 画像は展開後の1.1〜4.2倍を確保する（jxl 0.8.0での実測。写真は2.4倍まで）。参照フレームを
+/// 何枚も持つファイルは、展開後の10倍以上を確保しようとして、この上限で止まる。
+const JXL_HEAP: u64 = 3;
 
 /// 呼び出し側が上限を決めない場合（性能計測・テスト）の展開上限。1辺16,384ピクセルのRGBA。
 pub const DEFAULT_LIMIT: u64 = 16384 * 16384 * 4;
@@ -31,6 +36,8 @@ enum Kind {
     Heif(&'static str),
     /// `icon` が選んだ1枚を復号する。
     Icns,
+    /// jxlクレートで復号する。
+    Jxl,
     /// imageクレートで復号する。Noneは中身から判定できず、拡張子による形式を使う。
     Image(Option<ImageFormat>),
 }
@@ -48,10 +55,17 @@ fn sniff(path: &Path) -> Result<Kind, String> {
     if head.starts_with(icon::ICNS) {
         return Ok(Kind::Icns);
     }
+    if matches!(
+        jxl::api::check_signature(&head),
+        jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container
+    ) {
+        return Ok(Kind::Jxl);
+    }
     if let Ok(format) = image::guess_format(&head) {
         return Ok(Kind::Image(Some(format)));
     }
     Ok(match extension(path).as_str() {
+        "jxl" => Kind::Jxl,
         "avif" => Kind::Heif("AVIF"),
         "heic" => Kind::Heif("HEIC"),
         "heif" | "hif" => Kind::Heif("HEIF"),
@@ -117,6 +131,7 @@ pub fn format_name(path: &Path) -> Result<String, String> {
     Ok(match sniff(path)? {
         Kind::Heif(name) => name.into(),
         Kind::Icns => "ICNS".into(),
+        Kind::Jxl => "JPEG XL".into(),
         Kind::Image(Some(format)) => match format {
             ImageFormat::Png => "PNG".into(),
             ImageFormat::Jpeg => "JPEG".into(),
@@ -230,6 +245,10 @@ pub fn decode_limited(
             let bytes = read_icns(path, limit)?;
             let pixels = icon_pixels(icon::icns(&bytes)?, limit)?;
             return finish(vec![Frame::new(pixels)], turns);
+        }
+        Kind::Jxl => {
+            let cap = limit.saturating_mul(JXL_HEAP);
+            return finish(vec![Frame::new(decode_jxl(path, limit, cap)?)], turns);
         }
         Kind::Image(format) => format,
     };
@@ -383,6 +402,11 @@ pub fn dimensions(path: &Path) -> Result<[u32; 2], String> {
             let icon = icon::icns(&bytes)?;
             return Ok([icon.width, icon.height]);
         }
+        Kind::Jxl => {
+            return with_jxl(DEFAULT_LIMIT.saturating_mul(JXL_HEAP), |_| {
+                Ok(jxl_reader(path, DEFAULT_LIMIT)?.2)
+            });
+        }
         Kind::Image(format) => format,
     };
     let reader = image_reader(path, format, DEFAULT_LIMIT)?;
@@ -437,6 +461,133 @@ fn decode_heif(path: &Path, limit: u64) -> Result<image::RgbaImage, String> {
         destination.copy_from_slice(&source[..w as usize * 4]);
     }
     Ok(pixels)
+}
+
+/// JPEG XLのデコーダーへ渡す並列実行。呼ばれるたびに仕事の数だけスレッドを起こし、どの
+/// スレッドの確保も同じ `Meter` で数える。スレッドを起こせなかった仕事は、呼び出した
+/// スレッドで行う。
+struct Threads<'a>(usize, &'a heap::Meter);
+impl jxl::api::JxlParallelRunner for Threads<'_> {
+    fn run(
+        &mut self,
+        num: usize,
+        fun: &jxl::api::JxlParallelRunnerFun<'_>,
+    ) -> jxl::error::Result<()> {
+        let meter = self.1;
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..num)
+                .map(|i| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || meter.scope(|| fun(i)))
+                        .map_err(|_| i)
+                })
+                .collect();
+            let first = if num > 0 { fun(0) } else { Ok(()) };
+            others.into_iter().fold(first, |result, other| {
+                result.and(match other {
+                    Ok(other) => other
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(i) => fun(i),
+                })
+            })
+        })
+    }
+    fn num_threads(&self) -> usize {
+        self.0
+    }
+}
+
+/// JPEG XLの処理を、確保する量の上限（`cap` バイト）つきで行う。デコーダーのパニックは、
+/// 読み込みのスレッドを止めないよう、エラーとして返す。
+fn with_jxl<T>(
+    cap: u64,
+    work: impl FnOnce(&heap::Meter) -> Result<T, String>,
+) -> Result<T, String> {
+    let meter = heap::Meter::new(cap);
+    let work = std::panic::AssertUnwindSafe(|| work(&meter));
+    let result = meter.scope(|| std::panic::catch_unwind(work));
+    if meter.refused() {
+        let limit = cap / (1024 * 1024);
+        return Err(tr!("jxl-memory-limit", limit = limit));
+    }
+    result.map_err(|_| tr!("jxl-data-corrupt"))?
+}
+
+/// jxlクレートのエラーを文言にする。`sample_limit` で止まった場合は、展開上限のエラーにする。
+fn jxl_error(error: jxl::error::Error, limit: u64) -> String {
+    match error {
+        jxl::error::Error::ImageSizeTooLarge(..) => limit_error(limit),
+        error => error.to_string(),
+    }
+}
+
+/// JPEG XLを開いてヘッダーまで読み、デコーダー、入力、向きを反映した幅と高さを返す。
+/// 展開後が `limit` に収まる画像のサンプル数（色3つと追加チャンネル。Level 5では4つまで）は
+/// `limit` の7/4以下。デコーダーは幅を16以上として数えるので、細長い画像のサンプル数と
+/// 比べて大きいほうを上限にする。それを超える画像と、キャンバスよりずっと大きいフレームは、
+/// ヘッダーを読んだ時点でデコーダーが断る。
+fn jxl_reader(
+    path: &Path,
+    limit: u64,
+) -> Result<(jxl::api::JxlDecoder, BufReader<File>, [u32; 2]), String> {
+    let mut options = jxl::api::JxlDecoderOptions::default();
+    options.alpha_mode = jxl::api::AlphaMode::Unpremultiplied;
+    let samples = limit.saturating_mul(2).max(u64::from(MAX_SIDE) * 16 * 8);
+    options.sample_limit = Some(usize::try_from(samples).unwrap_or(usize::MAX));
+    let mut decoder = jxl::api::JxlDecoder::new(options);
+    let mut input = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    match decoder.process(&mut input, None, None) {
+        Ok(jxl::api::Event::BasicInfo) => {}
+        Ok(_) => return Err(tr!("jxl-incomplete")),
+        Err(error) => return Err(jxl_error(error, limit)),
+    }
+    let (width, height) = decoder.basic_info().ok_or(tr!("jxl-incomplete"))?.size;
+    match (u32::try_from(width), u32::try_from(height)) {
+        (Ok(width), Ok(height)) => Ok((decoder, input, [width, height])),
+        _ => Err(tr!("image-too-large")),
+    }
+}
+
+/// JPEG XLの最初のフレームを、8bitのRGBA（乗算していないアルファ）へ復号する。展開後は
+/// `limit` まで、復号中に確保する量（出力を含む）は `cap` まで。
+fn decode_jxl(path: &Path, limit: u64, cap: u64) -> Result<image::RgbaImage, String> {
+    use jxl::api::{Event, JxlOutputBuffer, JxlPixelFormat};
+    with_jxl(cap, |meter| {
+        let (mut decoder, mut input, [width, height]) = jxl_reader(path, limit)?;
+        check_size(width, height)?;
+        if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) * 4 > limit
+        {
+            return Err(limit_error(limit));
+        }
+        let extra = decoder
+            .basic_info()
+            .map_or(0, |info| info.extra_channels.len());
+        decoder
+            .set_pixel_format(JxlPixelFormat::rgba8(extra))
+            .map_err(|e| e.to_string())?;
+        // 出力も数える。確保の失敗をエラーにするため、`RgbaImage::new` は使わない。
+        let (row, rows) = (width as usize * 4, height as usize);
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(row * rows)
+            .map_err(|e| e.to_string())?;
+        pixels.resize(row * rows, 0);
+        let mut output = [JxlOutputBuffer::new(&mut pixels, rows, row)];
+        let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+        let mut runner = Threads(threads, meter);
+        loop {
+            match decoder
+                .process(&mut input, Some(&mut output), Some(&mut runner))
+                .map_err(|error| jxl_error(error, limit))?
+            {
+                Event::FrameHeader => {}
+                Event::FrameComplete { .. } => break,
+                _ => return Err(tr!("jxl-incomplete")),
+            }
+        }
+        image::RgbaImage::from_raw(width, height, pixels).ok_or(tr!("image-size-invalid"))
+    })
 }
 
 #[cfg(test)]
@@ -846,6 +997,202 @@ mod icon_tests {
         assert_eq!(alpha("alpha.ico", 32), [30, 255, 10, 20]);
         // 24bitはアルファを持たないので、マスクで透明にする。
         assert_eq!(alpha("mask.ico", 24), [255, 255, 0, 0]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod jxl_tests {
+    use super::*;
+
+    /// tools/make_jxl_fixtures.py が作る合成画像。
+    macro_rules! fixture {
+        ($folder:expr, $name:literal) => {{
+            let path = $folder.join($name);
+            std::fs::write(
+                &path,
+                include_bytes!(concat!("../tests/fixtures/jxl/", $name)),
+            )
+            .unwrap();
+            path
+        }};
+    }
+
+    fn bgra(decoded: &Decoded, x: u32, y: u32) -> [u8; 4] {
+        decoded.frames[0].buffer().get_pixel(x, y).0
+    }
+
+    #[test]
+    fn jxl_decodes_colour_alpha_orientation_and_the_first_frame() {
+        let folder = std::env::temp_dir().join(format!("nagame-jxl-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // コンテナーなしの可逆。上の行が赤・緑・青、下の行が白・黒・灰。
+        let grid = fixture!(folder, "grid.jxl");
+        let decoded = decode(&grid, 0).unwrap();
+        assert_eq!(decoded.dimensions, [3., 2.]);
+        assert_eq!(decoded.frames.len(), 1);
+        for (x, y, colour) in [
+            (0, 0, [0, 0, 255, 255]),
+            (1, 0, [0, 255, 0, 255]),
+            (2, 0, [255, 0, 0, 255]),
+            (0, 1, [255, 255, 255, 255]),
+            (1, 1, [0, 0, 0, 255]),
+            (2, 1, [128, 128, 128, 255]),
+        ] {
+            assert_eq!(bgra(&decoded, x, y), colour, "({x}, {y})");
+        }
+        assert_eq!(dimensions(&grid).unwrap(), [3, 2]);
+        assert_eq!(format_name(&grid).unwrap(), "JPEG XL");
+        assert!(!is_gif(&grid));
+        // コンテナーに入った画像。アルファは乗算せずに返す。
+        let alpha = fixture!(folder, "alpha.jxl");
+        let decoded = decode(&alpha, 0).unwrap();
+        assert_eq!(decoded.dimensions, [2., 1.]);
+        assert_eq!(bgra(&decoded, 0, 0), [0, 0, 255, 64]);
+        assert_eq!(bgra(&decoded, 1, 0), [255, 0, 0, 255]);
+        assert_eq!(format_name(&alpha).unwrap(), "JPEG XL");
+        // 非可逆（XYB）。左半分が赤、右半分が青。
+        let decoded = decode(&fixture!(folder, "lossy.jxl"), 0).unwrap();
+        assert_eq!(decoded.dimensions, [32., 16.]);
+        let (left, right) = (bgra(&decoded, 4, 8), bgra(&decoded, 27, 8));
+        assert!(left[2] > 215 && left[0] < 40 && left[3] == 255, "{left:?}");
+        assert!(
+            right[0] > 215 && right[2] < 40 && right[3] == 255,
+            "{right:?}"
+        );
+        // ヘッダーの向き（時計回りに90°）を反映する。利用者の回転はその上に重ねる。
+        let turned = fixture!(folder, "turned.jxl");
+        let decoded = decode(&turned, 0).unwrap();
+        assert_eq!(decoded.dimensions, [2., 3.]);
+        assert_eq!(dimensions(&turned).unwrap(), [2, 3]);
+        for (x, y, colour) in [
+            (1, 0, [0, 0, 255, 255]),
+            (1, 1, [0, 255, 0, 255]),
+            (1, 2, [255, 0, 0, 255]),
+            (0, 0, [255, 255, 255, 255]),
+            (0, 2, [128, 128, 128, 255]),
+        ] {
+            assert_eq!(bgra(&decoded, x, y), colour, "({x}, {y})");
+        }
+        let decoded = decode(&turned, 3).unwrap();
+        assert_eq!(decoded.dimensions, [3., 2.]);
+        assert_eq!(bgra(&decoded, 0, 0), [0, 0, 255, 255]);
+        // アニメーションは最初のフレーム（赤）だけを静止画として返す。
+        let animated = fixture!(folder, "animated.jxl");
+        let decoded = decode(&animated, 0).unwrap();
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(bgra(&decoded, 1, 1), [0, 0, 255, 255]);
+        assert!(!is_gif(&animated));
+        // 16bitのグレースケールは8bitのRGBAにする。
+        let decoded = decode(&fixture!(folder, "grey16.jxl"), 0).unwrap();
+        assert_eq!(bgra(&decoded, 0, 0), [64, 64, 64, 255]);
+        assert_eq!(bgra(&decoded, 1, 0), [255, 255, 255, 255]);
+        // 拡張子が別の形式でも、中身からJPEG XLとして読む。
+        let renamed = folder.join("jxl.png");
+        std::fs::copy(&grid, &renamed).unwrap();
+        assert_eq!(decode(&renamed, 0).unwrap().dimensions, [3., 2.]);
+        assert_eq!(dimensions(&renamed).unwrap(), [3, 2]);
+        assert_eq!(format_name(&renamed).unwrap(), "JPEG XL");
+        // 途中で切れたファイルと、拡張子だけがJPEG XLのファイルはエラーにする。
+        let bytes = std::fs::read(&grid).unwrap();
+        let cut = folder.join("cut.jxl");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(decode(&cut, 0).is_err());
+        let other = folder.join("other.jxl");
+        std::fs::write(&other, b"not an image").unwrap();
+        assert!(decode(&other, 0).is_err());
+        assert!(dimensions(&other).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn jxl_work_turns_panics_into_errors_and_counts_every_thread() {
+        use jxl::api::JxlParallelRunner;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// 8バイト境界の8 MiBを、失敗をエラーにして確保する。
+        fn reserve() -> jxl::error::Result<()> {
+            Ok(Vec::<u64>::new().try_reserve_exact(1024 * 1024)?)
+        }
+        // デコーダーのパニックはエラーにし、抜けた後は確保を数えない。
+        let failed = with_jxl(1, |_| -> Result<(), String> { panic!("decoder") });
+        assert_eq!(failed.err(), Some(tr!("jxl-data-corrupt")));
+        reserve().unwrap();
+        // 並列実行は、すべての仕事を1回ずつ行い、エラーを呼び出し元へ返す。
+        let meter = heap::Meter::new(u64::MAX);
+        let done: Vec<_> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+        let count = |i: usize| {
+            done[i].fetch_add(1, Ordering::Relaxed);
+            if i == 5 {
+                return Err(jxl::error::Error::IccTooLarge);
+            }
+            Ok(())
+        };
+        assert!(Threads(4, &meter).run(5, &count).is_ok());
+        assert!(Threads(4, &meter).run(8, &count).is_err());
+        let done: Vec<_> = done
+            .iter()
+            .map(|done| done.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(done, [2, 2, 2, 2, 2, 1, 1, 1]);
+        // 起こしたスレッドの確保も同じ上限で数え、そこでのパニックもエラーにする。
+        let run = |cap, work: fn() -> jxl::error::Result<()>| {
+            with_jxl(cap, |meter| {
+                let result = Threads(2, meter).run(2, &|i| if i == 1 { work() } else { Ok(()) });
+                result.map_err(|error| error.to_string())
+            })
+        };
+        assert_eq!(run(u64::MAX, reserve), Ok(()));
+        assert_eq!(
+            run(1024 * 1024, reserve).err(),
+            Some(tr!("jxl-memory-limit", limit = 1))
+        );
+        assert_eq!(
+            run(u64::MAX, || panic!("task")).err(),
+            Some(tr!("jxl-data-corrupt"))
+        );
+    }
+
+    #[test]
+    fn jxl_limits_the_output_and_the_memory_of_the_decoder() {
+        let folder = std::env::temp_dir().join(format!("nagame-jxl-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        const MIB: u64 = 1024 * 1024;
+        let memory_error = |cap: u64| tr!("jxl-memory-limit", limit = cap);
+        // どちらも1024×1024（展開後は4 MiB）の同じ絵で、どちらも2 KiBに満たない。
+        let flat = fixture!(folder, "flat.jxl");
+        let layers = fixture!(folder, "layers.jxl");
+        let limit = 4 * MIB;
+        let decoded = decode_limited(&flat, 0, limit, true, || false).unwrap();
+        assert_eq!(decoded.dimensions, [1024., 1024.]);
+        assert_eq!(bgra(&decoded, 1023, 1023), [160, 80, 40, 255]);
+        // 展開後の大きさが上限を超える画像は、復号を始めない。ずっと大きい画像は、デコーダーが
+        // ヘッダーを読んだ時点で断る（`sample_limit`）。どちらも展開上限のエラーにする。
+        for limit in [limit - 1, MIB] {
+            let over = decode_limited(&flat, 0, limit, true, || false);
+            assert_eq!(over.err(), Some(limit_error(limit)));
+        }
+        // 参照フレームを4枚残すファイルは、復号中に展開後の何倍も確保する。上限が大きければ
+        // 読めるが、展開後の大きさと同じ上限では、確保が止まってエラーになる。
+        let decoded = decode(&layers, 0).unwrap();
+        assert_eq!(bgra(&decoded, 1023, 1023), [160, 80, 40, 255]);
+        let heavy = decode_limited(&layers, 0, limit, true, || false);
+        assert_eq!(heavy.err(), Some(memory_error(4 * JXL_HEAP)));
+        assert_eq!(dimensions(&layers).unwrap(), [1024, 1024]);
+        // 非可逆の4096×4096（展開後は64 MiB）は、1枚のフレームでも、失敗させる対象の確保
+        // （1 MiB以上・8バイト境界）をする。確保してよい量が展開後と同じなら止まり、展開上限が
+        // 展開後ちょうどのとき（その `JXL_HEAP` 倍まで確保できる）は読める。
+        let large = fixture!(folder, "large.jxl");
+        let limit = 64 * MIB;
+        let tight = decode_jxl(&large, limit, limit);
+        assert_eq!(tight.err(), Some(memory_error(64)));
+        let decoded = decode_limited(&large, 0, limit, true, || false).unwrap();
+        assert_eq!(decoded.dimensions, [4096., 4096.]);
+        for (value, expected) in bgra(&decoded, 4095, 4095)
+            .into_iter()
+            .zip([160, 80, 40, 255])
+        {
+            assert!(value.abs_diff(expected) <= 3, "{value} {expected}");
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

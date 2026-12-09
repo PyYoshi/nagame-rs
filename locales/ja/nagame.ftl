@@ -269,6 +269,10 @@ icon-data-corrupt = アイコンの画像データが壊れています
 
 image-too-large = 画像が大きすぎます
 
+jxl-incomplete = JPEG XLのデータが途中で終わっています
+jxl-memory-limit = JPEG XLの復号に必要なメモリーが上限（{ $limit } MiB）を超えています
+jxl-data-corrupt = JPEG XLのデータが壊れています
+
 save-extension = 保存形式を拡張子で指定してください（PNG/JPEG/GIF/BMP/WebP/TIFF/ICO）
 
 save-unsupported = この保存形式には対応していません
@@ -277,7 +281,7 @@ save-path-invalid = 保存先が不正です
 
 clipboard-input-failed = クリップボード入力を開けません
 
-supported-formats = 対応形式: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / AVIF / HEIF / HEIC / PDF
+supported-formats = 対応形式: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / JPEG XL / AVIF / HEIF / HEIC / PDF
 
 parent-missing = 親フォルダがありません
 

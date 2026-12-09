@@ -7,6 +7,7 @@ mod compare;
 mod compare_ui;
 mod decoder;
 mod diff;
+mod heap;
 mod i18n;
 mod icon;
 mod memory;
@@ -1931,6 +1932,10 @@ impl Render for Viewer {
             .when_some(self.resize_edges(window), |root, edges| root.child(edges))
     }
 }
+
+/// JPEG XLの復号が確保する量に上限を付ける（`heap::Meter`）。ほかの確保はそのまま通す。
+#[global_allocator]
+static HEAP: heap::Capped = heap::Capped;
 
 fn main() {
     // PDFの補助プロセスとして起動された場合は、GPUIを初期化せずにその処理だけを行う。
