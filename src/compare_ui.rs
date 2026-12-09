@@ -105,6 +105,11 @@ impl Viewer {
                 self.compare_layout = layout;
             }
             Command::Reload => self.reload_compare(cx),
+            // 組を読み直して差し替える。表示方法・倍率・調整値は `Session::inherit` で引き継ぐ。
+            Command::CompareSwap => {
+                let pair = session.pair.clone().swapped();
+                self.start_compare(pair, cx);
+            }
             Command::Compare => self.leave_compare(cx),
             // 別の画像へ移る操作は、比較を終えてから通常どおり行う。
             Command::First

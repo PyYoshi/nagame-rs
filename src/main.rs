@@ -84,6 +84,8 @@ enum Command {
     /// 比較モードに入る（比較中なら出る）。
     Compare,
     CompareLayout(compare::Layout),
+    /// 比較中の基準と現在を入れ替える。
+    CompareSwap,
 }
 
 /// UI状態の所有者。ワーカーの結果はtick等で世代を照合してから反映する。
@@ -1153,6 +1155,8 @@ impl Viewer {
             }
             Command::Compare => self.detect_compare(cx),
             Command::CompareLayout(layout) => self.compare_layout = layout,
+            // 比較中だけ働く（`compare_command`）。
+            Command::CompareSwap => {}
         }
         cx.notify();
     }

@@ -265,7 +265,6 @@ impl Pair {
     }
 
     /// 基準と現在を入れ替える。
-    #[cfg_attr(not(test), expect(dead_code, reason = "基準と現在の入れ替えで使う"))]
     pub fn swapped(self) -> Self {
         Self {
             baseline: self.current,

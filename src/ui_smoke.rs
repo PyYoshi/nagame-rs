@@ -642,14 +642,15 @@ async fn compare_check(
 }
 
 /// 比較モードの起動経路。合成した組を、現在・基準・差分画像の順に相対パスの起動引数で渡して
-/// 始める（作業ディレクトリーは組のフォルダ）。引数・Escと、設定 `compare_on_open` が
-/// 開く操作でだけ働くこと（前後移動・F5では比較に入らない）を確かめる。
+/// 始める（作業ディレクトリーは組のフォルダ）。引数・Esc・右クリックメニュー・入れ替えと、
+/// 設定 `compare_on_open` が開く操作でだけ働くこと（前後移動・F5では比較に入らない）を確かめる。
 /// 引数の組は相対パス、検出した組と一覧は正規化したパスになるので、ファイル名で比べる。
 async fn compare_launch_check(
     handle: WindowHandle<Viewer>,
     cx: &mut AsyncApp,
     executor: &BackgroundExecutor,
 ) {
+    use crate::compare::Layout;
     use std::path::{Path, PathBuf};
     let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
     // 組の基準・現在・差分画像のファイル名と、差分画素数。
@@ -735,6 +736,58 @@ async fn compare_launch_check(
     key(handle, cx, "escape");
     leaves(cx, "the baseline", "shot-expected.png").await;
     eprintln!("PASS: three launch arguments compare by their names and Escape shows the baseline");
+    // 右クリックメニューは、比較中は表示方法で始まり「比較を終了」で終わる。
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison again", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    let context_menu = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |v, _, cx| {
+                v.open_context_menu([200., 200.]);
+                cx.notify();
+            })
+            .unwrap();
+    };
+    context_menu(cx);
+    key(handle, cx, "enter");
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.active_menu.is_none());
+            assert_eq!(v.compare.as_ref().unwrap().layout, Layout::Toggle);
+        })
+        .unwrap();
+    // 入れ替えると、基準と現在のパスが入れ替わり、差分画素数・表示方法は変わらない。
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::CompareSwap, window, cx)
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the swapped pair", |v| {
+        v.compare.is_some() && pair_of(v).0 == "shot-actual.png"
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-actual.png",
+                    "shot-expected.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert_eq!(name(&session.members[0].path), "shot-actual.png");
+            assert_eq!(session.layout, Layout::Toggle);
+        })
+        .unwrap();
+    context_menu(cx);
+    key(handle, cx, "up");
+    key(handle, cx, "enter");
+    leaves(cx, "the normal view from the menu", "shot-expected.png").await;
+    eprintln!("PASS: comparison context menu and swapping the baseline and the current image");
     // 設定が無効（既定）なら、1件を開いても比較に入らない。
     let open = |cx: &mut AsyncApp, path: PathBuf| {
         handle

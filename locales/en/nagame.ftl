@@ -395,6 +395,8 @@ compare-layout-side-by-side = Side by side
 compare-layout-swipe = Swipe
 compare-layout-overlay = Overlay
 compare-layout-difference = Difference map
+compare-swap = Swap baseline and current
+compare-leave = Stop comparing
 
 compare-loading = Loading the images to compare…
 # File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).

@@ -390,6 +390,8 @@ compare-layout-side-by-side = 並べる
 compare-layout-swipe = スワイプ
 compare-layout-overlay = 重ねる
 compare-layout-difference = 差分マップ
+compare-swap = 基準と現在を入れ替え
+compare-leave = 比較を終了
 
 compare-loading = 比較する画像を読み込み中…
 # 相方が見つからないときのファイル選択。compare-choose は決定ボタン（ダイアログの題は固定）。
