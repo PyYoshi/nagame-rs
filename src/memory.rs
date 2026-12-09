@@ -231,6 +231,8 @@ pub enum Holder {
 #[derive(Default)]
 pub struct Ledger {
     entries: Mutex<HashMap<ImageId, (u64, u8)>>,
+    /// Viewerが画像以外に保持する量（比較モードの不一致度など）。
+    other: AtomicU64,
 }
 impl Ledger {
     /// holderが保持する画像の集合を置き換える。
@@ -253,9 +255,19 @@ impl Ledger {
             .get(&id)
             .is_some_and(|(_, holders)| holders & holder as u8 != 0)
     }
-    /// 保持中の画像の合計。
+    /// Viewerが画像以外に保持する量を置き換える。
+    pub fn set_other(&self, bytes: u64) {
+        self.other.store(bytes, Ordering::Relaxed);
+    }
+    /// 保持中の画像と、画像以外の保持量の合計。
     pub fn held(&self) -> u64 {
-        self.entries.lock().unwrap().values().map(|(b, _)| b).sum()
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(b, _)| b)
+            .sum::<u64>()
+            + self.other.load(Ordering::Relaxed)
     }
     /// holderが保持していない画像の合計。
     #[cfg(test)]
@@ -263,19 +275,25 @@ impl Ledger {
         self.outside_except(holder, &std::collections::HashSet::new())
     }
     /// holderが保持していない画像のうち、exceptを除いた合計。キャッシュの容量計算に使う。
+    /// 画像以外の保持量はViewerのものなので、キャッシュから見て外側に数える。
     pub fn outside_except(
         &self,
         holder: Holder,
         except: &std::collections::HashSet<ImageId>,
     ) -> u64 {
         let bit = holder as u8;
+        let other = match holder {
+            Holder::Cache => self.other.load(Ordering::Relaxed),
+            Holder::Viewer => 0,
+        };
         self.entries
             .lock()
             .unwrap()
             .iter()
             .filter(|(id, (_, holders))| holders & bit == 0 && !except.contains(id))
             .map(|(_, (b, _))| b)
-            .sum()
+            .sum::<u64>()
+            + other
     }
 }
 
@@ -538,5 +556,23 @@ mod tests {
         ledger.replace(Holder::Cache, []);
         assert_eq!(ledger.held(), 25);
         assert_eq!(ledger.outside(Holder::Cache), 25);
+    }
+
+    #[test]
+    fn ledger_counts_other_data_as_held_outside_the_cache() {
+        let ledger = Ledger::default();
+        ledger.replace(Holder::Cache, [(ImageId(1), 10)]);
+        ledger.replace(Holder::Viewer, [(ImageId(2), 20)]);
+        ledger.set_other(7);
+        assert_eq!(ledger.held(), 37);
+        // キャッシュの容量からは引き、Viewerの外側（キャッシュだけが持つ量）には含めない。
+        assert_eq!(ledger.outside(Holder::Cache), 27);
+        assert_eq!(ledger.outside(Holder::Viewer), 10);
+        // 置き換えであり、加算ではない。
+        ledger.set_other(3);
+        assert_eq!(ledger.held(), 33);
+        ledger.set_other(0);
+        assert_eq!(ledger.held(), 30);
+        assert_eq!(ledger.outside(Holder::Cache), 20);
     }
 }

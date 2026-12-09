@@ -382,3 +382,33 @@ pdf-information = File: { $path }
     Pages displayed: { $pages }
 
     Export saves the page rendered at this resolution, including rotation and two-page spreads.
+
+compare-images = Compare images
+compare-baseline = Baseline
+compare-current = Current
+compare-diff-image = Diff image
+compare-layout-toggle = Toggle
+
+compare-loading = Loading the images to compare…
+compare-not-found = No matching image to compare was found
+compare-pdf = PDF files cannot be compared
+compare-unsupported = This format cannot be compared: { $filename }
+compare-too-large = The images to compare are too large (needs { $required } MiB, limit { $limit } MiB)
+compare-load-error = Could not load { $filename }: { $error }
+compare-unavailable = Not available while comparing
+
+# Status bar. compare-status is followed by items that each start with four spaces.
+# The number of differing pixels arrives as a grouped string, so the plural is selected by count.
+compare-status = { $view ->
+        [fit] Compare: { $layout }    { $width } × { $height }    { $percent }% · Fit
+       *[normal] Compare: { $layout }    { $width } × { $height }    { $percent }%
+    }
+compare-status-shown = { "    " }Showing: { $role }
+compare-status-identical = { "    " }No differences
+compare-status-differing = { $count ->
+        [one] { "    " }{ $differing } differing pixel ({ $ratio }%)
+       *[other] { "    " }{ $differing } differing pixels ({ $ratio }%)
+    }
+compare-status-sizes = { "    " }Sizes differ (baseline { $baseline_width } × { $baseline_height }, current { $current_width } × { $current_height })
+compare-status-files = { "    " }Baseline: { $baseline }    Current: { $current }
+compare-status-files-diff = { "    " }Baseline: { $baseline }    Current: { $current }    Diff image: { $diff }

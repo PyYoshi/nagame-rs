@@ -209,6 +209,31 @@ pub struct ImageStatus<'a> {
     pub slideshow: bool,
 }
 
+/// ステータスバーに出す、比較モードの状態。
+pub struct CompareStatus<'a> {
+    /// 表示方法の名前。
+    pub layout: &'a str,
+    /// 全メンバーを収める枠の寸法。
+    pub frame: [f32; 2],
+    pub percent: f32,
+    pub fit: bool,
+    pub adjustment: CompareAdjustment<'a>,
+    /// 基準と現在で違う画素の数と、枠の画素数。
+    pub differing: u64,
+    pub total: u64,
+    /// 基準と現在の寸法が違う場合の、それぞれの寸法。
+    pub sizes: Option<[[u32; 2]; 2]>,
+    pub baseline: &'a str,
+    pub current: &'a str,
+    pub diff: Option<&'a str>,
+}
+
+/// 前へ・次への操作で変わる、表示方法ごとの調整値。
+pub enum CompareAdjustment<'a> {
+    /// 切り替えで見せている役割の名前。
+    Shown(&'a str),
+}
+
 pub fn settings_read_error(error: &str) -> String {
     tr!("settings-read-error", error = error)
 }
@@ -292,6 +317,66 @@ pub fn image_status(status: ImageStatus<'_>) -> String {
         filename = status.filename
     )
 }
+
+/// 違う画素の割合（%）。違う画素があるのに0.00と表示しない。
+fn differing_ratio(differing: u64, total: u64) -> String {
+    let percent = differing as f64 / total.max(1) as f64 * 100.;
+    if differing > 0 && percent < 0.005 {
+        "<0.01".to_owned()
+    } else {
+        format!("{percent:.2}")
+    }
+}
+
+pub fn compare_status(status: CompareStatus<'_>) -> String {
+    let mut text = tr!(
+        "compare-status",
+        view = if status.fit { "fit" } else { "normal" },
+        layout = status.layout,
+        width = status.frame[0],
+        height = status.frame[1],
+        percent = format!("{:.0}", status.percent)
+    );
+    match status.adjustment {
+        CompareAdjustment::Shown(role) => {
+            text.push_str(&tr!("compare-status-shown", role = role));
+        }
+    }
+    text.push_str(&if status.differing == 0 {
+        tr!("compare-status-identical")
+    } else {
+        tr!(
+            "compare-status-differing",
+            count = status.differing,
+            differing = grouped(status.differing),
+            ratio = differing_ratio(status.differing, status.total)
+        )
+    });
+    if let Some([baseline, current]) = status.sizes {
+        text.push_str(&tr!(
+            "compare-status-sizes",
+            baseline_width = baseline[0],
+            baseline_height = baseline[1],
+            current_width = current[0],
+            current_height = current[1]
+        ));
+    }
+    text.push_str(&match status.diff {
+        Some(diff) => tr!(
+            "compare-status-files-diff",
+            baseline = status.baseline,
+            current = status.current,
+            diff = diff
+        ),
+        None => tr!(
+            "compare-status-files",
+            baseline = status.baseline,
+            current = status.current
+        ),
+    });
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +496,11 @@ mod tests {
                 "width",
                 "height",
                 "page",
+                "required",
+                "baseline_width",
+                "baseline_height",
+                "current_width",
+                "current_height",
             ] {
                 args.set(key, 2);
             }
@@ -430,10 +520,18 @@ mod tests {
                 "size",
                 "file_size",
                 "key",
+                "layout",
+                "role",
+                "differing",
+                "ratio",
+                "baseline",
+                "current",
+                "diff",
             ] {
                 args.set(key, "test {literal}");
             }
             args.set("mode", "normal");
+            args.set("view", "normal");
             args.set("kind", "image");
             for entry in syntax.body {
                 if let fluent_syntax::ast::Entry::Message(message) = entry {
@@ -452,6 +550,8 @@ mod tests {
                 include_str!("main.rs"),
                 include_str!("animation.rs"),
                 include_str!("bindings.rs"),
+                include_str!("compare.rs"),
+                include_str!("compare_ui.rs"),
                 include_str!("decoder.rs"),
                 include_str!("menu_ui.rs"),
                 include_str!("model.rs"),
@@ -605,5 +705,50 @@ mod tests {
         assert!(message.contains("1.0 KB") && message.contains("1024"));
         let detail = "a {filename} cannot be opened";
         assert!(without_isolates(&error_status(detail)).ends_with(detail));
+    }
+
+    #[test]
+    fn compare_status_lists_the_layout_statistics_and_files() {
+        let status = |differing, sizes, diff| {
+            without_isolates(&compare_status(CompareStatus {
+                layout: "LAYOUT",
+                frame: [1280., 720.],
+                percent: 49.6,
+                fit: true,
+                adjustment: CompareAdjustment::Shown("ROLE"),
+                differing,
+                total: 1280 * 720,
+                sizes,
+                baseline: "a {diff}.png",
+                current: "b.png",
+                diff,
+            }))
+        };
+        let identical = status(0, None, None);
+        for part in [
+            "LAYOUT",
+            "1280 × 720",
+            "50%",
+            "ROLE",
+            "a {diff}.png",
+            "b.png",
+        ] {
+            assert!(identical.contains(part), "{part}: {identical}");
+        }
+        // 差分の画素数は桁を区切り、割合を添える。寸法が違う組と差分画像は、ある場合だけ出す。
+        assert!(!identical.contains("d.png") && !identical.contains("800"));
+        let differing = status(12_345, Some([[1280, 720], [1280, 800]]), Some("d.png"));
+        for part in ["12,345", "1.34%", "1280 × 800", "d.png"] {
+            assert!(differing.contains(part), "{part}: {differing}");
+        }
+        assert_ne!(
+            identical.replace("ROLE", ""),
+            status(1, None, None).replace("ROLE", "")
+        );
+        // 1画素だけの差を0.00%にしない。
+        assert_eq!(differing_ratio(1, 1280 * 720), "<0.01");
+        assert_eq!(differing_ratio(0, 1280 * 720), "0.00");
+        assert_eq!(differing_ratio(50, 100), "50.00");
+        assert_eq!(differing_ratio(0, 0), "0.00");
     }
 }

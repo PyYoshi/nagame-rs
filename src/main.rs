@@ -3,16 +3,9 @@
 
 mod animation;
 mod bindings;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "比較モードの組み込みまで未使用")
-)]
 mod compare;
+mod compare_ui;
 mod decoder;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "比較モードの組み込みまで未使用")
-)]
 mod diff;
 mod i18n;
 mod memory;
@@ -36,7 +29,11 @@ use model::{Album, Viewport};
 use settings::{BoundaryAction, Settings};
 use std::{
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -84,6 +81,9 @@ enum Command {
     Manga,
     SkipPrevious,
     SkipNext,
+    /// 比較モードに入る（比較中なら出る）。
+    Compare,
+    CompareLayout(compare::Layout),
 }
 
 /// UI状態の所有者。ワーカーの結果はtick等で世代を照合してから反映する。
@@ -155,6 +155,14 @@ struct Viewer {
     window_state: window_state::WindowState,
     /// クライアント側装飾のタイトル部分を押している間。動かしたらウィンドウの移動を始める。
     title_drag: bool,
+    /// 比較モードの状態。Someの間は通常側の画像を持たない。
+    compare: Option<compare::Session>,
+    /// 比較の組の検出・読み込みの世代。背景の処理も参照し、変わったら中止して結果を捨てる。
+    compare_generation: Arc<AtomicU64>,
+    /// 最後に使った比較の表示方法。次に比較へ入るときに使う。
+    compare_layout: compare::Layout,
+    /// 比較を出た後、通常側の画像をまだ読み直していない。
+    compare_left: bool,
 }
 
 impl Viewer {
@@ -229,6 +237,10 @@ impl Viewer {
             settings_error,
             window_state,
             title_drag: false,
+            compare: None,
+            compare_generation: Arc::default(),
+            compare_layout: compare::Layout::default(),
+            compare_left: false,
         };
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_state.record(
@@ -297,6 +309,18 @@ impl Viewer {
         }
     }
 
+    /// 倍率・パンの操作対象（比較中は組で共有する表示）と、その画像の寸法・描く領域。
+    fn active_view(&mut self, window: &Window) -> (&mut Viewport, [f32; 2], [f32; 2]) {
+        let area = Self::area(window);
+        match &mut self.compare {
+            Some(session) => {
+                let (frame, pane) = (session.frame(), session.pane(area));
+                (&mut session.view, frame, pane)
+            }
+            None => (&mut self.view, self.dimensions, area),
+        }
+    }
+
     /// 表示のために保持している画像と容量。チャンクは先頭画像と重複し得る。
     fn live_images(&self) -> impl Iterator<Item = (ImageId, u64)> + '_ {
         self.image
@@ -313,6 +337,7 @@ impl Viewer {
                     .ready_images()
                     .map(|image| (image.id, memory::image_bytes(image))),
             )
+            .chain(self.compare.iter().flat_map(compare::Session::images))
     }
 
     /// 台帳を更新し、キャッシュに予算の再計算を求める。
@@ -320,6 +345,11 @@ impl Viewer {
         self.live_dirty = false;
         let images: Vec<_> = self.live_images().collect();
         self.ledger.replace(memory::Holder::Viewer, images);
+        self.ledger.set_other(
+            self.compare
+                .as_ref()
+                .map_or(0, compare::Session::other_bytes),
+        );
         // 画面に残る画像を台帳へ反映してから、キャッシュを削る（例えば逐次デコードへ
         // 移ったばかりのGIFは、先頭と現在のチャンクだけを持つ）。
         self.requests
@@ -350,6 +380,9 @@ impl Viewer {
             }
             if self.pressure_level >= 2 {
                 self.resampling.disable(true, &mut self.retired);
+                if let Some(session) = &mut self.compare {
+                    session.reduce(&mut self.retired);
+                }
             }
             // PDFの補助プロセスは、段階1で開いている文書を閉じ、段階2で停止して内部の
             // メモリーを返す（次の要求で起動し直す）。
@@ -385,6 +418,7 @@ impl Viewer {
     }
 
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.close_compare();
         let settings = self.settings.clone();
         self.resolve_album(
             move || {
@@ -429,6 +463,10 @@ impl Viewer {
                     }
                     Err(error) => {
                         this.loading = false;
+                        // 比較を出てからの移動が失敗した場合は、元の画像を表示し直す。
+                        if this.compare_left {
+                            this.load(false, cx);
+                        }
                         this.error = Some(error);
                         this.slide = false;
                         cx.notify();
@@ -441,6 +479,13 @@ impl Viewer {
     }
 
     fn load(&mut self, reset: bool, cx: &mut Context<Self>) {
+        // 比較中は通常側の画像を読まない（設定の保存が、並べ替えの後にここを呼ぶ）。
+        if self.compare.is_some() {
+            self.loading = false;
+            cx.notify();
+            return;
+        }
+        self.compare_left = false;
         let Some(entry) = self.album.current().cloned() else {
             self.clear_image();
             self.generation += 1;
@@ -492,8 +537,148 @@ impl Viewer {
         cx.notify();
     }
 
+    /// 比較の世代を進める。進行中の検出・読み込みは中止され、結果は捨てられる。
+    fn next_compare_generation(&mut self) -> u64 {
+        self.compare_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// 開いている画像と組になる画像を命名規則から探し、見つかれば比較に入る。
+    fn detect_compare(&mut self, cx: &mut Context<Self>) {
+        if self.album.document {
+            self.notice = Some(tr!("compare-pdf"));
+            return;
+        }
+        // 読み込み中は始めない（ステータスバーは読み込み中の表示を優先する）。
+        if self.loading {
+            return;
+        }
+        let Some(path) = self.album.current_path().map(PathBuf::from) else {
+            self.notice = Some(tr!("no-open-image"));
+            return;
+        };
+        let compare_generation = self.next_compare_generation();
+        let generation = self.generation;
+        let task = cx
+            .background_executor()
+            .spawn(async move { compare::detect(&path, &compare::files) });
+        cx.spawn(async move |viewer, cx| {
+            let pair = task.await;
+            let _ = viewer.update(cx, |this, cx| {
+                if this.compare_generation.load(Ordering::Relaxed) != compare_generation
+                    || this.generation != generation
+                {
+                    return;
+                }
+                match pair {
+                    Some(pair) => this.start_compare(pair, cx),
+                    None => {
+                        this.notice = Some(tr!("compare-not-found"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 組を背景で読み、準備ができてから比較の表示へ切り替える。失敗した場合は通知だけを
+    /// 出し、今の表示を残す。比較中に呼ぶと、同じ表示方法・倍率のまま組を差し替える。
+    fn start_compare(&mut self, pair: compare::Pair, cx: &mut Context<Self>) {
+        let compare_generation = self.next_compare_generation();
+        let generation = self.generation;
+        let active = self.compare_generation.clone();
+        let budget = self.budget;
+        self.notice = Some(tr!("compare-loading"));
+        let task = cx.background_executor().spawn(async move {
+            let loaded = compare::load(&pair, budget, || {
+                active.load(Ordering::Relaxed) != compare_generation
+            });
+            (pair, loaded)
+        });
+        cx.spawn(async move |viewer, cx| {
+            let (pair, loaded) = task.await;
+            let _ = viewer.update(cx, |this, cx| {
+                // 待つ間に別の比較を始めた・比較を出た・通常側で別の画像へ移った場合は捨てる。
+                // 比較中は設定の保存でも通常側の世代が進むので、比較の世代だけを見る。
+                if this.compare_generation.load(Ordering::Relaxed) != compare_generation
+                    || (this.compare.is_none() && this.generation != generation)
+                {
+                    return;
+                }
+                match loaded {
+                    Ok(loaded) => this.show_compare(pair, loaded),
+                    Err(error) => this.notice = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 読み込んだ組を表示する。比較に入るときは、ここで通常側の画像と要求を手放す。
+    fn show_compare(&mut self, pair: compare::Pair, loaded: compare::Loaded) {
+        let view = Viewport {
+            fit: self.settings.fit_on_open,
+            fit_upscale: self.settings.fit_upscale,
+            ..Viewport::default()
+        };
+        let mut session = compare::Session::new(pair, loaded, self.compare_layout, view);
+        if let Some(previous) = self.compare.take() {
+            session.inherit(&previous);
+            previous.retire(&mut self.retired);
+        } else {
+            self.slide = false;
+            self.boundary = None;
+            self.drag = None;
+            self.info_visible = false;
+            self.clear_image();
+            self.generation += 1;
+            self.requests.cancel(self.generation);
+            self.loading = false;
+            self.error = None;
+        }
+        self.notice = None;
+        self.compare = Some(session);
+        self.live_dirty = true;
+    }
+
+    /// 比較中の組を読み直す（VRTを再実行した後の確認）。
+    fn reload_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(pair) = self.compare.as_ref().map(|session| session.pair.clone()) {
+            self.start_compare(pair, cx);
+        }
+    }
+
+    /// 比較を終える。通常側の画像は読み直さない（呼び出し側が次の画像を読む）。
+    fn close_compare(&mut self) {
+        self.next_compare_generation();
+        let Some(session) = self.compare.take() else {
+            return;
+        };
+        let held = session.images().map(|(_, bytes)| bytes).sum::<u64>() + session.other_bytes();
+        session.retire(&mut self.retired);
+        self.compare_left = true;
+        self.live_dirty = true;
+        if held >= 32 * memory::MIB {
+            self.release_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    /// 比較を終えて、元の画像の通常表示へ戻る。
+    fn leave_compare(&mut self, cx: &mut Context<Self>) {
+        self.close_compare();
+        self.load(false, cx);
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.resampling.tick(&mut self.retired) {
+            self.live_dirty = true;
+            cx.notify();
+        }
+        if let Some(session) = &mut self.compare
+            && session.tick(&mut self.retired)
+        {
             self.live_dirty = true;
             cx.notify();
         }
@@ -628,6 +813,10 @@ impl Viewer {
         window.focus(&self.focus);
         if !matches!(command, Command::Menu(_)) {
             self.active_menu = None;
+        }
+        if self.compare_command(command, cx) {
+            cx.notify();
+            return;
         }
         match command {
             Command::Menu(menu) => {
@@ -824,21 +1013,23 @@ impl Viewer {
                 } else {
                     0.8
                 };
-                self.view
-                    .zoom_by(factor, self.dimensions, Self::area(window));
+                let (view, dimensions, area) = self.active_view(window);
+                view.zoom_by(factor, dimensions, area);
             }
             Command::Fit => {
-                self.view = Viewport {
+                let fit_upscale = self.fit_upscale();
+                *self.active_view(window).0 = Viewport {
                     fit: true,
-                    fit_upscale: self.fit_upscale(),
+                    fit_upscale,
                     ..Viewport::default()
                 }
             }
             Command::Actual => {
-                self.view = Viewport {
+                let fit_upscale = self.fit_upscale();
+                *self.active_view(window).0 = Viewport {
                     fit: false,
                     zoom: 1.,
-                    fit_upscale: self.fit_upscale(),
+                    fit_upscale,
                     pan: [0.; 2],
                 }
             }
@@ -876,6 +1067,8 @@ impl Viewer {
                     self.open(path, cx);
                 }
             }
+            Command::Compare => self.detect_compare(cx),
+            Command::CompareLayout(layout) => self.compare_layout = layout,
         }
         cx.notify();
     }
@@ -899,6 +1092,9 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
+        if self.compare_key(event, window, cx) {
+            return;
+        }
         if let Some(action) = self
             .settings
             .shortcuts
@@ -913,7 +1109,7 @@ impl Viewer {
             && (matches!(key, "pageup" | "pagedown" | "home" | "end")
                 || (mods.shift && matches!(key, "left" | "right" | "up" | "down")))
         {
-            let area = Self::area(window);
+            let area = self.active_view(window).2;
             let axis = if matches!(key, "left" | "right")
                 || (mods.shift && matches!(key, "pageup" | "pagedown" | "home" | "end"))
             {
@@ -929,8 +1125,9 @@ impl Viewer {
                 "left" | "up" => 32.,
                 _ => -32.,
             };
-            self.view.pan[axis] += offset;
-            self.view.clamp(self.dimensions, area);
+            let (view, dimensions, area) = self.active_view(window);
+            view.pan[axis] += offset;
+            view.clamp(dimensions, area);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -997,11 +1194,16 @@ impl Viewer {
             SaveAs => Command::SaveAs,
             CopyImage => Command::CopyImage,
             CopyPath => Command::CopyPath,
+            Compare => Command::Compare,
         }
     }
 
+    /// 漫画モードで左右のキーを入れ替えるか。比較中の左右は調整値の増減なので入れ替えない。
     fn reversed_manga_controls(&self) -> bool {
-        self.settings.manga && self.settings.right_to_left && self.settings.manga_reverse_controls
+        self.settings.manga
+            && self.settings.right_to_left
+            && self.settings.manga_reverse_controls
+            && self.compare.is_none()
     }
 
     fn initial_view(&self) -> Viewport {
@@ -1013,7 +1215,7 @@ impl Viewer {
     }
 
     /// フィットで元の大きさより拡大するか。文字・図形を含むPDFのページは固有の画素寸法が
-    /// ないため、設定によらず画面に合わせる（表示解像度で描き直す）。
+    /// ないため、設定によらず画面に合わせる（表示解像度で描き直す）。比較中はPDFを持たない。
     fn fit_upscale(&self) -> bool {
         self.settings.fit_upscale || self.pdf.as_ref().is_some_and(|pdf| pdf.vector)
     }
@@ -1183,6 +1385,11 @@ impl Render for Viewer {
         } else {
             None
         };
+        // 比較中は通常側の画像を持たない。比較の内容は全メンバーの補間を準備する。
+        let compared = self.compare_content(area, device_scale);
+        if compared.is_some() {
+            self.resampling.disable(false, &mut self.retired);
+        }
         // フレームを決めてから退役させる。prepare・disableも画像を退役させることがある。
         if !self.retired.is_empty() {
             // GPUIはアトラスへの転送を送る前に、描画を何度か実行することがある。ここで
@@ -1218,12 +1425,13 @@ impl Render for Viewer {
                 (!self.album.directory.as_os_str().is_empty())
                     .then(|| self.album.directory.display().to_string())
             });
+        let title = match &self.compare {
+            Some(session) => Some(session.title()),
+            None => filename.clone(),
+        };
         window.set_window_title(&format!(
             "{}Nagame",
-            filename
-                .as_ref()
-                .map(|n| format!("{n} — "))
-                .unwrap_or_default()
+            title.map(|n| format!("{n} — ")).unwrap_or_default()
         ));
         let mut status = if self.loading {
             tr!("loading")
@@ -1233,6 +1441,8 @@ impl Render for Viewer {
             i18n::settings_error_status(error)
         } else if let Some(notice) = &self.notice {
             notice.clone()
+        } else if let Some(status) = self.compare_status(area) {
+            status
         } else if self.image.is_some() {
             let page_range = if self.pages > 1 {
                 format!("{}–{}", self.album.index + 1, self.album.index + self.pages)
@@ -1252,14 +1462,24 @@ impl Render for Viewer {
             tr!("status-open-hint")
         };
 
-        if self.resampling.fallback {
+        let (fallback, resampling_error, pending) = match &self.compare {
+            Some(session) => session.resampling(),
+            None => (
+                self.resampling.fallback,
+                self.resampling.error.as_ref(),
+                self.resampling.pending(),
+            ),
+        };
+        if fallback {
             status.push_str(&tr!("resampling-fallback"));
-        } else if let Some(error) = &self.resampling.error {
+        } else if let Some(error) = resampling_error {
             status.push_str(&i18n::resampling_error(error));
-        } else if self.resampling.pending() {
+        } else if pending {
             status.push_str(&tr!("resampling-pending"));
         }
-        let content = if let Some((image, frame)) = display_image {
+        let content = if let Some(content) = compared {
+            content
+        } else if let Some((image, frame)) = display_image {
             let w = target[0] as f32 / device_scale;
             let h = target[1] as f32 / device_scale;
             let left =
@@ -1348,7 +1568,8 @@ impl Render for Viewer {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, _| {
                             window.focus(&this.focus);
-                            this.drag = Some((event.position, this.view.pan));
+                            let pan = this.active_view(window).0.pan;
+                            this.drag = Some((event.position, pan));
                             if event.click_count == 2 {
                                 window.toggle_fullscreen();
                             }
@@ -1376,11 +1597,12 @@ impl Render for Viewer {
                             return;
                         }
                         if let Some((origin, pan)) = this.drag {
-                            this.view.pan = [
+                            let (view, dimensions, area) = this.active_view(window);
+                            view.pan = [
                                 pan[0] + f32::from(event.position.x - origin.x),
                                 pan[1] + f32::from(event.position.y - origin.y),
                             ];
-                            this.view.clamp(this.dimensions, Self::area(window));
+                            view.clamp(dimensions, area);
                             cx.notify();
                         }
                     }))
@@ -1394,11 +1616,8 @@ impl Render for Viewer {
                             return;
                         }
                         if event.modifiers.control != this.settings.wheel_zoom {
-                            this.view.zoom_by(
-                                if delta > 0. { 1.1 } else { 1. / 1.1 },
-                                this.dimensions,
-                                Self::area(window),
-                            );
+                            let (view, dimensions, area) = this.active_view(window);
+                            view.zoom_by(if delta > 0. { 1.1 } else { 1. / 1.1 }, dimensions, area);
                             cx.notify();
                         } else if this.last_scroll.elapsed() > Duration::from_millis(140) {
                             this.last_scroll = Instant::now();

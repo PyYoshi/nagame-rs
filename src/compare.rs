@@ -1,8 +1,13 @@
-//! 画像比較モードの組（基準・現在・差分画像）と、命名規則からの相方の検出。
-//! 検出はファイルの一覧だけを見て、画像を開かない。設計と規則の出所はdocs/compare.mdを参照。
+//! 画像比較モードの組（基準・現在・差分画像）、命名規則からの相方の検出、組の読み込み、
+//! 比較中の状態（`Session`）。検出はファイルの一覧だけを見て、画像を開かない。
+//! 設計と規則の出所はdocs/compare.mdを参照。
 
-use crate::model::supported;
+use crate::i18n::tr;
+use crate::model::{Viewport, supported};
+use crate::{decoder, diff, memory, pdf, resample};
+use gpui::{ImageId, RenderImage};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 組の中での画像の役割。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +18,16 @@ pub enum Role {
     Current,
     /// VRTツールが出力した差分画像。
     Diff,
+}
+
+impl Role {
+    pub fn label(self) -> String {
+        match self {
+            Self::Baseline => tr!("compare-baseline"),
+            Self::Current => tr!("compare-current"),
+            Self::Diff => tr!("compare-diff-image"),
+        }
+    }
 }
 
 /// 役割を表す語。先頭ほど優先する。Playwrightは `-expected` `-actual` `-diff` `-previous`、
@@ -216,6 +231,10 @@ impl Pair {
     /// 利用者が指定した2〜3個のパスを組にする。名前から役割が重複なく分かればそれに従い、
     /// 分からなければ指定の順（基準・現在・差分画像）にする。ドロップの順はファイル
     /// マネージャーが決めるので、名前を優先する。対応形式でないパスを含むならNone。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "起動引数とドロップからの比較で使う")
+    )]
     pub fn from_paths(paths: &[PathBuf]) -> Option<Self> {
         if !(2..=3).contains(&paths.len()) || !paths.iter().all(|path| supported(path)) {
             return None;
@@ -249,12 +268,264 @@ impl Pair {
     }
 
     /// 基準と現在を入れ替える。
+    #[cfg_attr(not(test), expect(dead_code, reason = "基準と現在の入れ替えで使う"))]
     pub fn swapped(self) -> Self {
         Self {
             baseline: self.current,
             current: self.baseline,
             diff: self.diff,
         }
+    }
+}
+
+/// 比較の表示方法。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// 1枚ずつ切り替えて見せる。
+    #[default]
+    Toggle,
+}
+
+impl Layout {
+    /// Tabで切り替える順。
+    pub const ALL: &'static [Self] = &[Self::Toggle];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Toggle => tr!("compare-layout-toggle"),
+        }
+    }
+
+    /// 次（directionが負なら前）の表示方法。端では反対の端へ回る。
+    pub fn next(self, direction: isize) -> Self {
+        let count = Self::ALL.len() as isize;
+        let index = Self::ALL.iter().position(|l| *l == self).unwrap_or(0) as isize;
+        Self::ALL[(index + direction.signum()).rem_euclid(count) as usize]
+    }
+}
+
+/// 組の1枚。
+pub struct Member {
+    pub role: Role,
+    pub path: PathBuf,
+    /// 元の解像度の画像（BGRA、1フレーム）。
+    pub image: Arc<RenderImage>,
+    pub size: [u32; 2],
+    /// このメンバーの表示用リサイズ。補間結果は `Session::retire` で退役させる。
+    pub resampling: resample::State,
+}
+
+impl Member {
+    /// 不一致度の計算に渡す画素。
+    fn pixels(&self) -> Option<diff::Pixels<'_>> {
+        Some(diff::Pixels {
+            bgra: self.image.as_bytes(0)?,
+            width: self.size[0],
+            height: self.size[1],
+        })
+    }
+}
+
+/// 読み込んだ組。メンバーは基準・現在・差分画像の順。
+pub struct Loaded {
+    pub members: Vec<Member>,
+    /// 基準と現在の不一致度。
+    pub field: diff::Field,
+}
+
+/// 表示に使うファイル名。
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// 組の全メンバーを読み、基準と現在の不一致度を求める。キャッシュは使わない（VRTを
+/// 再実行した後に、古い画像を混ぜないため）。GIF等は先頭フレームだけを使う。
+/// 読む前に寸法を調べ、元画像・不一致度・差分マップの合計が予算に収まらない組は展開しない。
+pub fn load(
+    pair: &Pair,
+    budget: memory::Budget,
+    cancelled: impl Fn() -> bool,
+) -> Result<Loaded, String> {
+    let failed = |path: &Path, error: String| {
+        tr!(
+            "compare-load-error",
+            filename = file_name(path),
+            error = error
+        )
+    };
+    let paths: Vec<(Role, &Path)> = [
+        (Role::Baseline, Some(&pair.baseline)),
+        (Role::Current, Some(&pair.current)),
+        (Role::Diff, pair.diff.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, path)| Some((role, path?.as_path())))
+    .collect();
+    let mut bytes = 0u64;
+    let mut frame = [0u32; 2];
+    for (_, path) in &paths {
+        if pdf::is_pdf(path) {
+            return Err(tr!("compare-pdf"));
+        }
+        if !supported(path) {
+            return Err(tr!("compare-unsupported", filename = file_name(path)));
+        }
+        let [width, height] = decoder::dimensions(path).map_err(|e| failed(path, e))?;
+        bytes += u64::from(width) * u64::from(height) * 4;
+        frame = [frame[0].max(width), frame[1].max(height)];
+    }
+    // 枠の1画素につき、不一致度が1バイト、差分マップの画像が4バイト。
+    let required = bytes + u64::from(frame[0]) * u64::from(frame[1]) * 5;
+    if required > budget.total {
+        let (required, limit) = (required.div_ceil(memory::MIB), budget.total / memory::MIB);
+        return Err(tr!("compare-too-large", required = required, limit = limit));
+    }
+    let mut members = Vec::with_capacity(paths.len());
+    for (role, path) in paths {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        // all_framesがfalseなので、GIFも1フレームだけの画像になる。
+        let decoded = decoder::decode_limited(path, 0, budget.still, false, &cancelled)
+            .map_err(|e| failed(path, e))?;
+        members.push(Member {
+            role,
+            path: path.to_path_buf(),
+            size: [decoded.dimensions[0] as u32, decoded.dimensions[1] as u32],
+            image: Arc::new(RenderImage::new(decoded.frames)),
+            resampling: resample::State::default(),
+        });
+    }
+    let field = members[0]
+        .pixels()
+        .zip(members[1].pixels())
+        .and_then(|(base, current)| diff::compare(base, current, &cancelled))
+        .ok_or("cancelled")?;
+    Ok(Loaded { members, field })
+}
+
+/// 比較中の状態。手放すときは必ず `retire` を通す（`resample::State` は破棄されても
+/// 補間結果を退役させないため、そのまま破棄するとGPUのテクスチャが残る）。
+pub struct Session {
+    pub pair: Pair,
+    /// 基準・現在・差分画像（ある場合）の順。
+    pub members: Vec<Member>,
+    pub field: diff::Field,
+    pub layout: Layout,
+    /// 全メンバーで共有する倍率とパン。
+    pub view: Viewport,
+    /// 切り替えで見せているメンバー。
+    pub shown: usize,
+}
+
+impl Session {
+    pub fn new(pair: Pair, loaded: Loaded, layout: Layout, view: Viewport) -> Self {
+        Self {
+            pair,
+            members: loaded.members,
+            field: loaded.field,
+            layout,
+            view,
+            shown: 0,
+        }
+    }
+
+    /// 読み直した組へ、前の表示方法・倍率・調整値を引き継ぐ。
+    pub fn inherit(&mut self, previous: &Self) {
+        self.layout = previous.layout;
+        self.view = previous.view;
+        // 差分画像が無くなっていることがある。
+        self.shown = previous.shown.min(self.members.len() - 1);
+    }
+
+    /// 全メンバーを左上で揃えて収める枠（各メンバーの幅・高さの最大値）。
+    pub fn frame(&self) -> [f32; 2] {
+        let side = |axis: usize| {
+            self.members
+                .iter()
+                .map(|member| member.size[axis])
+                .max()
+                .unwrap_or(1) as f32
+        };
+        [side(0), side(1)]
+    }
+
+    /// 1枚の画像を描く領域。
+    pub fn pane(&self, area: [f32; 2]) -> [f32; 2] {
+        match self.layout {
+            Layout::Toggle => area,
+        }
+    }
+
+    /// ウィンドウタイトルに出す、基準と現在のファイル名。
+    pub fn title(&self) -> String {
+        format!(
+            "{} ↔ {}",
+            file_name(&self.pair.baseline),
+            file_name(&self.pair.current)
+        )
+    }
+
+    /// 保持している画像（元画像と補間結果）と容量。台帳とGPU画像の再利用判定に使う。
+    pub fn images(&self) -> impl Iterator<Item = (ImageId, u64)> + '_ {
+        self.members
+            .iter()
+            .flat_map(|member| {
+                std::iter::once(&member.image).chain(member.resampling.ready_images())
+            })
+            .map(|image| (image.id, memory::image_bytes(image)))
+    }
+
+    /// 画像以外に保持している量（不一致度）。
+    pub fn other_bytes(&self) -> u64 {
+        self.field.bytes()
+    }
+
+    /// 補間の集約した状態（上限によるGPU表示、エラー、補間待ち）。
+    pub fn resampling(&self) -> (bool, Option<&String>, bool) {
+        let states = || self.members.iter().map(|member| &member.resampling);
+        (
+            states().any(|state| state.fallback),
+            states().find_map(|state| state.error.as_ref()),
+            states().any(resample::State::pending),
+        )
+    }
+
+    /// 各メンバーの補間結果を受け取る。状態が変わったらtrue。
+    pub fn tick(&mut self, retired: &mut Vec<Arc<RenderImage>>) -> bool {
+        let mut changed = false;
+        for member in &mut self.members {
+            changed |= member.resampling.tick(retired);
+        }
+        changed
+    }
+
+    /// メモリー逼迫の段階2。補間結果を捨て、元画像のGPU表示に戻す。
+    pub fn reduce(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        for member in &mut self.members {
+            member.resampling.disable(true, retired);
+        }
+    }
+
+    /// 前へ・次への操作による、表示方法ごとの調整。
+    pub fn adjust(&mut self, direction: isize) {
+        match self.layout {
+            Layout::Toggle => {
+                let count = self.members.len() as isize;
+                self.shown = (self.shown as isize + direction.signum()).rem_euclid(count) as usize;
+            }
+        }
+    }
+
+    /// セッションを手放す。元画像と補間結果を、GPUからの解放待ちへ移す。
+    pub fn retire(mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        for member in &mut self.members {
+            member.resampling.clear(retired);
+        }
+        retired.extend(self.members.drain(..).map(|member| member.image));
     }
 }
 
@@ -451,6 +722,193 @@ mod tests {
             pair("/a.png", "/b.png", Some("/d.png")).map(Pair::swapped),
             pair("/b.png", "/a.png", Some("/d.png"))
         );
+    }
+
+    /// 単色の合成PNGを書く。pointsの画素だけ白にする。
+    fn png(path: &Path, size: [u32; 2], rgb: [u8; 3], points: &[(u32, u32)]) {
+        let mut image = image::RgbImage::from_pixel(size[0], size[1], image::Rgb(rgb));
+        for (x, y) in points {
+            image.put_pixel(*x, *y, image::Rgb([255; 3]));
+        }
+        image.save(path).unwrap();
+    }
+
+    #[test]
+    fn load_reads_every_member_and_measures_the_difference() {
+        let directory =
+            std::env::temp_dir().join(format!("nagame-compare-load-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = |name: &str| directory.join(name);
+        png(&file("a-expected.png"), [40, 30], [10, 20, 30], &[]);
+        png(
+            &file("a-actual.png"),
+            [40, 30],
+            [10, 20, 30],
+            &[(3, 4), (39, 29)],
+        );
+        png(&file("a-diff.png"), [40, 30], [200, 0, 0], &[]);
+        png(&file("tall-actual.png"), [40, 36], [10, 20, 30], &[]);
+        let budget = memory::Budget::from_total(0);
+        let pair = |current: &str, diff: Option<&str>| Pair {
+            baseline: file("a-expected.png"),
+            current: file(current),
+            diff: diff.map(file),
+        };
+
+        let loaded = load(&pair("a-actual.png", Some("a-diff.png")), budget, || false)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let roles: Vec<_> = loaded.members.iter().map(|m| (m.role, m.size)).collect();
+        assert_eq!(
+            roles,
+            [
+                (Role::Baseline, [40, 30]),
+                (Role::Current, [40, 30]),
+                (Role::Diff, [40, 30])
+            ]
+        );
+        assert_eq!(loaded.members[1].path, file("a-actual.png"));
+        // 表示用の画素はBGRAで、1フレーム。
+        assert_eq!(loaded.members[0].image.frame_count(), 1);
+        assert_eq!(
+            &loaded.members[0].image.as_bytes(0).unwrap()[..4],
+            [30, 20, 10, 255]
+        );
+        // 不一致度は基準と現在から求める（差分画像は使わない）。
+        assert_eq!(loaded.field.total(), 40 * 30);
+        assert_eq!(loaded.field.differing(0), 2);
+        assert_eq!(loaded.field.magnitude[4 * 40 + 3], loaded.field.max());
+
+        // 寸法が違う組は左上で揃え、片方にしか無い範囲を差分にする。
+        let taller = load(&pair("tall-actual.png", None), budget, || false)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(taller.members.len(), 2);
+        assert_eq!(taller.members[1].size, [40, 36]);
+        assert_eq!(
+            [taller.field.width, taller.field.height],
+            [40, 36],
+            "the frame covers both images"
+        );
+        assert_eq!(taller.field.differing(0), 40 * 6);
+
+        // 元画像（40×30×4が3枚）と、枠の1画素あたり5バイトが予算に収まらなければ読まない。
+        let required = 3 * 40 * 30 * 4 + 40 * 30 * 5;
+        let limited = |total| memory::Budget { total, ..budget };
+        let three = pair("a-actual.png", Some("a-diff.png"));
+        assert!(load(&three, limited(required), || false).is_ok());
+        assert!(load(&three, limited(required - 1), || false).is_err());
+        // 中止された読み込みと、読めないファイルは失敗にする。
+        assert!(load(&three, budget, || true).is_err());
+        std::fs::write(file("broken-actual.png"), b"not an image").unwrap();
+        let broken = load(&pair("broken-actual.png", None), budget, || false).err();
+        assert!(broken.is_some_and(|error| error.contains("broken-actual.png")));
+        assert!(load(&pair("missing.png", None), budget, || false).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_documents_and_unsupported_files_without_reading_them() {
+        // どちらも拡張子で判定するので、ファイルが無くても同じ結果になる。
+        let budget = memory::Budget::from_total(0);
+        for name in ["/r/a-actual.pdf", "/r/a-actual.txt", "/r/a-actual"] {
+            let pair = Pair {
+                baseline: "/r/a-expected.png".into(),
+                current: "/r/a-actual.png".into(),
+                diff: Some(name.into()),
+            };
+            assert!(load(&pair, budget, || false).is_err(), "{name}");
+        }
+    }
+
+    fn session(sizes: &[[u32; 2]]) -> Session {
+        let roles = [Role::Baseline, Role::Current, Role::Diff];
+        let members = sizes
+            .iter()
+            .zip(roles)
+            .map(|(size, role)| Member {
+                role,
+                path: format!("/r/a-{role:?}.png").into(),
+                image: Arc::new(RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(size[0], size[1]),
+                )])),
+                size: *size,
+                resampling: resample::State::default(),
+            })
+            .collect::<Vec<_>>();
+        let field = diff::compare(
+            members[0].pixels().unwrap(),
+            members[1].pixels().unwrap(),
+            || false,
+        )
+        .unwrap();
+        let pair = Pair {
+            baseline: members[0].path.clone(),
+            current: members[1].path.clone(),
+            diff: members.get(2).map(|member| member.path.clone()),
+        };
+        Session::new(
+            pair,
+            Loaded { members, field },
+            Layout::default(),
+            Viewport::default(),
+        )
+    }
+
+    #[test]
+    fn layouts_cycle_in_both_directions() {
+        let (first, last) = (Layout::ALL[0], Layout::ALL[Layout::ALL.len() - 1]);
+        assert_eq!(last.next(1), first);
+        assert_eq!(first.next(-1), last);
+        let mut layout = first;
+        for expected in Layout::ALL.iter().cycle().skip(1).take(Layout::ALL.len()) {
+            layout = layout.next(1);
+            assert_eq!(layout, *expected);
+        }
+        assert_eq!(layout, first);
+        assert!(Layout::ALL.contains(&Layout::default()));
+    }
+
+    #[test]
+    fn session_frames_every_member_and_tracks_what_it_holds() {
+        let mut session = session(&[[40, 30], [48, 20], [8, 64]]);
+        assert_eq!(session.frame(), [48., 64.]);
+        assert_eq!(session.title(), "a-Baseline.png ↔ a-Current.png");
+        // 元画像の3枚。不一致度は画像とは別に数える。
+        let images: Vec<_> = session.images().collect();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0], (session.members[0].image.id, 40 * 30 * 4));
+        assert_eq!(session.other_bytes(), 48 * 30);
+        assert_eq!(session.resampling(), (false, None, false));
+        // 手放すと、元画像を解放待ちへ移す。
+        let mut retired = Vec::new();
+        assert!(!session.tick(&mut retired));
+        session.reduce(&mut retired);
+        assert!(session.resampling().0);
+        let ids: Vec<_> = session.members.iter().map(|m| m.image.id).collect();
+        session.retire(&mut retired);
+        assert_eq!(retired.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn toggle_cycles_through_the_members() {
+        let mut session = session(&[[4, 4], [4, 4], [4, 4]]);
+        session.layout = Layout::Toggle;
+        assert_eq!(session.pane([300., 200.]), [300., 200.]);
+        let mut seen = vec![session.shown];
+        for direction in [1, 1, 1, -1, -1] {
+            session.adjust(direction);
+            seen.push(session.shown);
+        }
+        assert_eq!(seen, [0, 1, 2, 0, 2, 1]);
+        // 読み直した組に差分画像が無くなっていれば、見せる画像を範囲に収める。
+        session.shown = 2;
+        session.view.zoom = 3.;
+        let mut reloaded = self::session(&[[4, 4], [4, 4]]);
+        reloaded.inherit(&session);
+        assert_eq!((reloaded.shown, reloaded.view.zoom), (1, 3.));
+        let mut retired = Vec::new();
+        session.retire(&mut retired);
+        reloaded.retire(&mut retired);
+        assert_eq!(retired.len(), 5);
     }
 
     #[test]

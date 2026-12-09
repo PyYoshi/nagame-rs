@@ -223,6 +223,12 @@ impl Viewer {
                     Mark::Check(s.right_to_left),
                 ),
                 Separator,
+                Entry::marked(
+                    tr!("compare-images"),
+                    Command::Compare,
+                    Mark::Check(self.compare.is_some()),
+                ),
+                Separator,
                 Entry::item(tr!("fullscreen"), Command::Fullscreen),
                 slide,
                 Separator,

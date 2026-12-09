@@ -92,7 +92,16 @@ pub struct Settings {
     pub manga_reverse_controls: bool,
     /// 画像データに使うメモリーの上限（MiB）。0は自動。
     pub memory_limit_mib: u32,
+    /// 初期キーを補った版（`SHORTCUT_DEFAULTS`）。この項目が無い古いファイルは0として読み、
+    /// その後に増えた操作の初期キーを一度だけ補う。
+    #[serde(default)]
+    pub shortcut_defaults: u32,
 }
+
+/// 初期キーの版。操作と初期キーを増やしたら上げ、`Settings::add_shortcut_defaults` で補う。
+/// 1: 画像を比較（`c`）。
+const SHORTCUT_DEFAULTS: u32 = 1;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -119,6 +128,7 @@ impl Default for Settings {
             landscape_single: true,
             manga_reverse_controls: true,
             memory_limit_mib: 0,
+            shortcut_defaults: SHORTCUT_DEFAULTS,
         }
     }
 }
@@ -130,6 +140,21 @@ impl Settings {
         if self.memory_limit_mib != 0 {
             self.memory_limit_mib = self.memory_limit_mib.clamp(128, 1024 * 1024);
         }
+    }
+    /// 保存した後に増えた操作の初期キーを補う。利用者がその操作に別のキーを割り当てている
+    /// 場合と、初期キーを別の操作に使っている場合は補わない。版を進めるので、利用者が
+    /// 割り当てを外した後に補い直すことはない。
+    fn add_shortcut_defaults(&mut self) {
+        use crate::bindings::{DEFAULT_KEYS, Shortcut};
+        if self.shortcut_defaults < 1 {
+            let assigned = self.shortcuts.values().any(|a| *a == Shortcut::Compare);
+            for (key, action) in DEFAULT_KEYS.iter() {
+                if *action == Shortcut::Compare && !assigned && !self.shortcuts.contains_key(key) {
+                    self.shortcuts.insert(key.clone(), *action);
+                }
+            }
+        }
+        self.shortcut_defaults = self.shortcut_defaults.max(SHORTCUT_DEFAULTS);
     }
     pub fn path() -> Result<PathBuf, String> {
         if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
@@ -150,6 +175,7 @@ impl Settings {
                 let mut settings: Self = serde_json::from_slice(&bytes)
                     .map_err(|e| i18n::settings_read_error(&e.to_string()))?;
                 settings.normalize();
+                settings.add_shortcut_defaults();
                 Ok(settings)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -217,6 +243,46 @@ mod tests {
         fs::write(&path, b"broken JSON").unwrap();
         assert!(Settings::read(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"broken JSON");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn old_files_gain_new_default_keys_once() {
+        use crate::bindings::Shortcut;
+        let directory =
+            std::env::temp_dir().join(format!("nagame-settings-keys-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let read = |json: &str| {
+            fs::write(&path, json).unwrap();
+            let settings = Settings::read(&path).unwrap();
+            // 読み込みだけではファイルを書き換えない。
+            assert_eq!(fs::read_to_string(&path).unwrap(), json);
+            settings
+        };
+        // 版の項目が無い古いファイルには、増えた操作の初期キーを補う。
+        let old = read(r#"{"shortcuts":{"q":"rotate","left":"previous"}}"#);
+        assert_eq!(old.shortcuts.get("c"), Some(&Shortcut::Compare));
+        assert_eq!(old.shortcuts.get("q"), Some(&Shortcut::Rotate));
+        assert_eq!(old.shortcuts.len(), 3);
+        assert_eq!(old.shortcut_defaults, SHORTCUT_DEFAULTS);
+        // 初期キーを別の操作に使っていれば、そのままにする。
+        let taken = read(r#"{"shortcuts":{"c":"copy_image"}}"#);
+        assert_eq!(taken.shortcuts.get("c"), Some(&Shortcut::CopyImage));
+        assert!(!taken.shortcuts.values().any(|a| *a == Shortcut::Compare));
+        assert_eq!(taken.shortcut_defaults, SHORTCUT_DEFAULTS);
+        // 別のキーへ割り当て済みなら、初期キーを足さない。
+        let moved = read(r#"{"shortcuts":{"x":"compare"}}"#);
+        assert_eq!(moved.shortcuts.len(), 1);
+        // 補った後に利用者が割り当てを外したファイルには、補い直さない。
+        let removed = read(r#"{"shortcuts":{"q":"rotate"},"shortcut_defaults":1}"#);
+        assert!(!removed.shortcuts.contains_key("c"));
+        // 割り当ての項目が無いファイルは、初期の割り当て全体になる。
+        let empty = read("{}");
+        assert_eq!(empty, Settings::default());
+        // 保存すると版が残り、次の読み込みでも同じ割り当てになる。
+        old.save(&path).unwrap();
+        assert_eq!(Settings::read(&path).unwrap(), old);
         fs::remove_dir_all(directory).unwrap();
     }
 }

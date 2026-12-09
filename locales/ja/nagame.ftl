@@ -377,3 +377,29 @@ pdf-information = ファイル: { $path }
     表示ページ数: { $pages }
 
     画像の書き出しは、回転・見開きを含め、この解像度で描いたページを保存します。
+
+compare-images = 画像を比較
+compare-baseline = 基準
+compare-current = 現在
+compare-diff-image = 差分画像
+compare-layout-toggle = 切り替え
+
+compare-loading = 比較する画像を読み込み中…
+compare-not-found = 組になる画像が見つかりません
+compare-pdf = PDFは比較できません
+compare-unsupported = 比較できない形式です: { $filename }
+compare-too-large = 比較する画像が大きすぎます（必要 { $required } MiB、上限 { $limit } MiB）
+compare-load-error = { $filename } を読み込めません: { $error }
+compare-unavailable = 比較中はこの操作を使えません
+
+# ステータスバー。compare-status に、空白4つで始まる項目を続けて並べる。
+compare-status = { $view ->
+        [fit] 比較: { $layout }    { $width } × { $height }    { $percent }% · フィット
+       *[normal] 比較: { $layout }    { $width } × { $height }    { $percent }%
+    }
+compare-status-shown = { "    " }表示: { $role }
+compare-status-identical = { "    " }差分なし
+compare-status-differing = { "    " }差分 { $differing } px（{ $ratio }%）
+compare-status-sizes = { "    " }寸法が異なります（基準 { $baseline_width } × { $baseline_height }、現在 { $current_width } × { $current_height }）
+compare-status-files = { "    " }基準: { $baseline }    現在: { $current }
+compare-status-files-diff = { "    " }基準: { $baseline }    現在: { $current }    差分画像: { $diff }
