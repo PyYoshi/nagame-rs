@@ -12,8 +12,8 @@ use std::{
 
 /// 一覧に含める画像の拡張子。増やしたら `packaging/linux/nagame.desktop` の `MimeType` にも
 /// その形式の型を足す（テストが照合する）。
-const EXTENSIONS: [&str; 15] = [
-    "png", "jpg", "jpeg", "jpe", "gif", "bmp", "webp", "tif", "tiff", "ico", "icns", "avif",
+const EXTENSIONS: [&str; 16] = [
+    "png", "jpg", "jpeg", "jpe", "gif", "bmp", "webp", "tif", "tiff", "ico", "icns", "jxl", "avif",
     "heif", "heic", "hif",
 ];
 
@@ -465,6 +465,7 @@ mod tests {
             "tif" | "tiff" => "image/tiff",
             "ico" => "image/vnd.microsoft.icon",
             "icns" => "image/x-icns",
+            "jxl" => "image/jxl",
             "avif" => "image/avif",
             "heif" | "heic" | "hif" => "image/heif",
             other => panic!("{other} has no MIME type in this test"),
