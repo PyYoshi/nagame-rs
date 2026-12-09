@@ -18,6 +18,10 @@ libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 # imageクレートのデコーダーとして使う。版を固定する。src/icon.rsが、このデコーダーと同じ読み方で
 # ヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
 hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
+# JPEG XLを復号する（libjxl/jxl-rs）。純Rustで、システムライブラリは要らない。版を固定する。
+# src/heap.rsの上限が、このデコーダーの確保のしかた（画像のバッファーは8バイト境界で、失敗を
+# エラーとして返す）に合わせてある（更新するときの確認は docs/architecture.md を参照）。
+jxl = "=0.8.0"
 i18n-embed = { version = "0.16", default-features = false, features = ["fluent-system", "rust-embed", "desktop-requester"] }
 i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }

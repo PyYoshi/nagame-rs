@@ -270,6 +270,10 @@ icon-data-corrupt = The icon's image data is corrupt
 
 image-too-large = Image is too large
 
+jxl-incomplete = The JPEG XL data ends before the image is complete
+jxl-memory-limit = Decoding this JPEG XL needs more memory than the limit ({ $limit } MiB)
+jxl-data-corrupt = The JPEG XL data is corrupt
+
 save-extension = Choose an output extension: PNG/JPEG/GIF/BMP/WebP/TIFF/ICO
 
 save-unsupported = Unsupported output format
@@ -278,7 +282,7 @@ save-path-invalid = Invalid output path
 
 clipboard-input-failed = Cannot open clipboard input
 
-supported-formats = Supported formats: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / AVIF / HEIF / HEIC / PDF
+supported-formats = Supported formats: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / JPEG XL / AVIF / HEIF / HEIC / PDF
 
 parent-missing = No parent folder
 
