@@ -98,7 +98,7 @@ impl Shortcut {
             Self::SaveAs => tr!("save-as"),
             Self::CopyImage => tr!("copy-image"),
             Self::CopyPath => tr!("copy-path"),
-            Self::Compare => tr!("compare-images"),
+            Self::Compare => tr!("compare-mode"),
         }
     }
 }

@@ -871,7 +871,7 @@ async fn compare_launch_check(
     key(handle, cx, "escape");
     leaves(cx, "the baseline", "shot-expected.png").await;
     eprintln!("PASS: three launch arguments compare by their names and Escape shows the baseline");
-    // 右クリックメニューは、比較中は表示方法で始まり「比較を終了」で終わる。
+    // 右クリックメニューは、比較中は表示方法で始まり「比較モードを終了」で終わる。
     key(handle, cx, "c");
     wait_for(handle, cx, executor, "the comparison again", |v| {
         v.compare.is_some()

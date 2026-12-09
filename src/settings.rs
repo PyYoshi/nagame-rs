@@ -103,7 +103,7 @@ pub struct Settings {
 }
 
 /// 初期キーの版。操作と初期キーを増やしたら上げ、`Settings::add_shortcut_defaults` で補う。
-/// 1: 画像を比較（`c`）。
+/// 1: 比較モード（`c`）。
 const SHORTCUT_DEFAULTS: u32 = 1;
 
 impl Default for Settings {

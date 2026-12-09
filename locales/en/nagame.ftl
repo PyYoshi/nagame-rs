@@ -175,7 +175,7 @@ memory-auto = Automatic
 
 field-wheel = Wheel zooms (Ctrl to browse)
 
-field-compare-on-open = Compare when an opened image has matching images
+field-compare-on-open = Enter comparison mode when an opened image has matching images
 
 field-shrink = Downscaling filter
 
@@ -286,7 +286,7 @@ lanczos3 = Lanczos3
 
 cli-help = Nagame
     Usage: nagame [IMAGE_PDF_OR_FOLDER]
-           nagame BASELINE CURRENT [DIFF_IMAGE]  (compare 2–3 images)
+           nagame BASELINE CURRENT [DIFF_IMAGE]  (open 2–3 images in comparison mode)
 
     Ctrl+O: open | Left/Right: browse | +/-: zoom | F: fit | 1: actual size
     R: rotate | F11: fullscreen | S: slideshow | Esc: stop / leave fullscreen
@@ -386,7 +386,7 @@ pdf-information = File: { $path }
 
     Export saves the page rendered at this resolution, including rotation and two-page spreads.
 
-compare-images = Compare images
+compare-mode = Comparison mode
 compare-baseline = Baseline
 compare-current = Current
 compare-diff-image = Diff image
@@ -396,10 +396,10 @@ compare-layout-swipe = Swipe
 compare-layout-overlay = Overlay
 compare-layout-difference = Difference map
 compare-swap = Swap baseline and current
-compare-leave = Stop comparing
+compare-leave = Exit comparison mode
 
 compare-loading = Loading the images to compare…
-compare-busy = Compare after the image finishes loading
+compare-busy = Enter comparison mode after the image finishes loading
 # File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).
 compare-choose = Compare
 compare-choose-current = No matching image was found. Choose the image to compare as the current one
@@ -407,7 +407,7 @@ compare-pdf = PDF files cannot be compared
 compare-unsupported = This format cannot be compared: { $filename }
 compare-too-large = The images to compare are too large (needs { $required } MiB, limit { $limit } MiB)
 compare-load-error = Could not load { $filename }: { $error }
-compare-unavailable = Not available while comparing
+compare-unavailable = Not available in comparison mode
 
 # Status bar. compare-status is followed by items that each start with four spaces.
 # The number of differing pixels arrives as a grouped string, so the plural is selected by count.

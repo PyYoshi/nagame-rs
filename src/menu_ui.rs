@@ -240,7 +240,7 @@ impl Viewer {
                     ),
                     Separator,
                     Entry::marked(
-                        tr!("compare-images"),
+                        tr!("compare-mode"),
                         Command::Compare,
                         Mark::Check(self.compare.is_some()),
                     ),
