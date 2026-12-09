@@ -413,6 +413,7 @@ async fn compare_check(
                     session.split,
                     session.opacity,
                     v.album.index,
+                    session.threshold,
                 )
             })
             .unwrap()
@@ -468,18 +469,79 @@ async fn compare_check(
             before.1 != after.1,
             before.2 != after.2,
             before.3 != after.3,
+            before.5 != after.5,
         );
         let expected = match layout {
-            Layout::Toggle => (true, false, false),
-            Layout::SideBySide => (false, false, false),
-            Layout::Swipe => (false, true, false),
-            Layout::Overlay => (false, false, true),
+            Layout::Toggle => (true, false, false, false),
+            Layout::SideBySide => (false, false, false, false),
+            Layout::Swipe => (false, true, false, false),
+            Layout::Overlay => (false, false, true, false),
+            Layout::Difference => (false, false, false, true),
         };
         assert_eq!(changed, expected, "{layout:?}");
         executor.timer(Duration::from_millis(100)).await;
         snapshot(&format!("compare {layout:?}")).await;
     }
     eprintln!("PASS: comparison entry, layout cycling and per-layout adjustment");
+    // 差分マップ（しきい値5）を縮小表示する。表示解像度で作った画像にも、矩形と離れた
+    // 1画素の差が不透明な画素として残り、枠はその2つを別々に囲む。
+    assert_eq!(state(cx).0, Layout::Difference);
+    assert_eq!(state(cx).5, 5);
+    // 枠（200×120）の表示幅（物理画素）。表示の倍率によらず、枠より小さくなるまで縮小する。
+    let shown_width = |v: &Viewer, window: &Window| {
+        let session = v.compare.as_ref().unwrap();
+        let scale = session
+            .view
+            .scale(session.frame(), session.pane(Viewer::area(window)));
+        (200. * scale * window.scale_factor()).round() as u32
+    };
+    for _ in 0..10 {
+        let reduced = handle
+            .update(cx, |v, window, _| shown_width(v, window) < 150)
+            .unwrap();
+        if reduced {
+            break;
+        }
+        key(handle, cx, "-");
+    }
+    wait_for_window_state(handle, cx, executor, |v, window| {
+        let session = v.compare.as_ref().unwrap();
+        let width = shown_width(v, window);
+        width < 150
+            && session
+                .map
+                .image()
+                .is_some_and(|image| u32::from(image.size(0).width) == width)
+            && session.map.regions().is_some()
+    })
+    .await;
+    handle
+        .update(cx, |v, window, _| {
+            let session = v.compare.as_ref().unwrap();
+            let image = session.map.image().unwrap();
+            let [width, height] = [image.size(0).width, image.size(0).height].map(u32::from);
+            let pixels = image.as_bytes(0).unwrap();
+            // diff::renderの割り当てと同じ式で、元の画素が入る出力画素を求める。
+            let alpha = |x: u32, y: u32| {
+                pixels[((y * height / 120 * width + x * width / 200) * 4 + 3) as usize]
+            };
+            assert_eq!(
+                alpha(150, 90),
+                255,
+                "the isolated pixel survives the reduction"
+            );
+            assert_eq!(alpha(25, 33), 255, "the rectangle survives the reduction");
+            assert_eq!(alpha(100, 60), 0, "matching pixels stay transparent");
+            assert_eq!(
+                session.map.regions(),
+                Some(Some(&[[20, 30, 10, 6], [150, 90, 1, 1]][..]))
+            );
+            let status = v.compare_status(Viewer::area(window)).unwrap();
+            assert!(status.contains("0.02"), "{status}");
+        })
+        .unwrap();
+    snapshot("compare Difference reduced").await;
+    eprintln!("PASS: difference map keeps single pixels when reduced and outlines both changes");
     // 全メンバーを補間し、結果を台帳に載せる。逼迫の段階2で捨てる。
     handle
         .update(cx, |v, _, cx| {
@@ -490,14 +552,24 @@ async fn compare_check(
         .unwrap();
     key(handle, cx, "1");
     key(handle, cx, "+");
+    // 差分マップは原寸（Fieldの寸法）で作り直し、拡大は常に最近傍で補間する。
+    let held = |v: &Viewer, state: &crate::resample::State| {
+        state.ready_images().count() == 1
+            && state
+                .ready_images()
+                .all(|image| v.ledger.holds(crate::memory::Holder::Viewer, image.id))
+    };
     wait_for(handle, cx, executor, "resampled members", |v| {
-        v.compare.as_ref().unwrap().members.iter().all(|member| {
-            member.resampling.ready_images().count() == 1
-                && member
-                    .resampling
-                    .ready_images()
-                    .all(|image| v.ledger.holds(crate::memory::Holder::Viewer, image.id))
-        })
+        let session = v.compare.as_ref().unwrap();
+        session
+            .members
+            .iter()
+            .all(|member| held(v, &member.resampling))
+            && held(v, &session.map.resampling)
+            && session.map.image().is_some_and(|image| {
+                u32::from(image.size(0).width) == 200
+                    && v.ledger.holds(crate::memory::Holder::Viewer, image.id)
+            })
     })
     .await;
     snapshot("compare zoomed").await;
@@ -512,6 +584,14 @@ async fn compare_check(
                 .members
                 .iter()
                 .all(|member| member.resampling.ready_images().next().is_none())
+            && v.compare
+                .as_ref()
+                .unwrap()
+                .map
+                .resampling
+                .ready_images()
+                .next()
+                .is_none()
     })
     .await;
     // F5は組を読み直し、表示方法と調整値を引き継ぐ。
@@ -524,6 +604,11 @@ async fn compare_check(
     })
     .await;
     assert_eq!(state(cx), before);
+    // 読み直した組の不一致度から、差分マップを作り直す。
+    wait_for(handle, cx, executor, "the reloaded difference map", |v| {
+        v.compare.as_ref().unwrap().map.image().is_some()
+    })
+    .await;
     eprintln!("PASS: comparison resampling, memory pressure and reload");
     // 表示方法と調整値を続けて変えても、退役した画像の解放で落ちない。
     for _ in 0..200 {

@@ -218,7 +218,7 @@ pub struct CompareStatus<'a> {
     pub percent: f32,
     pub fit: bool,
     pub adjustment: CompareAdjustment<'a>,
-    /// 基準と現在で違う画素の数と、枠の画素数。
+    /// 基準と現在で違う画素の数（差分マップではしきい値を超える画素の数）と、枠の画素数。
     pub differing: u64,
     pub total: u64,
     /// 基準と現在の寸法が違う場合の、それぞれの寸法。
@@ -238,6 +238,13 @@ pub enum CompareAdjustment<'a> {
     Split(f32),
     /// 重ねる表示での、現在の不透明度（0〜1）。
     Opacity(f32),
+    /// 差分マップのしきい値と最大の不一致度（どちらも0〜255）。omittedは、差分のまとまりが
+    /// 多すぎて枠を出していない。
+    Threshold {
+        threshold: u8,
+        max: u8,
+        omitted: bool,
+    },
 }
 
 pub fn settings_read_error(error: &str) -> String {
@@ -334,6 +341,16 @@ fn differing_ratio(differing: u64, total: u64) -> String {
     }
 }
 
+/// 不一致度（0〜255）を0〜1の小数2桁で表す。0でない値を0.00と表示しない。
+fn magnitude_fraction(value: u8) -> String {
+    let fraction = f32::from(value) / 255.;
+    if value > 0 && fraction < 0.005 {
+        "<0.01".to_owned()
+    } else {
+        format!("{fraction:.2}")
+    }
+}
+
 /// 不透明度の百分率。重ねる表示の札とステータスバーで同じ値を出す。
 pub fn compare_opacity(opacity: f32) -> String {
     format!("{:.0}", opacity * 100.)
@@ -348,6 +365,8 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
         height = status.frame[1],
         percent = format!("{:.0}", status.percent)
     );
+    let mut threshold = 0;
+    let mut omitted = false;
     match status.adjustment {
         CompareAdjustment::None => {}
         CompareAdjustment::Shown(role) => {
@@ -361,17 +380,35 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
             "compare-status-opacity",
             percent = compare_opacity(opacity)
         )),
+        CompareAdjustment::Threshold {
+            threshold: value,
+            max,
+            omitted: outlines_omitted,
+        } => {
+            threshold = value;
+            omitted = outlines_omitted;
+            text.push_str(&tr!(
+                "compare-status-threshold",
+                threshold = magnitude_fraction(value),
+                max = magnitude_fraction(max)
+            ));
+        }
     }
-    text.push_str(&if status.differing == 0 {
-        tr!("compare-status-identical")
-    } else {
+    text.push_str(&if status.differing > 0 {
         tr!(
             "compare-status-differing",
             count = status.differing,
             differing = grouped(status.differing),
             ratio = differing_ratio(status.differing, status.total)
         )
+    } else if threshold > 0 {
+        tr!("compare-status-within-threshold")
+    } else {
+        tr!("compare-status-identical")
     });
+    if omitted {
+        text.push_str(&tr!("compare-status-regions-omitted"));
+    }
     if let Some([baseline, current]) = status.sizes {
         text.push_str(&tr!(
             "compare-status-sizes",
@@ -547,6 +584,8 @@ mod tests {
                 "baseline",
                 "current",
                 "diff",
+                "threshold",
+                "max",
             ] {
                 args.set(key, "test {literal}");
             }
@@ -783,6 +822,28 @@ mod tests {
         };
         assert!(adjusted(CompareAdjustment::Split(0.52)).contains("52%"));
         assert!(adjusted(CompareAdjustment::Opacity(0.05)).contains(" 5%"));
+        // 差分マップのしきい値と最大の差は0〜1で出す。枠を出せないときはその旨を足す。
+        let threshold = |threshold, max, omitted| {
+            adjusted(CompareAdjustment::Threshold {
+                threshold,
+                max,
+                omitted,
+            })
+        };
+        let outlined = threshold(5, 247, false);
+        assert!(
+            outlined.contains("0.02") && outlined.contains("0.97"),
+            "{outlined}"
+        );
+        assert!(threshold(0, 1, false).contains("<0.01"));
+        let message = |text: String| without_isolates(&text).trim().to_owned();
+        let omitted = message(tr!("compare-status-regions-omitted"));
+        assert!(!outlined.contains(&omitted));
+        assert!(threshold(5, 247, true).contains(&omitted));
+        // しきい値を超える差が無いことは、差がまったく無いことと区別する。
+        let within = message(tr!("compare-status-within-threshold"));
+        assert!(threshold(5, 0, false).contains(&within));
+        assert!(!threshold(0, 0, false).contains(&within));
         assert_ne!(
             identical.replace("ROLE", ""),
             status(1, None, None).replace("ROLE", "")

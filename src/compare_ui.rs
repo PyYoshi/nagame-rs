@@ -4,6 +4,16 @@
 use crate::i18n::{self, tr};
 use crate::{Command, Viewer, compare, resample};
 use gpui::{prelude::*, *};
+use std::sync::{Arc, atomic::Ordering};
+
+/// 差分マップの下に敷く、無彩色にした現在の不透明度。
+const DIFFERENCE_BACKDROP: f32 = 0.35;
+
+/// 差分の枠の、表示上の最小の辺（論理ピクセル）。1画素の差も見つけられるようにする。
+const OUTLINE_MIN: f32 = 8.;
+
+/// 差分の枠と、囲む差分画素の間の余白（論理ピクセル）。枠が差分画素を隠さないようにする。
+const OUTLINE_MARGIN: f32 = 3.;
 
 /// 画像の役割を示す小さな札。左右の位置は呼び出し側が決める。
 fn badge(label: String) -> Div {
@@ -159,7 +169,8 @@ impl Viewer {
         } else {
             self.settings.enlarge_algorithm
         };
-        let limit = self.budget.resample / session.members.len() as u64;
+        // 補間の上限は、メンバーと差分マップの拡大で等分する。
+        let limit = self.budget.resample / (session.members.len() as u64 + 1);
         // 表示寸法（物理画素）。位置も物理画素へ丸め、GPUでの再補間を避ける。
         let physical = |side: f32| (side * scale * device_scale).round().max(1.);
         // 枠の左上。全メンバーをここへ同じ倍率で置き、画素を1対1に対応させる。
@@ -307,7 +318,131 @@ impl Viewer {
                     .child(badge(tr!("compare-overlay-label", percent = percent)).left(px(6.)))
                     .into_any_element()
             }
+            compare::Layout::Difference => {
+                let current = images
+                    .swap_remove(1)
+                    .grayscale(true)
+                    .opacity(DIFFERENCE_BACKDROP);
+                let field = [session.field.width, session.field.height];
+                // Fieldの表示寸法（物理画素）。差分マップは、これとFieldの寸法の小さい方で作る
+                // （縮小は最大値で間引くので、1画素の差も消えない）。
+                let shown = field.map(|side| physical(side as f32) as u32);
+                session.map.want(compare::MapKey {
+                    size: [shown[0].min(field[0]), shown[1].min(field[1])],
+                    threshold: session.threshold,
+                });
+                let map = session.map.image().cloned().map(|image| {
+                    // Fieldの寸法で作った画像をFieldより大きく表示するときは、最近傍で拡大した
+                    // 画像を使う。
+                    let size = image.size(0);
+                    let enlarged = [u32::from(size.width), u32::from(size.height)] == field
+                        && (shown[0] > field[0] || shown[1] > field[1]);
+                    let scaled = if !enlarged {
+                        session.map.resampling.disable(false, &mut self.retired);
+                        None
+                    } else if self.pressure_level < 2 {
+                        session.map.resampling.prepare(
+                            std::slice::from_ref(&image),
+                            shown,
+                            resample::Algorithm::Nearest,
+                            limit,
+                            None,
+                            &mut self.retired,
+                        )
+                    } else {
+                        session.map.resampling.disable(true, &mut self.retired);
+                        None
+                    };
+                    // 作り直す前の寸法の画像は、届くまで引き伸ばして表示する。
+                    img(scaled.map_or(image, |scaled| scaled[0].clone()))
+                        .object_fit(ObjectFit::Fill)
+                        .absolute()
+                        .left(px(origin[0]))
+                        .top(px(origin[1]))
+                        .w(px(shown[0] as f32 / device_scale))
+                        .h(px(shown[1] as f32 / device_scale))
+                });
+                // 枠の位置は、差分マップの表示と同じ倍率でFieldの画素から求め、物理画素へ丸める。
+                let factor =
+                    [0, 1].map(|axis| shown[axis] as f32 / device_scale / field[axis] as f32);
+                let snap = |value: f32| (value * device_scale).round() / device_scale;
+                let edges = |axis: usize, start: u32, length: u32| {
+                    let mut low = origin[axis] + start as f32 * factor[axis] - OUTLINE_MARGIN;
+                    let mut high =
+                        origin[axis] + (start + length) as f32 * factor[axis] + OUTLINE_MARGIN;
+                    let short = OUTLINE_MIN - (high - low);
+                    if short > 0. {
+                        low -= short / 2.;
+                        high += short / 2.;
+                    }
+                    (snap(low), snap(high))
+                };
+                let regions = session.map.regions().flatten().unwrap_or_default();
+                let outlines = regions.iter().map(|&[x, y, width, height]| {
+                    let (left, right) = edges(0, x, width);
+                    let (top, bottom) = edges(1, y, height);
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(right - left))
+                        .h(px(bottom - top))
+                        .border_2()
+                        .border_color(rgb(0xff00ff))
+                });
+                content
+                    .child(current)
+                    .children(map)
+                    .children(outlines)
+                    .into_any_element()
+            }
         })
+    }
+
+    /// 差分マップの作り直しが必要なら、背景で作る。結果は比較の世代と、どの組の不一致度から
+    /// 作ったかを照合してから反映する（キーの照合は `DiffMap::accept`）。
+    pub(super) fn request_diff_map(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.compare else {
+            return;
+        };
+        let Some(request) = session.map.due(&session.field) else {
+            return;
+        };
+        let (field, key) = (request.field.clone(), request.key);
+        let generation = self.compare_generation.load(Ordering::Relaxed);
+        let active = self.compare_generation.clone();
+        let task = cx.background_executor().spawn(async move {
+            compare::draw_map(request, || active.load(Ordering::Relaxed) != generation)
+        });
+        cx.spawn(async move |viewer, cx| {
+            let drawn = task.await;
+            let _ = viewer.update(cx, |this, cx| {
+                let current = this.compare_generation.load(Ordering::Relaxed) == generation;
+                let Some(session) = this
+                    .compare
+                    .as_mut()
+                    .filter(|session| Arc::ptr_eq(&session.field, &field))
+                else {
+                    return;
+                };
+                match drawn {
+                    Some(drawn) if current => {
+                        let threshold = session.threshold;
+                        if session
+                            .map
+                            .accept(drawn, &field, threshold, &mut this.retired)
+                        {
+                            this.live_dirty = true;
+                            cx.notify();
+                        }
+                    }
+                    // 読み直しを始めて世代が進んだが、まだ同じ組を表示している（読み直しの
+                    // 失敗を含む）。中止した作成を送り直す。
+                    _ => session.map.retry(key),
+                }
+            });
+        })
+        .detach();
     }
 
     /// 比較中のステータスバー。
@@ -317,6 +452,10 @@ impl Viewer {
         let (baseline, current) = (&session.members[0], &session.members[1]);
         let name = |member: &compare::Member| compare::file_name(&member.path);
         let shown = session.members[session.shown].role.label();
+        let threshold = match session.layout {
+            compare::Layout::Difference => session.threshold,
+            _ => 0,
+        };
         Some(i18n::compare_status(i18n::CompareStatus {
             layout: &session.layout.label(),
             frame,
@@ -327,8 +466,13 @@ impl Viewer {
                 compare::Layout::SideBySide => i18n::CompareAdjustment::None,
                 compare::Layout::Swipe => i18n::CompareAdjustment::Split(session.split),
                 compare::Layout::Overlay => i18n::CompareAdjustment::Opacity(session.opacity),
+                compare::Layout::Difference => i18n::CompareAdjustment::Threshold {
+                    threshold,
+                    max: session.field.max(),
+                    omitted: matches!(session.map.regions(), Some(None)),
+                },
             },
-            differing: session.field.differing(0),
+            differing: session.field.differing(threshold),
             total: session.field.total(),
             sizes: (baseline.size != current.size).then_some([baseline.size, current.size]),
             baseline: &name(baseline),

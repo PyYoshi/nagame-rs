@@ -121,7 +121,6 @@ impl Field {
     }
 
     /// 最大の不一致度。
-    #[cfg_attr(not(test), expect(dead_code, reason = "差分マップの表示で使う"))]
     pub fn max(&self) -> u8 {
         self.histogram.iter().rposition(|&n| n > 0).unwrap_or(0) as u8
     }
@@ -159,7 +158,6 @@ fn colour(m: u8) -> [u8; 3] {
 /// しきい値を超える画素は不透明、それ以外は透明にする。透明な画素にも色を書くのは、GPUの
 /// 線形補間が縁で透明側のRGBを混ぜるため（0だと縁が暗くにじむ）。
 /// 縮小は平均ではなく最大値で間引く。平均では、全体表示で1画素の差が消える。
-#[cfg_attr(not(test), expect(dead_code, reason = "差分マップの表示で使う"))]
 pub fn render(
     field: &Field,
     target: [u32; 2],
@@ -206,7 +204,6 @@ pub fn render(
 /// しきい値を超える画素のまとまりごとの外接矩形（[x, y, 幅, 高さ]、枠の画素）。上から順。
 /// 隣り合う升目（斜めを含む）と、間隔が `MERGE` 以下の矩形を1つにまとめる。
 /// まとまりがlimitを超える場合はNone（差分が全体に散っていて、枠では場所を示せない）。
-#[cfg_attr(not(test), expect(dead_code, reason = "差分マップの表示で使う"))]
 pub fn regions(field: &Field, threshold: u8, limit: usize) -> Option<Vec<[u32; 4]>> {
     let columns = field.width.div_ceil(TILE) as usize;
     let rows = field.height.div_ceil(TILE) as usize;

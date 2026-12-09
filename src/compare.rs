@@ -8,6 +8,7 @@ use crate::{decoder, diff, memory, pdf, resample};
 use gpui::{ImageId, RenderImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 組の中での画像の役割。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,11 +291,19 @@ pub enum Layout {
     Swipe,
     /// 基準の上に、現在を半透明で重ねる。
     Overlay,
+    /// 薄い無彩色にした現在の上に、しきい値を超える差を色で示し、まとまりを枠で囲む。
+    Difference,
 }
 
 impl Layout {
     /// Tabで切り替える順。
-    pub const ALL: &'static [Self] = &[Self::Toggle, Self::SideBySide, Self::Swipe, Self::Overlay];
+    pub const ALL: &'static [Self] = &[
+        Self::Toggle,
+        Self::SideBySide,
+        Self::Swipe,
+        Self::Overlay,
+        Self::Difference,
+    ];
 
     pub fn label(self) -> String {
         match self {
@@ -302,6 +311,7 @@ impl Layout {
             Self::SideBySide => tr!("compare-layout-side-by-side"),
             Self::Swipe => tr!("compare-layout-swipe"),
             Self::Overlay => tr!("compare-layout-overlay"),
+            Self::Difference => tr!("compare-layout-difference"),
         }
     }
 
@@ -419,13 +429,177 @@ pub fn load(
 /// スワイプの境界線をつかめる距離（論理ピクセル）。
 pub const SPLIT_GRAB: f32 = 8.;
 
+/// 差分マップのしきい値を、前へ・次への1回で動かす量（不一致度の0〜255の段）。
+const THRESHOLD_STEP: u8 = 5;
+
+/// 枠を出す差分のまとまりの上限。超えたら枠を出さない（差分が全体に散っている）。
+const REGION_LIMIT: usize = 64;
+
+/// 差分マップの寸法かしきい値が変わってから作り直すまでの待ち時間。倍率の変更中や
+/// しきい値の連続した調整の途中では作らない。
+const MAP_DELAY: Duration = Duration::from_millis(60);
+
+/// 差分マップの画像の寸法（Fieldの寸法以下）としきい値。どちらかが変わったら作り直す。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapKey {
+    pub size: [u32; 2],
+    pub threshold: u8,
+}
+
+/// 背景で差分マップを作る要求。
+pub struct MapRequest {
+    pub field: Arc<diff::Field>,
+    pub key: MapKey,
+    /// 枠も求める（しきい値が変わった）。
+    pub regions: bool,
+}
+
+/// 背景で作った差分マップの画像と枠。どの不一致度から作ったかを持ち、反映時に照合する。
+pub struct DrawnMap {
+    field: Arc<diff::Field>,
+    key: MapKey,
+    image: Arc<RenderImage>,
+    regions: Option<Option<Vec<[u32; 4]>>>,
+}
+
+/// 差分マップの画像（BGRA）と、求めるなら枠を作る。中止されたらNone。
+pub fn draw_map(request: MapRequest, cancelled: impl Fn() -> bool) -> Option<DrawnMap> {
+    let (pixels, [width, height]) = diff::render(
+        &request.field,
+        request.key.size,
+        request.key.threshold,
+        &cancelled,
+    )?;
+    let regions = request
+        .regions
+        .then(|| diff::regions(&request.field, request.key.threshold, REGION_LIMIT));
+    let frame = image::RgbaImage::from_raw(width, height, pixels)?;
+    Some(DrawnMap {
+        field: request.field,
+        key: request.key,
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(frame)])),
+        regions,
+    })
+}
+
+/// 差分マップの画像と枠、その作り直しの状態。画像は表示寸法とFieldの寸法の小さい方で作り、
+/// Fieldより大きく表示するときは最近傍で拡大する（GPUの線形補間ではぼやける）。
+pub struct DiffMap {
+    /// 表示する画像と、作ったときのキー。新しい画像が届くまでは古い画像を引き伸ばして使う。
+    image: Option<(MapKey, Arc<RenderImage>)>,
+    /// 今の表示に必要な画像のキーと、それが変わった時刻。
+    wanted: Option<MapKey>,
+    since: Instant,
+    /// wantedの作成を背景へ送った。
+    sent: bool,
+    /// 枠と、それを求めたしきい値。枠がNoneならまとまりが上限を超えた。
+    regions: Option<(u8, Option<Vec<[u32; 4]>>)>,
+    /// Fieldより大きく表示するときの拡大（常に最近傍）。
+    pub resampling: resample::State,
+}
+
+impl Default for DiffMap {
+    fn default() -> Self {
+        Self {
+            image: None,
+            wanted: None,
+            since: Instant::now(),
+            sent: false,
+            regions: None,
+            resampling: resample::State::default(),
+        }
+    }
+}
+
+impl DiffMap {
+    /// 表示する画像（キーが今の表示と違うこともある）。
+    pub fn image(&self) -> Option<&Arc<RenderImage>> {
+        self.image.as_ref().map(|(_, image)| image)
+    }
+
+    /// 最後に求めた枠。Some(None)ならまとまりが上限を超えて枠を出さない。
+    pub fn regions(&self) -> Option<Option<&[[u32; 4]]>> {
+        self.regions.as_ref().map(|(_, regions)| regions.as_deref())
+    }
+
+    /// 今の表示に必要な画像のキー。変わったら、待ち時間の後に作り直す。
+    pub fn want(&mut self, key: MapKey) {
+        if self.wanted != Some(key) {
+            self.wanted = Some(key);
+            self.since = Instant::now();
+            self.sent = false;
+        }
+    }
+
+    /// 作り直す時期になっていれば、背景へ送る要求を返す。画像がまだ無ければ待たない。
+    pub fn due(&mut self, field: &Arc<diff::Field>) -> Option<MapRequest> {
+        let key = self.wanted?;
+        if self.sent || (self.image.is_some() && self.since.elapsed() < MAP_DELAY) {
+            return None;
+        }
+        self.sent = true;
+        let regions = self.regions.as_ref().map(|(threshold, _)| *threshold) != Some(key.threshold);
+        if !regions && self.image.as_ref().map(|(k, _)| *k) == Some(key) {
+            return None;
+        }
+        Some(MapRequest {
+            field: field.clone(),
+            key,
+            regions,
+        })
+    }
+
+    /// 背景で作った結果を反映する。別の不一致度（読み直す前の組）から作った結果と、
+    /// キーが今の表示と違う結果は捨てる（画像がまだ無ければ、届くまでの代わりに使う）。
+    /// 置き換えた画像は解放待ちへ移す。反映したらtrue。
+    pub fn accept(
+        &mut self,
+        drawn: DrawnMap,
+        field: &Arc<diff::Field>,
+        threshold: u8,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) -> bool {
+        if !Arc::ptr_eq(&drawn.field, field) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(regions) = drawn.regions
+            && drawn.key.threshold == threshold
+        {
+            self.regions = Some((threshold, regions));
+            changed = true;
+        }
+        if self.wanted == Some(drawn.key) || self.image.is_none() {
+            if let Some((_, old)) = self.image.replace((drawn.key, drawn.image)) {
+                retired.push(old);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// keyの作成が中止された（比較の世代が進んだ）。まだ必要なら、次のdueで送り直す。
+    pub fn retry(&mut self, key: MapKey) {
+        if self.wanted == Some(key) {
+            self.sent = false;
+        }
+    }
+
+    /// 画像と拡大結果を解放待ちへ移す。
+    fn retire(mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        self.resampling.clear(retired);
+        retired.extend(self.image.take().map(|(_, image)| image));
+    }
+}
+
 /// 比較中の状態。手放すときは必ず `retire` を通す（`resample::State` は破棄されても
 /// 補間結果を退役させないため、そのまま破棄するとGPUのテクスチャが残る）。
 pub struct Session {
     pub pair: Pair,
     /// 基準・現在・差分画像（ある場合）の順。
     pub members: Vec<Member>,
-    pub field: diff::Field,
+    /// 基準と現在の不一致度。差分マップを作る背景の処理と共有する。
+    pub field: Arc<diff::Field>,
     pub layout: Layout,
     /// 全メンバーで共有する倍率とパン。
     pub view: Viewport,
@@ -437,6 +611,9 @@ pub struct Session {
     pub opacity: f32,
     /// スワイプの境界線をドラッグしている。
     pub split_drag: bool,
+    /// 差分マップのしきい値（不一致度の0〜255）。これを超える画素を差分として示す。
+    pub threshold: u8,
+    pub map: DiffMap,
 }
 
 impl Session {
@@ -444,13 +621,15 @@ impl Session {
         Self {
             pair,
             members: loaded.members,
-            field: loaded.field,
+            field: Arc::new(loaded.field),
             layout,
             view,
             shown: 0,
             split: 0.5,
             opacity: 0.5,
             split_drag: false,
+            threshold: 0,
+            map: DiffMap::default(),
         }
     }
 
@@ -462,6 +641,7 @@ impl Session {
         self.shown = previous.shown.min(self.members.len() - 1);
         self.split = previous.split;
         self.opacity = previous.opacity;
+        self.threshold = previous.threshold;
     }
 
     /// 全メンバーを左上で揃えて収める枠（各メンバーの幅・高さの最大値）。
@@ -479,7 +659,7 @@ impl Session {
     /// 1枚の画像を描く領域。並べる表示では、領域の幅をメンバーの数で等分する。
     pub fn pane(&self, area: [f32; 2]) -> [f32; 2] {
         match self.layout {
-            Layout::Toggle | Layout::Swipe | Layout::Overlay => area,
+            Layout::Toggle | Layout::Swipe | Layout::Overlay | Layout::Difference => area,
             Layout::SideBySide => [area[0] / self.members.len() as f32, area[1]],
         }
     }
@@ -493,13 +673,16 @@ impl Session {
         )
     }
 
-    /// 保持している画像（元画像と補間結果）と容量。台帳とGPU画像の再利用判定に使う。
+    /// 保持している画像（元画像・補間結果・差分マップとその拡大結果）と容量。台帳とGPU画像の
+    /// 再利用判定に使う。
     pub fn images(&self) -> impl Iterator<Item = (ImageId, u64)> + '_ {
         self.members
             .iter()
             .flat_map(|member| {
                 std::iter::once(&member.image).chain(member.resampling.ready_images())
             })
+            .chain(self.map.image())
+            .chain(self.map.resampling.ready_images())
             .map(|image| (image.id, memory::image_bytes(image)))
     }
 
@@ -508,9 +691,16 @@ impl Session {
         self.field.bytes()
     }
 
-    /// 補間の集約した状態（上限によるGPU表示、エラー、補間待ち）。
+    /// 補間の集約した状態（上限によるGPU表示、エラー、補間待ち）。差分マップの拡大は、
+    /// 差分マップを表示しているときだけ含める。
     pub fn resampling(&self) -> (bool, Option<&String>, bool) {
-        let states = || self.members.iter().map(|member| &member.resampling);
+        let map = (self.layout == Layout::Difference).then_some(&self.map.resampling);
+        let states = || {
+            self.members
+                .iter()
+                .map(|member| &member.resampling)
+                .chain(map)
+        };
         (
             states().any(|state| state.fallback),
             states().find_map(|state| state.error.as_ref()),
@@ -524,14 +714,15 @@ impl Session {
         for member in &mut self.members {
             changed |= member.resampling.tick(retired);
         }
-        changed
+        changed | self.map.resampling.tick(retired)
     }
 
-    /// メモリー逼迫の段階2。補間結果を捨て、元画像のGPU表示に戻す。
+    /// メモリー逼迫の段階2。補間結果と差分マップの拡大結果を捨て、GPU表示に戻す。
     pub fn reduce(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         for member in &mut self.members {
             member.resampling.disable(true, retired);
         }
+        self.map.resampling.disable(true, retired);
     }
 
     /// スワイプの境界線の近く（xは表示領域の左端からの位置）を押したら、境界のドラッグを
@@ -567,15 +758,24 @@ impl Session {
             Layout::SideBySide => {}
             Layout::Swipe => self.split = step(self.split, 2.),
             Layout::Overlay => self.opacity = step(self.opacity, 5.),
+            // 0と255で止まる（255は段の倍数）。
+            Layout::Difference => {
+                self.threshold = match direction.signum() {
+                    1 => self.threshold.saturating_add(THRESHOLD_STEP),
+                    -1 => self.threshold.saturating_sub(THRESHOLD_STEP),
+                    _ => self.threshold,
+                };
+            }
         }
     }
 
-    /// セッションを手放す。元画像と補間結果を、GPUからの解放待ちへ移す。
+    /// セッションを手放す。元画像・補間結果・差分マップを、GPUからの解放待ちへ移す。
     pub fn retire(mut self, retired: &mut Vec<Arc<RenderImage>>) {
         for member in &mut self.members {
             member.resampling.clear(retired);
         }
         retired.extend(self.members.drain(..).map(|member| member.image));
+        self.map.retire(retired);
     }
 }
 
@@ -1042,6 +1242,210 @@ mod tests {
             assert_eq!(session.shown, 0);
             session.retire(&mut retired);
         }
+    }
+
+    /// 64×32の不一致度。左上の塊（不一致度10と100）、右下の1画素（200）、離れた1画素（255）。
+    fn graded_field() -> diff::Field {
+        let (width, height) = (64u32, 32u32);
+        let mut magnitude = vec![0u8; (width * height) as usize];
+        for (x, y, m) in [(2, 2, 10), (3, 2, 100), (50, 28, 200), (30, 5, 255)] {
+            magnitude[(y * width + x) as usize] = m;
+        }
+        let mut histogram = [0u64; 256];
+        for &m in &magnitude {
+            histogram[usize::from(m)] += 1;
+        }
+        diff::Field {
+            width,
+            height,
+            magnitude,
+            histogram,
+        }
+    }
+
+    fn opaque(image: &RenderImage) -> usize {
+        let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
+        pixels.iter().filter(|p| p[3] == 255).count()
+    }
+
+    #[test]
+    fn difference_threshold_steps_within_its_range_and_is_inherited() {
+        let mut session = session(&[[4, 4], [4, 4], [4, 4]]);
+        session.layout = Layout::Difference;
+        assert_eq!(session.pane([300., 200.]), [300., 200.]);
+        assert_eq!(session.threshold, 0);
+        // 既定の0より下には行かない。上げるときは5ずつで、255で止まる。
+        session.adjust(-1);
+        assert_eq!(session.threshold, 0);
+        session.adjust(1);
+        assert_eq!(session.threshold, 5);
+        for _ in 0..60 {
+            session.adjust(1);
+        }
+        assert_eq!(session.threshold, 255);
+        session.adjust(-1);
+        assert_eq!(session.threshold, 250);
+        // ほかの調整値は変えない。
+        assert_eq!(
+            (session.shown, session.split, session.opacity),
+            (0, 0.5, 0.5)
+        );
+        let mut reloaded = self::session(&[[4, 4], [4, 4]]);
+        reloaded.inherit(&session);
+        assert_eq!(reloaded.threshold, 250);
+        let mut retired = Vec::new();
+        session.retire(&mut retired);
+        reloaded.retire(&mut retired);
+    }
+
+    #[test]
+    fn raising_the_threshold_leaves_fewer_differences_and_outlines() {
+        let mut session = session(&[[64, 32], [64, 32]]);
+        session.field = Arc::new(graded_field());
+        session.layout = Layout::Difference;
+        let mut seen: Vec<(u8, u64, usize, usize)> = Vec::new();
+        while seen.last().is_none_or(|(threshold, ..)| *threshold < 255) {
+            let request = MapRequest {
+                field: session.field.clone(),
+                key: MapKey {
+                    size: [64, 32],
+                    threshold: session.threshold,
+                },
+                regions: true,
+            };
+            let drawn = draw_map(request, || false).unwrap();
+            let outlines = drawn.regions.clone().flatten().map_or(0, |r| r.len());
+            seen.push((
+                session.threshold,
+                session.field.differing(session.threshold),
+                opaque(&drawn.image),
+                outlines,
+            ));
+            session.adjust(1);
+        }
+        // 段ごとの差分画素数・差分マップの不透明な画素・枠の数は、しきい値とともに減っていく。
+        assert!(seen.windows(2).all(|pair| {
+            let ((_, d0, o0, r0), (_, d1, o1, r1)) = (pair[0], pair[1]);
+            d1 <= d0 && o1 <= o0 && r1 <= r0
+        }));
+        let at = |threshold: u8| *seen.iter().find(|s| s.0 == threshold).unwrap();
+        assert_eq!(at(0), (0, 4, 4, 3));
+        // 10の差は5を超えるが10を超えない。100の差が残るので、左上の枠は残る。
+        assert_eq!(at(5), (5, 4, 4, 3));
+        assert_eq!(at(10), (10, 3, 3, 3));
+        assert_eq!(at(100), (100, 2, 2, 2));
+        assert_eq!(at(200), (200, 1, 1, 1));
+        assert_eq!(at(255), (255, 0, 0, 0));
+        assert_eq!(session.field.max(), 255);
+        session.retire(&mut Vec::new());
+    }
+
+    #[test]
+    fn the_difference_map_is_redrawn_after_a_delay_and_ignores_stale_results() {
+        let field = Arc::new(graded_field());
+        let key = |size: [u32; 2], threshold| MapKey { size, threshold };
+        let mut map = DiffMap::default();
+        let mut retired = Vec::new();
+        // 表示に必要なキーが無ければ作らない。最初の画像は待たずに作る。
+        assert!(map.due(&field).is_none());
+        map.want(key([64, 32], 0));
+        let first = map.due(&field).unwrap();
+        assert!(first.regions);
+        assert!(map.due(&field).is_none(), "already sent");
+        let drawn = draw_map(first, || false).unwrap();
+        assert!(map.accept(drawn, &field, 0, &mut retired));
+        let image = map.image().unwrap().clone();
+        assert_eq!(u32::from(image.size(0).width), 64);
+        assert_eq!(map.regions().flatten().map(<[_]>::len), Some(3));
+        // 同じキーなら作り直さない。寸法が変わったら60ms待つ。しきい値が同じなら枠は求めない。
+        map.want(key([64, 32], 0));
+        assert!(map.due(&field).is_none());
+        map.want(key([16, 8], 0));
+        assert!(
+            map.due(&field).is_none(),
+            "waits while the size keeps changing"
+        );
+        map.since = Instant::now() - MAP_DELAY;
+        let smaller = map.due(&field).unwrap();
+        assert!(!smaller.regions);
+        // 1/4に縮小しても、離れた1画素の差は残る（左上の隣り合う2画素は1画素にまとまる）。
+        let smaller = draw_map(smaller, || false).unwrap();
+        assert_eq!(opaque(&smaller.image), 3);
+        // 届く前に表示が変わった結果と、別の組（読み直す前）の不一致度から作った結果は捨てる。
+        map.want(key([32, 16], 0));
+        assert!(!map.accept(smaller, &field, 0, &mut retired));
+        let other = Arc::new(graded_field());
+        let foreign = MapRequest {
+            field: other.clone(),
+            key: key([32, 16], 0),
+            regions: true,
+        };
+        let foreign = draw_map(foreign, || false).unwrap();
+        assert!(!map.accept(foreign, &field, 0, &mut retired));
+        assert_eq!(map.image().unwrap().id, image.id);
+        assert!(retired.is_empty());
+        // 中止された作成は、まだ必要なら送り直す。
+        map.since = Instant::now() - MAP_DELAY;
+        let wanted = map.due(&field).unwrap();
+        assert!(map.due(&field).is_none());
+        map.retry(key([1, 1], 0));
+        assert!(
+            map.due(&field).is_none(),
+            "a key no longer wanted is not retried"
+        );
+        map.retry(wanted.key);
+        let wanted = map.due(&field).unwrap();
+        assert!(draw_map(wanted, || true).is_none());
+        // 置き換えた画像は解放待ちへ移す。
+        let wanted = MapRequest {
+            field: field.clone(),
+            key: key([32, 16], 0),
+            regions: false,
+        };
+        assert!(map.accept(draw_map(wanted, || false).unwrap(), &field, 0, &mut retired));
+        assert_eq!(retired.iter().map(|i| i.id).collect::<Vec<_>>(), [image.id]);
+        assert_eq!(u32::from(map.image().unwrap().size(0).width), 32);
+        // 枠は今のしきい値で求めたものだけを使う。
+        map.want(key([32, 16], 100));
+        map.since = Instant::now() - MAP_DELAY;
+        let raised = draw_map(map.due(&field).unwrap(), || false).unwrap();
+        assert!(map.accept(raised, &field, 105, &mut retired));
+        assert_eq!(map.regions().flatten().map(<[_]>::len), Some(3));
+        map.want(key([32, 16], 105));
+        map.since = Instant::now() - MAP_DELAY;
+        let raised = draw_map(map.due(&field).unwrap(), || false).unwrap();
+        assert!(map.accept(raised, &field, 105, &mut retired));
+        assert_eq!(map.regions().flatten().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
+    fn the_session_holds_and_retires_the_difference_map() {
+        let mut session = session(&[[64, 32], [64, 32]]);
+        session.field = Arc::new(graded_field());
+        let key = MapKey {
+            size: [64, 32],
+            threshold: 0,
+        };
+        session.map.want(key);
+        let request = session.map.due(&session.field).unwrap();
+        let field = session.field.clone();
+        let drawn = draw_map(request, || false).unwrap();
+        assert!(session.map.accept(drawn, &field, 0, &mut Vec::new()));
+        // 差分マップも台帳とGPU画像の再利用判定に含める。
+        let map = session.map.image().unwrap().id;
+        let images: Vec<_> = session.images().collect();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[2], (map, 64 * 32 * 4));
+        // 差分マップの拡大の状態は、差分マップを表示しているときだけステータスに出す。
+        session.map.resampling.disable(true, &mut Vec::new());
+        session.layout = Layout::SideBySide;
+        assert!(!session.resampling().0);
+        session.layout = Layout::Difference;
+        assert!(session.resampling().0);
+        let mut retired = Vec::new();
+        session.retire(&mut retired);
+        assert!(retired.iter().any(|image| image.id == map));
+        assert_eq!(retired.len(), 3);
     }
 
     #[test]

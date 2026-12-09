@@ -391,6 +391,7 @@ compare-layout-toggle = Toggle
 compare-layout-side-by-side = Side by side
 compare-layout-swipe = Swipe
 compare-layout-overlay = Overlay
+compare-layout-difference = Difference map
 
 compare-loading = Loading the images to compare…
 compare-not-found = No matching image to compare was found
@@ -409,11 +410,14 @@ compare-status = { $view ->
 compare-status-shown = { "    " }Showing: { $role }
 compare-status-split = { "    " }Divider { $percent }%
 compare-status-opacity = { "    " }Current opacity { $percent }%
+compare-status-threshold = { "    " }Threshold { $threshold } (max difference { $max })
 compare-status-identical = { "    " }No differences
+compare-status-within-threshold = { "    " }No differences above the threshold
 compare-status-differing = { $count ->
         [one] { "    " }{ $differing } differing pixel ({ $ratio }%)
        *[other] { "    " }{ $differing } differing pixels ({ $ratio }%)
     }
+compare-status-regions-omitted = { "    " }Differences too scattered to outline
 compare-status-sizes = { "    " }Sizes differ (baseline { $baseline_width } × { $baseline_height }, current { $current_width } × { $current_height })
 compare-status-files = { "    " }Baseline: { $baseline }    Current: { $current }
 compare-status-files-diff = { "    " }Baseline: { $baseline }    Current: { $current }    Diff image: { $diff }

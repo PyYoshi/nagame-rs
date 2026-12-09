@@ -683,6 +683,7 @@ impl Viewer {
             self.live_dirty = true;
             cx.notify();
         }
+        self.request_diff_map(cx);
         while let Ok(response) = self.responses.try_recv() {
             if response.generation != self.generation {
                 continue;
