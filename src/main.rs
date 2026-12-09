@@ -3,6 +3,11 @@
 
 mod animation;
 mod bindings;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "比較モードの組み込みまで未使用")
+)]
+mod compare;
 mod decoder;
 #[cfg_attr(
     not(test),
