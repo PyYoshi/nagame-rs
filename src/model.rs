@@ -10,27 +10,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// 一覧に含める画像の拡張子。増やしたら `packaging/linux/nagame.desktop` の `MimeType` にも
+/// その形式の型を足す（テストが照合する）。
+const EXTENSIONS: [&str; 15] = [
+    "png", "jpg", "jpeg", "jpe", "gif", "bmp", "webp", "tif", "tiff", "ico", "icns", "avif",
+    "heif", "heic", "hif",
+];
+
 /// 拡張子から、一覧に含める対応形式か判定する。
 pub fn supported(path: &Path) -> bool {
-    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-        matches!(
-            s.to_ascii_lowercase().as_str(),
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "jpe"
-                | "gif"
-                | "bmp"
-                | "webp"
-                | "tif"
-                | "tiff"
-                | "ico"
-                | "avif"
-                | "heif"
-                | "heic"
-                | "hif"
-        )
-    })
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| EXTENSIONS.contains(&s.to_ascii_lowercase().as_str()))
 }
 
 /// 自然順の比較。大文字小文字を区別せず、数字の並びは先頭の0を除いた桁数と文字で比べる
@@ -453,6 +444,41 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_entry_registers_every_supported_extension() {
+        let desktop = include_str!("../packaging/linux/nagame.desktop");
+        let registered: Vec<&str> = desktop
+            .lines()
+            .find_map(|line| line.strip_prefix("MimeType="))
+            .unwrap()
+            .split_terminator(';')
+            .collect();
+        // shared-mime-infoが拡張子に割り当てる正式な型。ファイルマネージャーはこの型で
+        // アプリを探すので、別名（ICOの `image/x-icon` など）だけでは関連付かない環境がある。
+        let mime = |extension: &str| match extension {
+            "png" => "image/png",
+            "jpg" | "jpeg" | "jpe" => "image/jpeg",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "webp" => "image/webp",
+            "tif" | "tiff" => "image/tiff",
+            "ico" => "image/vnd.microsoft.icon",
+            "icns" => "image/x-icns",
+            "avif" => "image/avif",
+            "heif" | "heic" | "hif" => "image/heif",
+            other => panic!("{other} has no MIME type in this test"),
+        };
+        for extension in EXTENSIONS {
+            assert!(supported(Path::new(&format!(
+                "a.{}",
+                extension.to_uppercase()
+            ))));
+            assert!(registered.contains(&mime(extension)), "{extension}");
+        }
+        assert!(registered.contains(&"application/pdf"));
+        assert!(!supported(Path::new("a.txt")) && !supported(Path::new("png")));
+    }
 
     #[test]
     fn natural_order_handles_large_numbers_and_japanese() {

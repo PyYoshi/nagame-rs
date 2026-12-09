@@ -264,6 +264,10 @@ heif-limit = HEIF image exceeds the decoded size limit
 
 rgba-plane-missing = RGBA plane is missing
 
+icns-no-image = The ICNS file has no image that can be shown
+
+icon-data-corrupt = The icon's image data is corrupt
+
 image-too-large = Image is too large
 
 save-extension = Choose an output extension: PNG/JPEG/GIF/BMP/WebP/TIFF/ICO
@@ -274,7 +278,7 @@ save-path-invalid = Invalid output path
 
 clipboard-input-failed = Cannot open clipboard input
 
-supported-formats = Supported formats: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / AVIF / HEIF / HEIC / PDF
+supported-formats = Supported formats: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / AVIF / HEIF / HEIC / PDF
 
 parent-missing = No parent folder
 
