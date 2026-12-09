@@ -230,6 +230,8 @@ pub struct CompareStatus<'a> {
 
 /// 前へ・次への操作で変わる、表示方法ごとの調整値。
 pub enum CompareAdjustment<'a> {
+    /// 調整値の無い表示方法。
+    None,
     /// 切り替えで見せている役割の名前。
     Shown(&'a str),
 }
@@ -338,6 +340,7 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
         percent = format!("{:.0}", status.percent)
     );
     match status.adjustment {
+        CompareAdjustment::None => {}
         CompareAdjustment::Shown(role) => {
             text.push_str(&tr!("compare-status-shown", role = role));
         }
@@ -709,13 +712,17 @@ mod tests {
 
     #[test]
     fn compare_status_lists_the_layout_statistics_and_files() {
-        let status = |differing, sizes, diff| {
+        let status = |differing, sizes, diff: Option<&str>| {
             without_isolates(&compare_status(CompareStatus {
                 layout: "LAYOUT",
                 frame: [1280., 720.],
                 percent: 49.6,
                 fit: true,
-                adjustment: CompareAdjustment::Shown("ROLE"),
+                // 調整値は、ある表示方法でだけ出す。
+                adjustment: match diff {
+                    Some(_) => CompareAdjustment::None,
+                    None => CompareAdjustment::Shown("ROLE"),
+                },
                 differing,
                 total: 1280 * 720,
                 sizes,
@@ -741,6 +748,7 @@ mod tests {
         for part in ["12,345", "1.34%", "1280 × 800", "d.png"] {
             assert!(differing.contains(part), "{part}: {differing}");
         }
+        assert!(!differing.contains("ROLE"), "{differing}");
         assert_ne!(
             identical.replace("ROLE", ""),
             status(1, None, None).replace("ROLE", "")

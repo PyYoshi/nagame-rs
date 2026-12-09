@@ -184,6 +184,40 @@ impl Viewer {
                 .child(images.swap_remove(session.shown))
                 .child(badge(session.members[session.shown].role.label()))
                 .into_any_element(),
+            compare::Layout::SideBySide => {
+                // ペインの左端も物理画素へ丸める。画像はペインの中で同じ位置に置くので、
+                // どのペインでも同じ画素が同じ場所に来る。
+                let count = images.len() as f32;
+                let edge = |index: usize| {
+                    (area[0] * index as f32 / count * device_scale).round() / device_scale
+                };
+                let panes = images.into_iter().zip(&session.members).enumerate();
+                content
+                    .children(panes.map(|(index, (image, member))| {
+                        div()
+                            .absolute()
+                            .left(px(edge(index)))
+                            .top_0()
+                            .w(px(edge(index + 1) - edge(index)))
+                            .h(px(area[1]))
+                            .overflow_hidden()
+                            .child(image)
+                            .child(badge(member.role.label()))
+                            // ペインの間の区切り線。
+                            .when(index > 0, |pane| {
+                                pane.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .w(px(1.))
+                                        .h(px(area[1]))
+                                        .bg(rgb(0x4a5466)),
+                                )
+                            })
+                    }))
+                    .into_any_element()
+            }
         })
     }
 
@@ -201,6 +235,7 @@ impl Viewer {
             fit: session.view.fit,
             adjustment: match session.layout {
                 compare::Layout::Toggle => i18n::CompareAdjustment::Shown(&shown),
+                compare::Layout::SideBySide => i18n::CompareAdjustment::None,
             },
             differing: session.field.differing(0),
             total: session.field.total(),

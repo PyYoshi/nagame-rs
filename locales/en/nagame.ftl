@@ -388,6 +388,7 @@ compare-baseline = Baseline
 compare-current = Current
 compare-diff-image = Diff image
 compare-layout-toggle = Toggle
+compare-layout-side-by-side = Side by side
 
 compare-loading = Loading the images to compare…
 compare-not-found = No matching image to compare was found

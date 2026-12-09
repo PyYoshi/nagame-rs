@@ -383,6 +383,7 @@ compare-baseline = 基準
 compare-current = 現在
 compare-diff-image = 差分画像
 compare-layout-toggle = 切り替え
+compare-layout-side-by-side = 並べる
 
 compare-loading = 比較する画像を読み込み中…
 compare-not-found = 組になる画像が見つかりません

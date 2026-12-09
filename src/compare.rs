@@ -282,17 +282,20 @@ impl Pair {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Layout {
     /// 1枚ずつ切り替えて見せる。
-    #[default]
     Toggle,
+    /// 領域を等分して全メンバーを並べる。
+    #[default]
+    SideBySide,
 }
 
 impl Layout {
     /// Tabで切り替える順。
-    pub const ALL: &'static [Self] = &[Self::Toggle];
+    pub const ALL: &'static [Self] = &[Self::Toggle, Self::SideBySide];
 
     pub fn label(self) -> String {
         match self {
             Self::Toggle => tr!("compare-layout-toggle"),
+            Self::SideBySide => tr!("compare-layout-side-by-side"),
         }
     }
 
@@ -453,10 +456,11 @@ impl Session {
         [side(0), side(1)]
     }
 
-    /// 1枚の画像を描く領域。
+    /// 1枚の画像を描く領域。並べる表示では、領域の幅をメンバーの数で等分する。
     pub fn pane(&self, area: [f32; 2]) -> [f32; 2] {
         match self.layout {
             Layout::Toggle => area,
+            Layout::SideBySide => [area[0] / self.members.len() as f32, area[1]],
         }
     }
 
@@ -517,6 +521,7 @@ impl Session {
                 let count = self.members.len() as isize;
                 self.shown = (self.shown as isize + direction.signum()).rem_euclid(count) as usize;
             }
+            Layout::SideBySide => {}
         }
     }
 
@@ -909,6 +914,28 @@ mod tests {
         session.retire(&mut retired);
         reloaded.retire(&mut retired);
         assert_eq!(retired.len(), 5);
+    }
+
+    #[test]
+    fn side_by_side_splits_the_area_and_shares_one_scale() {
+        let mut retired = Vec::new();
+        for (sizes, pane) in [
+            (&[[400, 300], [400, 300]][..], [300., 300.]),
+            (&[[400, 300], [400, 300], [400, 300]][..], [200., 300.]),
+        ] {
+            let mut session = session(sizes);
+            session.layout = Layout::SideBySide;
+            assert_eq!(session.pane([600., 300.]), pane);
+            // フィットの倍率は1ペインに枠が収まる値で、全ペインが同じ表示（view）を使う。
+            let scale = session
+                .view
+                .scale(session.frame(), session.pane([600., 300.]));
+            assert_eq!(scale, pane[0] / 400.);
+            // 並べる表示には、前へ・次へで変える値が無い。
+            session.adjust(1);
+            assert_eq!(session.shown, 0);
+            session.retire(&mut retired);
+        }
     }
 
     #[test]
