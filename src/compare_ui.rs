@@ -864,35 +864,24 @@ impl Viewer {
         .detach();
     }
 
-    /// 比較中のステータスバー。
+    /// 比較中のステータスバー（読み取り値）。表示方法と調整値は比較バーに出す。
     pub(super) fn compare_status(&self, area: [f32; 2]) -> Option<String> {
         let session = self.compare.as_ref()?;
         let frame = session.frame();
         let (baseline, current) = (&session.members[0], &session.members[1]);
         let name = |member: &compare::Member| compare::file_name(&member.path);
-        let shown = session.members[session.shown].role.label();
-        let threshold = match session.layout {
-            compare::Layout::Difference => session.threshold,
-            _ => 0,
-        };
+        // 差分の画素数は、差分マップではしきい値を超える数、ほかの表示方法ではしきい値0での数。
+        let difference = session.layout == Layout::Difference;
+        let threshold = if difference { session.threshold } else { 0 };
         Some(i18n::compare_status(i18n::CompareStatus {
-            layout: &session.layout.label(),
             frame,
             percent: session.view.scale(frame, session.pane(area)) * 100.,
             fit: session.view.fit,
-            adjustment: match session.layout {
-                compare::Layout::Toggle => i18n::CompareAdjustment::Shown(&shown),
-                compare::Layout::SideBySide => i18n::CompareAdjustment::None,
-                compare::Layout::Swipe => i18n::CompareAdjustment::Split(session.split),
-                compare::Layout::Overlay => i18n::CompareAdjustment::Opacity(session.opacity),
-                compare::Layout::Difference => i18n::CompareAdjustment::Threshold {
-                    threshold,
-                    max: session.field.max(),
-                    omitted: matches!(session.map.regions(), Some(None)),
-                },
-            },
             differing: session.field.differing(threshold),
             total: session.field.total(),
+            threshold,
+            max: session.field.max(),
+            omitted: difference && matches!(session.map.regions(), Some(None)),
             sizes: (baseline.size != current.size).then_some([baseline.size, current.size]),
             baseline: &name(baseline),
             current: &name(current),

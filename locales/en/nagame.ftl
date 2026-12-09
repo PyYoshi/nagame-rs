@@ -417,22 +417,20 @@ compare-too-large = The images to compare are too large (needs { $required } MiB
 compare-load-error = Could not load { $filename }: { $error }
 compare-unavailable = Not available in comparison mode
 
-# Status bar. compare-status is followed by items that each start with four spaces.
+# Status bar (readings). compare-status is followed by items that each start with four spaces.
+# The layout and its adjustment are shown in the comparison bar.
 # The number of differing pixels arrives as a grouped string, so the plural is selected by count.
 compare-status = { $view ->
-        [fit] Compare: { $layout }    { $width } × { $height }    { $percent }% · Fit
-       *[normal] Compare: { $layout }    { $width } × { $height }    { $percent }%
+        [fit] { $width } × { $height }    { $percent }% · Fit
+       *[normal] { $width } × { $height }    { $percent }%
     }
-compare-status-shown = { "    " }Showing: { $role }
-compare-status-split = { "    " }Divider { $percent }%
-compare-status-opacity = { "    " }Current opacity { $percent }%
-compare-status-threshold = { "    " }Threshold { $threshold } (max difference { $max })
 compare-status-identical = { "    " }No differences
 compare-status-within-threshold = { "    " }No differences above the threshold
 compare-status-differing = { $count ->
         [one] { "    " }{ $differing } differing pixel ({ $ratio }%)
        *[other] { "    " }{ $differing } differing pixels ({ $ratio }%)
     }
+compare-status-max = { "    " }Max difference { $max }
 compare-status-regions-omitted = { "    " }Differences too scattered to outline
 compare-status-sizes = { "    " }Sizes differ (baseline { $baseline_width } × { $baseline_height }, current { $current_width } × { $current_height })
 compare-status-files = { "    " }Baseline: { $baseline }    Current: { $current }

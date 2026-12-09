@@ -209,42 +209,27 @@ pub struct ImageStatus<'a> {
     pub slideshow: bool,
 }
 
-/// ステータスバーに出す、比較モードの状態。
+/// ステータスバーに出す、比較モードの状態。表示方法と調整値は比較バーに出すので含めない。
 pub struct CompareStatus<'a> {
-    /// 表示方法の名前。
-    pub layout: &'a str,
     /// 全メンバーを収める枠の寸法。
     pub frame: [f32; 2],
     pub percent: f32,
     pub fit: bool,
-    pub adjustment: CompareAdjustment<'a>,
     /// 基準と現在で違う画素の数（差分マップではしきい値を超える画素の数）と、枠の画素数。
     pub differing: u64,
     pub total: u64,
+    /// differingを数えたしきい値（差分マップ以外では0）。0より大きければ、差が無いことを
+    /// 「しきい値を超える差分なし」と出す。
+    pub threshold: u8,
+    /// 組の最大の不一致度（0〜255）。どの表示方法でも出す。
+    pub max: u8,
+    /// 差分のまとまりが多すぎて、差分マップに枠を出していない。
+    pub omitted: bool,
     /// 基準と現在の寸法が違う場合の、それぞれの寸法。
     pub sizes: Option<[[u32; 2]; 2]>,
     pub baseline: &'a str,
     pub current: &'a str,
     pub diff: Option<&'a str>,
-}
-
-/// 前へ・次への操作で変わる、表示方法ごとの調整値。
-pub enum CompareAdjustment<'a> {
-    /// 調整値の無い表示方法。
-    None,
-    /// 切り替えで見せている役割の名前。
-    Shown(&'a str),
-    /// スワイプの境界の位置（0〜1）。
-    Split(f32),
-    /// 重ねる表示での、現在の不透明度（0〜1）。
-    Opacity(f32),
-    /// 差分マップのしきい値と最大の不一致度（どちらも0〜255）。omittedは、差分のまとまりが
-    /// 多すぎて枠を出していない。
-    Threshold {
-        threshold: u8,
-        max: u8,
-        omitted: bool,
-    },
 }
 
 pub fn settings_read_error(error: &str) -> String {
@@ -360,40 +345,10 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
     let mut text = tr!(
         "compare-status",
         view = if status.fit { "fit" } else { "normal" },
-        layout = status.layout,
         width = status.frame[0],
         height = status.frame[1],
         percent = format!("{:.0}", status.percent)
     );
-    let mut threshold = 0;
-    let mut omitted = false;
-    match status.adjustment {
-        CompareAdjustment::None => {}
-        CompareAdjustment::Shown(role) => {
-            text.push_str(&tr!("compare-status-shown", role = role));
-        }
-        CompareAdjustment::Split(split) => text.push_str(&tr!(
-            "compare-status-split",
-            percent = format!("{:.0}", split * 100.)
-        )),
-        CompareAdjustment::Opacity(opacity) => text.push_str(&tr!(
-            "compare-status-opacity",
-            percent = compare_percent(opacity)
-        )),
-        CompareAdjustment::Threshold {
-            threshold: value,
-            max,
-            omitted: outlines_omitted,
-        } => {
-            threshold = value;
-            omitted = outlines_omitted;
-            text.push_str(&tr!(
-                "compare-status-threshold",
-                threshold = magnitude_fraction(value),
-                max = magnitude_fraction(max)
-            ));
-        }
-    }
     text.push_str(&if status.differing > 0 {
         tr!(
             "compare-status-differing",
@@ -401,12 +356,16 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
             differing = grouped(status.differing),
             ratio = differing_ratio(status.differing, status.total)
         )
-    } else if threshold > 0 {
+    } else if status.threshold > 0 {
         tr!("compare-status-within-threshold")
     } else {
         tr!("compare-status-identical")
     });
-    if omitted {
+    text.push_str(&tr!(
+        "compare-status-max",
+        max = magnitude_fraction(status.max)
+    ));
+    if status.omitted {
         text.push_str(&tr!("compare-status-regions-omitted"));
     }
     if let Some([baseline, current]) = status.sizes {
@@ -577,14 +536,11 @@ mod tests {
                 "size",
                 "file_size",
                 "key",
-                "layout",
-                "role",
                 "differing",
                 "ratio",
                 "baseline",
                 "current",
                 "diff",
-                "threshold",
                 "max",
             ] {
                 args.set(key, "test {literal}");
@@ -767,91 +723,74 @@ mod tests {
     }
 
     #[test]
-    fn compare_status_lists_the_layout_statistics_and_files() {
-        let status = |differing, sizes, diff: Option<&str>| {
+    fn compare_status_lists_the_statistics_and_files() {
+        let status = |differing, threshold, max, omitted, sizes, diff: Option<&str>| {
             without_isolates(&compare_status(CompareStatus {
-                layout: "LAYOUT",
                 frame: [1280., 720.],
                 percent: 49.6,
                 fit: true,
-                // 調整値は、ある表示方法でだけ出す。
-                adjustment: match diff {
-                    Some(_) => CompareAdjustment::None,
-                    None => CompareAdjustment::Shown("ROLE"),
-                },
                 differing,
                 total: 1280 * 720,
+                threshold,
+                max,
+                omitted,
                 sizes,
                 baseline: "a {diff}.png",
                 current: "b.png",
                 diff,
             }))
         };
-        let identical = status(0, None, None);
-        for part in [
-            "LAYOUT",
-            "1280 × 720",
-            "50%",
-            "ROLE",
-            "a {diff}.png",
-            "b.png",
-        ] {
+        let message = |text: String| without_isolates(&text).trim().to_owned();
+        let identical = status(0, 0, 0, false, None, None);
+        for part in ["1280 × 720", "50%", "a {diff}.png", "b.png"] {
             assert!(identical.contains(part), "{part}: {identical}");
+        }
+        assert!(identical.contains(&message(tr!("compare-status-identical"))));
+        // 表示方法と調整値は比較バーに出すので、ステータスバーには出さない。
+        for removed in [
+            tr!("compare-layout-toggle"),
+            tr!("compare-layout-side-by-side"),
+            tr!("compare-layout-difference"),
+            tr!("compare-bar-threshold"),
+        ] {
+            assert!(!identical.contains(&removed), "{removed}: {identical}");
         }
         // 差分の画素数は桁を区切り、割合を添える。寸法が違う組と差分画像は、ある場合だけ出す。
         assert!(!identical.contains("d.png") && !identical.contains("800"));
-        let differing = status(12_345, Some([[1280, 720], [1280, 800]]), Some("d.png"));
+        let differing = status(
+            12_345,
+            0,
+            247,
+            false,
+            Some([[1280, 720], [1280, 800]]),
+            Some("d.png"),
+        );
         for part in ["12,345", "1.34%", "1280 × 800", "d.png"] {
             assert!(differing.contains(part), "{part}: {differing}");
         }
-        assert!(!differing.contains("ROLE"), "{differing}");
-        let adjusted = |adjustment| {
-            without_isolates(&compare_status(CompareStatus {
-                layout: "LAYOUT",
-                frame: [1., 1.],
-                percent: 100.,
-                fit: false,
-                adjustment,
-                differing: 0,
-                total: 1,
-                sizes: None,
-                baseline: "a",
-                current: "b",
-                diff: None,
-            }))
-        };
-        assert!(adjusted(CompareAdjustment::Split(0.52)).contains("52%"));
-        assert!(adjusted(CompareAdjustment::Opacity(0.05)).contains(" 5%"));
-        // 差分マップのしきい値と最大の差は0〜1で出す。枠を出せないときはその旨を足す。
-        let threshold = |threshold, max, omitted| {
-            adjusted(CompareAdjustment::Threshold {
-                threshold,
-                max,
-                omitted,
-            })
-        };
-        let outlined = threshold(5, 247, false);
-        assert!(
-            outlined.contains("0.02") && outlined.contains("0.97"),
-            "{outlined}"
-        );
-        assert!(threshold(0, 1, false).contains("<0.01"));
-        let message = |text: String| without_isolates(&text).trim().to_owned();
+        // 最大の差は、しきい値によらず独立した項目として0〜1の小数2桁で出す。0でない値を0.00に
+        // しない。
+        let max = |value| message(tr!("compare-status-max", max = magnitude_fraction(value)));
+        assert!(differing.contains(&max(247)) && max(247).contains("0.97"));
+        assert!(identical.contains(&max(0)) && max(0).contains("0.00"));
+        assert!(status(1, 0, 1, false, None, None).contains(&max(1)));
+        assert!(max(1).contains("<0.01"));
+        assert_eq!(magnitude_fraction(5), "0.02");
+        // 枠を出せないときはその旨を足す。
         let omitted = message(tr!("compare-status-regions-omitted"));
-        assert!(!outlined.contains(&omitted));
-        assert!(threshold(5, 247, true).contains(&omitted));
+        assert!(!differing.contains(&omitted));
+        assert!(status(9, 5, 247, true, None, None).contains(&omitted));
         // しきい値を超える差が無いことは、差がまったく無いことと区別する。
         let within = message(tr!("compare-status-within-threshold"));
-        assert!(threshold(5, 0, false).contains(&within));
-        assert!(!threshold(0, 0, false).contains(&within));
-        assert_ne!(
-            identical.replace("ROLE", ""),
-            status(1, None, None).replace("ROLE", "")
-        );
+        assert!(status(0, 5, 3, false, None, None).contains(&within));
+        assert!(!identical.contains(&within));
+        assert_ne!(identical, status(1, 0, 0, false, None, None));
         // 1画素だけの差を0.00%にしない。
         assert_eq!(differing_ratio(1, 1280 * 720), "<0.01");
         assert_eq!(differing_ratio(0, 1280 * 720), "0.00");
         assert_eq!(differing_ratio(50, 100), "50.00");
         assert_eq!(differing_ratio(0, 0), "0.00");
+        assert_eq!(compare_percent(0.05), "5");
+        assert_eq!(compare_percent(0.524), "52");
     }
 }

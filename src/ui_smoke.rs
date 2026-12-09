@@ -527,8 +527,15 @@ async fn compare_check(
                 session.map.regions(),
                 Some(Some(&[[20, 30, 10, 6], [150, 90, 1, 1]][..]))
             );
+            // ステータスバーは読み取り値だけを出す。しきい値（0.02）は比較バーに出し、最大差は
+            // 独立した項目として出す。
             let status = v.compare_status(v.area(window)).unwrap();
-            assert!(status.contains("0.02"), "{status}");
+            let max = crate::i18n::magnitude_fraction(session.field.max());
+            assert!(
+                !status.contains("0.02") && status.contains(&max),
+                "{status}"
+            );
+            assert!(!status.contains(&crate::compare::Layout::Difference.label()));
         })
         .unwrap();
     snapshot("compare Difference reduced").await;

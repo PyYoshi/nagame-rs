@@ -412,18 +412,16 @@ compare-too-large = 比較する画像が大きすぎます（必要 { $required
 compare-load-error = { $filename } を読み込めません: { $error }
 compare-unavailable = 比較モードではこの操作を使えません
 
-# ステータスバー。compare-status に、空白4つで始まる項目を続けて並べる。
+# ステータスバー（読み取り値）。compare-status に、空白4つで始まる項目を続けて並べる。
+# 表示方法と調整値は比較バーに出す。
 compare-status = { $view ->
-        [fit] 比較: { $layout }    { $width } × { $height }    { $percent }% · フィット
-       *[normal] 比較: { $layout }    { $width } × { $height }    { $percent }%
+        [fit] { $width } × { $height }    { $percent }% · フィット
+       *[normal] { $width } × { $height }    { $percent }%
     }
-compare-status-shown = { "    " }表示: { $role }
-compare-status-split = { "    " }境界 { $percent }%
-compare-status-opacity = { "    " }現在の不透明度 { $percent }%
-compare-status-threshold = { "    " }しきい値 { $threshold }（最大差 { $max }）
 compare-status-identical = { "    " }差分なし
 compare-status-within-threshold = { "    " }しきい値を超える差分なし
 compare-status-differing = { "    " }差分 { $differing } px（{ $ratio }%）
+compare-status-max = { "    " }最大差 { $max }
 compare-status-regions-omitted = { "    " }差分が散らばっているため枠を省略
 compare-status-sizes = { "    " }寸法が異なります（基準 { $baseline_width } × { $baseline_height }、現在 { $current_width } × { $current_height }）
 compare-status-files = { "    " }基準: { $baseline }    現在: { $current }
