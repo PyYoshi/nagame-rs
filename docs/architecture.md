@@ -17,6 +17,9 @@
 | [animation.rs](../src/animation.rs) | `Stream`, `Player`, `Chunk`, `Clip` | GIFの逐次デコードスレッド、チャンク化、全フレーム保持と逐次デコードの切り替え、再生の時刻管理 |
 | [memory.rs](../src/memory.rs) | `Budget`, `Ledger`, `current`, `start_monitor` | メモリー予算、画素データの台帳、メモリー逼迫の検知、glibcの返却設定 |
 | [resample.rs](../src/resample.rs) | `Algorithm`, `State`, `Vector` | 表示専用リサイズのワーカー（文字・図形を含むPDFのページは拡大時に描き直す）、要求の集約、古い結果の破棄 |
+| [diff.rs](../src/diff.rs) | `Field`, `magnitude`, `compare`, `render`, `regions` | 比較する2枚の画素ごとの不一致度（YIQ色差）と統計、差分マップの着色と最大値での縮小、差分のまとまりの矩形。GPUIに依存しない |
+| [compare.rs](../src/compare.rs) | `Pair`, `detect`, `opening`, `load`, `Session`, `DiffMap` | 比較モードの組と役割、命名規則からの相方の検出、起動引数の振り分け、組の読み込みと予算の検査、比較中の状態（表示方法・共有の倍率・調整値）、差分マップの作り直し |
+| [compare_ui.rs](../src/compare_ui.rs) | `compare_content`, `compare_key`, `compare_command`, `compare_status` | 比較中の描画（表示方法ごとの配置・差分マップ・枠）、固定キー（Tab・Esc）、コマンドの振り分け、スワイプの境界のドラッグ、ステータス |
 | [settings.rs](../src/settings.rs) | `Settings`, `BoundaryAction`, `SortOrder` | 設定値、既定値、正規化、JSONの読み書き |
 | [window_state.rs](../src/window_state.rs) | `WindowState`, `restore_position` | 通常サイズ・位置・最大化の保存、画面変更時の補正、X11の位置復元 |
 | [settings_ui.rs](../src/settings_ui.rs) | `Tab`, `Field`, `Selector` | 設定の下書き編集、候補一覧、キー割り当ての入力 |
@@ -35,7 +38,7 @@ sequenceDiagram
     participant A as バックグラウンドの一覧探索
     participant D as pipelineワーカー
     participant R as resampleワーカー
-    V->>A: resolve_album（世代を更新）
+    V->>A: resolve（世代を更新）
     A-->>V: Album（同じ世代だけ採用）
     V->>D: load → Request
     D->>D: キャッシュ参照 / デコード / 見開き / 回転
@@ -49,7 +52,7 @@ sequenceDiagram
 
 `Viewer::new` は設定を読み、デコード用とリサイズ用のワーカーを用意する。約8msごとのtickerが `Viewer::tick` を呼び、結果の受信と自動送りを行う。UI状態は `Viewer` が所有し、ワーカーはGPUIのWindowを操作しない。
 
-`open` はファイル／フォルダの指定を `resolve_album` へ渡す。ディレクトリ列挙とソートはバックグラウンドで行い、完了時に世代を照合する。採用した `Album` から `load` が現在ページ、回転、見開き候補、先読み候補を送る。空の一覧では画像を消し、進行中の要求を無効にする。
+`open`（`open_with`）はファイル／フォルダの指定を `resolve` へ渡す。ディレクトリ列挙とソートはバックグラウンドで行い、完了時に世代を照合する。比較の組も返った場合は、一覧を表示してから比較を始める（[比較モード](#比較モード)）。組を返さない呼び出し元は薄いラッパーの `resolve_album` を使う。採用した `Album` から `load` が現在ページ、回転、見開き候補、先読み候補を送る。空の一覧では画像を消し、進行中の要求を無効にする。
 
 `pipeline::worker` は単一スレッドで、待っている要求を最新のものへまとめる。世代が違う返却はViewerが捨てる。静止画像のデコード途中は中断しない。単独表示のGIF（中身で判定し、判定できない場合だけ拡張子。後述の `sniff`）は `animation::Stream` を開始し、先頭チャンクが揃った時点で `Motion::Stream` として返す。回転もデコードスレッドがフレームごとに適用する。見開きのGIFページは先頭フレームだけの静止画として扱い、キャッシュのキーでアニメーションの結果と区別する。
 
@@ -65,6 +68,7 @@ LRUは最大8エントリーで、容量は予算からViewerだけが持つ画�
 | `Decoded.frames` / `Loaded.image` / `Viewer.image` | **BGRA**。元の解像度を保持し、見開き・追加回転の結果もここへ揃える。GIFでは先頭チャンク（先頭フレーム） |
 | `animation::Chunk` | BGRA。GIFの連続するフレームを1〜16枚（16 MiBまで）まとめた `RenderImage` |
 | `resample::State` の処理済み画像 | BGRA。現在の表示サイズ専用 |
+| `compare::Member.image` / 差分マップ | BGRA。比較のメンバーは元の解像度の1フレーム。差分マップは表示寸法と不一致度の寸法の小さい方 |
 | `viewer_io::rgba_pixels` の出力 | RGBA。保存・外部コピー向けに赤と青を戻す |
 
 `image::RgbaImage` / `Frame` という型名でも、表示経路では中身がBGRAの場合がある。色順は型名から判断せず、この境界を守る。保存・コピーには `Viewer.image` を使い、表示用リサイズの結果を使わない。
@@ -127,9 +131,23 @@ PDFiumは補助プロセス（同じ実行ファイルを `--pdf-helper` で起�
 - 見開きの描き直しは、2ページを共通の倍率で描いてパイプラインと同じ配置で並べる（`PdfPage.spread`）。
 - メモリー逼迫の段階1で補助プロセスの文書を閉じさせ、段階2で停止させる。補助プロセスのメモリーは台帳の外で、`NAGAME_PROFILE` のログにRSSを出す。
 
+### 比較モード
+
+比較中は `Viewer.compare`（`compare::Session`）が組の全画像と表示状態を持ち、通常側の画像（`Viewer.image`）は持たない。調査・選定・決定事項は [画像比較モード](compare.md) を参照する。
+
+- 組は `pipeline::Loader` とキャッシュを通さない。`compare::load` が1つの背景タスクで全メンバーをデコードし、基準と現在の不一致度（`diff::Field`）まで求めて返す。読む前に `decoder::dimensions` で「各メンバーの幅×高さ×4の合計＋枠（幅・高さの最大値）の画素数×5 ≤ `Budget::total`」を確かめ、各メンバーは `Budget::still` でデコードする。GIF等は先頭フレームだけ。
+- 準備してから切り替える。読み込みに成功したときだけ `show_compare` が通常側を手放し（`clear_image`、`generation` を進めて `requests.cancel`）、セッションを入れる。失敗は通知だけで、通常の表示が残る。比較中の読み直し（F5・入れ替え）は、`Session::inherit` で表示方法・倍率・調整値を引き継ぎ、前のセッションを退役させる。
+- 世代: 比較の検出・読み込み・差分マップの作成は `compare_generation`（`Arc<AtomicU64>`）で管理する。始めるたびに進め、背景の処理はこれで中止し、結果は同じ世代のときだけ使う。比較に入る前は通常側の `generation` も照合する。比較中は設定の保存でも `generation` が進むため、比較の世代だけを見る。差分マップの結果は、世代に加えて作った元の `Field` が今のセッションのものか（`Arc::ptr_eq`）と、寸法・しきい値のキー（`DiffMap::accept`）を照合する。世代が進んでも同じ `Field` を表示している（読み直しの失敗）なら、中止した作成を送り直す。
+- `load()` の先頭で、比較中は通常側を読まない。設定の保存が並べ替えの後に `load(true)` を呼ぶため。
+- 寿命: セッションは `Session::retire(self, &mut retired)` でだけ手放す。`resample::State` は破棄されても補間結果を退役させないため、そのまま破棄するとテクスチャが残る。`close_compare` はセッションを `take` して `retire` し、32 MiB以上を手放したら500ms後の `malloc_trim` を予約する。`open_with` の先頭と、別の画像へ移るコマンドもこの経路で比較を終える。
+- 台帳: `Session::images`（メンバーの元画像・補間結果・差分マップ・その拡大）を `Viewer::live_images` に連結する。台帳の `Holder::Viewer` とテクスチャ解放の除外判定（`live_ids`）の元なので、漏らすと表示中のテクスチャが解放される。不一致度は画像ではないので `Ledger::set_other` で数える。この量は `held` に加わり、キャッシュから見て外側の保持量になる（キャッシュの容量が減る）。置き換えた差分マップと補間結果は `Viewer.retired` へ移す。
+- 描画: `compare_content` は全メンバーの表示用リサイズを準備し、画像を退役させることがあるため、`render` の退役の処理より前に呼ぶ。比較中は通常側の `resampling` を無効にする。全メンバーを共有の `Viewport`（枠は幅・高さの最大値）で左上に揃え、位置と寸法を物理画素へ丸める。`img` は `ObjectFit::Fill` でIDを付けない。スワイプは現在を全面に描き、原点0のラッパーで基準を切り抜く（2枚の位置を同じ値にして丸めを揃える）。補間の上限は `Budget::resample / (メンバー数 + 1)`（差分マップの拡大の分を含む）。差分マップは表示寸法と `Field` の寸法の小さい方で背景で作り（縮小は最大値）、`Field` より大きく表示するときは専用の `resample::State` で最近傍で拡大する。
+- 逼迫: 段階2で `Session::reduce` が全メンバーの補間結果と差分マップの拡大を捨てる。
+- 入力: `Viewer::key` は情報画面の後に `compare_key`（Tab・Shift+Tab・Esc）を処理し、`command` は先頭で `compare_command` に振り分ける。比較中は `reversed_manga_controls` が偽になる（左右は調整値の増減）。
+
 ### テクスチャの退役
 
-`clear_image`、リサイズ画像の置換、逐次デコードで再生済みになったチャンクは、不要な `Arc<RenderImage>` を `Viewer.retired` へ移す。`render` では即 `window.drop_image` せず、`on_next_frame` を2回経た後で解放する。その時点で元画像・チャンク・補間結果として再利用中のID（`Viewer::live_ids`）と、同じIDの重複は除外する。
+`clear_image`、リサイズ画像の置換、逐次デコードで再生済みになったチャンクは、不要な `Arc<RenderImage>` を `Viewer.retired` へ移す。`render` では即 `window.drop_image` せず、`on_next_frame` を2回経た後で解放する。その時点で元画像・チャンク・補間結果・比較中のセッションの画像として再利用中のID（`Viewer::live_ids`）と、同じIDの重複は除外する。
 
 これはGPUI 0.2.2のアトラスへの未処理アップロードと、以前のGPU送信の同期を通すため。描画中に即時解放すると、高速画像送りで `blade_atlas.rs:229` のパニックが再発し得る。`Arc` の解放だけでGPUの安全なタイミングを保証できるわけではない。検証には [実ウィンドウテスト](development.md#実ウィンドウの回帰テスト) を使う。
 
@@ -145,7 +163,7 @@ PDFを開くとアルバムはそのページ列になり（`document`、`direct
 
 `Viewport` はフィット、倍率、パンを保持し、`clamp` で画像が画面外へ消えないよう制限する。見開きの前進は `Loaded.pages` 枚単位で進み、後退は `decoder::dimensions` による直前画像の寸法も使う。横長単独設定、読む方向、左右キーの反転を混同しない。
 
-キーボードは `Viewer::key` が設定画面、メニュー、情報画面の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。ツールバーは持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。
+キーボードは `Viewer::key` が設定画面、メニュー、情報画面、比較中の固定キー（`compare_key`）の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。ツールバーは持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。
 
 ## 設定と外部出力
 
