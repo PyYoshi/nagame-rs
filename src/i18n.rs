@@ -568,6 +568,7 @@ mod tests {
                 include_str!("compare.rs"),
                 include_str!("compare_ui.rs"),
                 include_str!("decoder.rs"),
+                include_str!("icon.rs"),
                 include_str!("menu_ui.rs"),
                 include_str!("model.rs"),
                 include_str!("pdf/mod.rs"),
@@ -579,7 +580,12 @@ mod tests {
                 include_str!("viewer_io.rs"),
                 include_str!("window_state.rs"),
             ] {
-                for call in source.split("tr!(").skip(1) {
+                for (index, name) in source.match_indices("tr!(") {
+                    // `include_str!(` のような、別のマクロ名の末尾は除く。
+                    if source[..index].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let call = &source[index + name.len()..];
                     let Some(call) = call.trim_start().strip_prefix('"') else {
                         continue;
                     };

@@ -8,6 +8,7 @@ mod compare_ui;
 mod decoder;
 mod diff;
 mod i18n;
+mod icon;
 mod memory;
 mod menu_ui;
 mod model;

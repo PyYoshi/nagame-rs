@@ -7,6 +7,8 @@ mod decoder;
 #[allow(dead_code)]
 #[path = "../i18n.rs"]
 mod i18n;
+#[path = "../icon.rs"]
+mod icon;
 
 fn main() {
     for path in std::env::args_os().skip(1) {

@@ -14,6 +14,10 @@ ui-smoke = []
 gpui = "=0.2.2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
 libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
+# ICNSが含むJPEG 2000の画像を復号する（src/icon.rs）。純Rustで、システムライブラリは要らない。
+# imageクレートのデコーダーとして使う。版を固定する。src/icon.rsが、このデコーダーと同じ読み方で
+# ヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
+hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
 i18n-embed = { version = "0.16", default-features = false, features = ["fluent-system", "rust-embed", "desktop-requester"] }
 i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }

@@ -263,6 +263,10 @@ heif-limit = HEIF画像の展開サイズが上限を超えています
 
 rgba-plane-missing = RGBAプレーンがありません
 
+icns-no-image = ICNSに表示できる画像がありません
+
+icon-data-corrupt = アイコンの画像データが壊れています
+
 image-too-large = 画像が大きすぎます
 
 save-extension = 保存形式を拡張子で指定してください（PNG/JPEG/GIF/BMP/WebP/TIFF/ICO）
@@ -273,7 +277,7 @@ save-path-invalid = 保存先が不正です
 
 clipboard-input-failed = クリップボード入力を開けません
 
-supported-formats = 対応形式: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / AVIF / HEIF / HEIC / PDF
+supported-formats = 対応形式: PNG / JPEG / GIF / BMP / WebP / TIFF / ICO / ICNS / AVIF / HEIF / HEIC / PDF
 
 parent-missing = 親フォルダがありません
 

@@ -1,13 +1,21 @@
 //! ファイルを復号し、向きと回転を反映したBGRAフレームへ変換する。
 //! GIFは `GifFrames` で1フレームずつ取り出し、アニメーションの逐次再生に使う。
+//! ICNSと、ICOのPNGの要素は `icon` が選んだ1枚を復号する。
 
-use crate::i18n::tr;
+use crate::{i18n::tr, icon};
 use image::{AnimationDecoder, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::{
     fs::File,
     io::{BufReader, Read},
     path::Path,
 };
+
+/// 幅と高さの上限。
+pub const MAX_SIDE: u32 = 16384;
+
+/// JPEG 2000の復号が使う作業メモリーの、展開後のRGBAに対する倍率。hayro-jpeg2000 0.6.0で
+/// 4096×4096の画像を復号すると、最大メモリー使用量が展開後の約11倍になる。
+const JP2_WORK: u64 = 12;
 
 /// 呼び出し側が上限を決めない場合（性能計測・テスト）の展開上限。1辺16,384ピクセルのRGBA。
 pub const DEFAULT_LIMIT: u64 = 16384 * 16384 * 4;
@@ -21,6 +29,8 @@ const HEAD: u64 = 4096;
 enum Kind {
     /// libheifで復号する。値は情報画面に出す形式名。
     Heif(&'static str),
+    /// `icon` が選んだ1枚を復号する。
+    Icns,
     /// imageクレートで復号する。Noneは中身から判定できず、拡張子による形式を使う。
     Image(Option<ImageFormat>),
 }
@@ -34,6 +44,9 @@ fn sniff(path: &Path) -> Result<Kind, String> {
         .map_err(|e| e.to_string())?;
     if let Some(name) = heif_name(&head) {
         return Ok(Kind::Heif(name));
+    }
+    if head.starts_with(icon::ICNS) {
+        return Ok(Kind::Icns);
     }
     if let Ok(format) = image::guess_format(&head) {
         return Ok(Kind::Image(Some(format)));
@@ -103,6 +116,7 @@ fn image_reader(
 pub fn format_name(path: &Path) -> Result<String, String> {
     Ok(match sniff(path)? {
         Kind::Heif(name) => name.into(),
+        Kind::Icns => "ICNS".into(),
         Kind::Image(Some(format)) => match format {
             ImageFormat::Png => "PNG".into(),
             ImageFormat::Jpeg => "JPEG".into(),
@@ -126,8 +140,8 @@ pub struct Decoded {
 
 fn limits(max_alloc: u64) -> Limits {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(max_alloc);
     limits
 }
@@ -135,6 +149,55 @@ fn limits(max_alloc: u64) -> Limits {
 fn limit_error(limit: u64) -> String {
     let limit = limit / (1024 * 1024);
     tr!("image-limit", limit = limit)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+/// ICNSを丸ごと読む。`limit` バイトより大きいファイルはエラーにする。
+fn read_icns(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(limit_error(limit));
+    }
+    Ok(bytes)
+}
+
+/// ICOで選ばれる要素の中身を、先頭から `limit` バイトまで読む。ICOでなければNone。
+fn ico_entry(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    File::open(path)
+        .and_then(|file| icon::ico_entry(&mut BufReader::new(file), limit))
+        .map_err(|e| e.to_string())
+}
+
+/// アイコンの入れ物（ICNS・ICO）から選んだ1枚をRGBAへ復号する。
+fn icon_pixels(icon: icon::Icon<'_>, limit: u64) -> Result<image::RgbaImage, String> {
+    let mut bytes = u64::from(icon.width) * u64::from(icon.height) * 4;
+    // JPEG 2000は展開後の大きさではなく、復号中の作業メモリーを上限と照合する。
+    if let icon::Source::Jp2(_) = icon.source {
+        bytes = bytes.saturating_mul(JP2_WORK);
+    }
+    if icon.width > MAX_SIDE || icon.height > MAX_SIDE || bytes > limit {
+        return Err(limit_error(limit));
+    }
+    let image = match icon.source {
+        icon::Source::Png(data) => {
+            image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(data), limits(limit))
+                .and_then(image::DynamicImage::from_decoder)
+        }
+        // デコーダー（hayro-jpeg2000）は、壊れた入力でパニックすることがある。読み込みの
+        // スレッドを止めないよう、エラーとして返す。
+        icon::Source::Jp2(image) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            image::DynamicImage::from_decoder(*image)
+        }))
+        .map_err(|_| tr!("icon-data-corrupt"))?,
+        icon::Source::Packed(packed) => return packed.unpack(),
+    };
+    Ok(image.map_err(|e| e.to_string())?.into_rgba8())
 }
 
 /// 中身から判定したGIFか。中身から判定できない場合だけ拡張子を見る（`decode_limited` と同じ）。
@@ -163,9 +226,21 @@ pub fn decode_limited(
 ) -> Result<Decoded, String> {
     let format = match sniff(path)? {
         Kind::Heif(_) => return finish(vec![Frame::new(decode_heif(path, limit)?)], turns),
+        Kind::Icns => {
+            let bytes = read_icns(path, limit)?;
+            let pixels = icon_pixels(icon::icns(&bytes)?, limit)?;
+            return finish(vec![Frame::new(pixels)], turns);
+        }
         Kind::Image(format) => format,
     };
     let reader = image_reader(path, format, limit)?;
+    let ico = match reader.format() {
+        Some(ImageFormat::Ico) => ico_entry(path, limit)?,
+        _ => None,
+    };
+    if let Some(icon) = ico.as_deref().and_then(icon::ico) {
+        return finish(vec![Frame::new(icon_pixels(icon, limit)?)], turns);
+    }
     if reader.format() == Some(ImageFormat::Gif) {
         let mut frames = Vec::new();
         let mut bytes = 0u64;
@@ -193,7 +268,15 @@ pub fn decode_limited(
     }
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    finish(vec![Frame::new(image.into_rgba8())], turns)
+    let mut pixels = image.into_rgba8();
+    if let Some(alpha) = ico.as_deref().and_then(icon::ico_alpha)
+        && alpha.len() == pixels.pixels().len()
+    {
+        for (pixel, alpha) in pixels.pixels_mut().zip(alpha) {
+            pixel[3] = alpha;
+        }
+    }
+    finish(vec![Frame::new(pixels)], turns)
 }
 
 /// GIFのフレームを先頭から順に、回転済みBGRAで返す。各フレームはキャンバス全体の大きさ。
@@ -288,16 +371,28 @@ fn dimensions_of(frames: Vec<Frame>) -> Result<Decoded, String> {
 pub fn dimensions(path: &Path) -> Result<[u32; 2], String> {
     let format = match sniff(path)? {
         Kind::Heif(_) => {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let bytes = read(path)?;
             let _lib = libheif_rs::LibHeif::new();
             let context =
                 libheif_rs::HeifContext::read_from_bytes(&bytes).map_err(|e| e.to_string())?;
             let handle = context.primary_image_handle().map_err(|e| e.to_string())?;
             return Ok([handle.width(), handle.height()]);
         }
+        Kind::Icns => {
+            let bytes = read_icns(path, DEFAULT_LIMIT)?;
+            let icon = icon::icns(&bytes)?;
+            return Ok([icon.width, icon.height]);
+        }
         Kind::Image(format) => format,
     };
     let reader = image_reader(path, format, DEFAULT_LIMIT)?;
+    if reader.format() == Some(ImageFormat::Ico)
+        // 寸法はPNGの先頭（IHDR）だけで分かる。
+        && let Some(entry) = ico_entry(path, 64)?
+        && let Some(icon) = icon::ico(&entry)
+    {
+        return Ok([icon.width, icon.height]);
+    }
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
     use image::metadata::Orientation::*;
@@ -310,12 +405,12 @@ pub fn dimensions(path: &Path) -> Result<[u32; 2], String> {
 
 fn decode_heif(path: &Path, limit: u64) -> Result<image::RgbaImage, String> {
     use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = read(path)?;
     let lib = LibHeif::new();
     let context = HeifContext::read_from_bytes(&bytes).map_err(|e| e.to_string())?;
     let handle = context.primary_image_handle().map_err(|e| e.to_string())?;
     let (w, h) = (handle.width(), handle.height());
-    if w > 16384 || h > 16384 || u64::from(w) * u64::from(h) * 4 > limit {
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 > limit {
         return Err(tr!("heif-limit"));
     }
     // libheifはコンテナのirot/imir（回転・反転）を適用し、高ビット深度もここで要求した
@@ -329,7 +424,7 @@ fn decode_heif(path: &Path, limit: u64) -> Result<image::RgbaImage, String> {
         .ok_or(tr!("rgba-plane-missing"))?;
     let (w, h) = (image.width(), image.height());
     check_size(w, h)?;
-    if w > 16384 || h > 16384 || u64::from(w) * u64::from(h) * 4 > limit {
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 > limit {
         return Err(tr!("image-too-large"));
     }
     let mut pixels = image::RgbaImage::new(w, h);
@@ -611,5 +706,146 @@ mod modern_format_tests {
         let cancelled = decode_limited(&path, 0, DEFAULT_LIMIT, true, || true);
         assert_eq!(cancelled.err().as_deref(), Some("cancelled"));
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use crate::icon::tests::{bitmap, icns_file, ico_file, png};
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+
+    /// Pillow（OpenJPEG）で作った5×3の可逆JPEG 2000。左の2列が不透明の赤（250, 10, 20）、
+    /// 残りがアルファ96の青（10, 20, 250）。
+    const JP2: &str = concat!(
+        "0000000c6a5020200d0a870a00000014667479706a703220",
+        "000000006a7032200000004f6a7032680000001669686472",
+        "00000003000000050004070700000000000f636f6c720100",
+        "000000001000000022636465660004000000000001000100",
+        "000002000200000003000300010000000000c76a703263ff",
+        "4fff51003200000000000500000003000000000000000000",
+        "000005000000030000000000000000000407010107010107",
+        "0101070101ff52000c00000001000004040001ff5c000440",
+        "40ff640025000143726561746564206279204f70656e4a50",
+        "45472076657273696f6e20322e352e34ff90000a00000000",
+        "004c0001ff93cfb43002310676f2e0060064a629c3cfb430",
+        "08ec808a03829ad1fa29c23fcfb43008e91a49edb914b607",
+        "93729fcfb438022f21d5958fed3237d3b8e522fdffd9",
+    );
+
+    fn jp2() -> Vec<u8> {
+        (JP2.as_bytes().as_chunks::<2>().0.iter())
+            .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn icns_decodes_png_jpeg_2000_and_packed_icons() {
+        let folder = std::env::temp_dir().join(format!("nagame-icns-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let red = png(RgbaImage::from_pixel(20, 18, Rgba([250, 10, 20, 128])));
+        let tiny = png(RgbaImage::new(2, 2));
+        // 16×16の旧形式。赤10、緑20、青30で、アルファは別要素のマスク。
+        let rle = [10, 20, 30]
+            .map(|value| [0xff, value, 0xfb, value])
+            .concat();
+        let mask = [200; 256];
+        for (name, elements, size, first, last) in [
+            (
+                "png.icns",
+                vec![(b"is32", rle.as_slice()), (b"ic07", &red), (b"s8mk", &mask)],
+                [20, 18],
+                [20, 10, 250, 128],
+                [20, 10, 250, 128],
+            ),
+            (
+                "jp2.icns",
+                vec![(b"icp4", tiny.as_slice()), (b"ic08", &jp2())],
+                [5, 3],
+                [20, 10, 250, 255],
+                [250, 20, 10, 96],
+            ),
+            (
+                "packed.icns",
+                vec![(b"s8mk", mask.as_slice()), (b"is32", &rle)],
+                [16, 16],
+                [30, 20, 10, 200],
+                [30, 20, 10, 200],
+            ),
+        ] {
+            let path = folder.join(name);
+            std::fs::write(&path, icns_file(&elements)).unwrap();
+            let decoded = decode(&path, 0).unwrap();
+            assert_eq!(decoded.frames.len(), 1, "{name}");
+            assert_eq!(decoded.dimensions, size.map(|side| side as f32), "{name}");
+            let pixels = decoded.frames[0].buffer();
+            assert_eq!(pixels.get_pixel(0, 0).0, first, "{name}");
+            assert_eq!(pixels.get_pixel(size[0] - 1, size[1] - 1).0, last, "{name}");
+            assert_eq!(dimensions(&path).unwrap(), size, "{name}");
+            assert_eq!(format_name(&path).unwrap(), "ICNS");
+            assert!(!is_gif(&path));
+        }
+        let path = folder.join("png.icns");
+        assert_eq!(decode(&path, 1).unwrap().dimensions, [18., 20.]);
+        // 展開の上限は、選んだ1枚の大きさで判定する。
+        assert!(decode_limited(&path, 0, 20 * 18 * 4, false, || false).is_ok());
+        assert!(decode_limited(&path, 0, 20 * 18 * 4 - 1, false, || false).is_err());
+        // JPEG 2000は、復号中の作業メモリー（展開後の12倍）を上限と照合する。
+        let jp2 = folder.join("jp2.icns");
+        assert!(decode_limited(&jp2, 0, 5 * 3 * 4 * 12, false, || false).is_ok());
+        assert!(decode_limited(&jp2, 0, 5 * 3 * 4 * 12 - 1, false, || false).is_err());
+        // 拡張子が別の形式でも、中身からICNSとして読む。
+        let renamed = folder.join("icns.png");
+        std::fs::copy(&path, &renamed).unwrap();
+        assert_eq!(decode(&renamed, 0).unwrap().dimensions, [20., 18.]);
+        assert_eq!(format_name(&renamed).unwrap(), "ICNS");
+        // 表示できる画像のないICNSと、壊れた画像。
+        let empty = folder.join("empty.icns");
+        std::fs::write(&empty, icns_file(&[(b"TOC ", &[0; 8])])).unwrap();
+        assert!(decode(&empty, 0).is_err() && dimensions(&empty).is_err());
+        let broken = folder.join("broken.icns");
+        std::fs::write(&broken, icns_file(&[(b"ic07", &red[..red.len() / 2])])).unwrap();
+        assert!(decode(&broken, 0).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn ico_accepts_any_png_and_prefers_bitmap_alpha_to_the_mask() {
+        let folder = std::env::temp_dir().join(format!("nagame-ico-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // RGBのPNGを入れたICO。imageクレートのICOデコーダーは拒否する。
+        let rgb = ico_file(&[(
+            5,
+            3,
+            24,
+            &png(RgbImage::from_pixel(5, 3, Rgb([250, 10, 20]))),
+        )]);
+        assert!(image::load_from_memory_with_format(&rgb, ImageFormat::Ico).is_err());
+        let path = folder.join("rgb.ico");
+        std::fs::write(&path, &rgb).unwrap();
+        let decoded = decode(&path, 0).unwrap();
+        assert_eq!(decoded.dimensions, [5., 3.]);
+        assert_eq!(
+            decoded.frames[0].buffer().get_pixel(4, 2).0,
+            [20, 10, 250, 255]
+        );
+        assert_eq!(dimensions(&path).unwrap(), [5, 3]);
+        assert_eq!(format_name(&path).unwrap(), "ICO");
+        // 32bitのBMP。マスクは下の行を透明にするが、アルファがあるのでマスクを使わない。
+        // 画素は下の行から、青・緑・赤・アルファの順。
+        let pixels = [1, 2, 3, 10, 1, 2, 3, 20, 4, 5, 6, 30, 4, 5, 6, 255];
+        let alpha = |name: &str, depth: u16| {
+            let path = folder.join(name);
+            std::fs::write(&path, ico_file(&[(2, 2, depth, &bitmap(depth, &pixels))])).unwrap();
+            assert_eq!(dimensions(&path).unwrap(), [2, 2]);
+            let decoded = decode(&path, 0).unwrap();
+            let pixels = decoded.frames[0].buffer();
+            assert_eq!(&pixels.get_pixel(0, 0).0[..3], &[4, 5, 6], "{name}");
+            pixels.pixels().map(|pixel| pixel[3]).collect::<Vec<_>>()
+        };
+        assert_eq!(alpha("alpha.ico", 32), [30, 255, 10, 20]);
+        // 24bitはアルファを持たないので、マスクで透明にする。
+        assert_eq!(alpha("mask.ico", 24), [255, 255, 0, 0]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
