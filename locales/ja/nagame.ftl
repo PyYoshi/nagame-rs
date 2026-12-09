@@ -393,6 +393,14 @@ compare-layout-difference = 差分マップ
 compare-swap = 基準と現在を入れ替え
 compare-leave = 比較モードを終了
 
+# 比較モード中だけメニューバーの下に出す比較バー。キーの表示は別に添える。
+compare-bar-shown = 表示
+compare-bar-threshold = しきい値
+compare-bar-percent = { $percent }%
+compare-bar-swap = 入れ替え
+compare-bar-reload = 読み直し
+compare-bar-leave = 終了
+
 compare-loading = 比較する画像を読み込み中…
 compare-busy = 画像の読み込みが終わってから比較モードに入ってください
 # 相方が見つからないときのファイル選択。compare-choose は決定ボタン（ダイアログの題は固定）。

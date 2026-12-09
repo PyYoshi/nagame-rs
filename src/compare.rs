@@ -453,6 +453,16 @@ pub fn load(
 /// スワイプの境界線をつかめる距離（論理ピクセル）。
 pub const SPLIT_GRAB: f32 = 8.;
 
+/// 比較バーのスライダーの帯の上の位置（xは帯の左端から、widthは帯の幅）を、0〜1の割合にする。
+/// 帯の外は端で止まる。幅が0以下なら0。
+pub fn slider_fraction(x: f32, width: f32) -> f32 {
+    if width > 0. {
+        (x / width).clamp(0., 1.)
+    } else {
+        0.
+    }
+}
+
 /// 差分マップのしきい値を、前へ・次への1回で動かす量（不一致度の0〜255の段）。
 const THRESHOLD_STEP: u8 = 5;
 
@@ -664,6 +674,8 @@ pub struct Session {
     pub opacity: f32,
     /// スワイプの境界線をドラッグしている。
     pub split_drag: bool,
+    /// 比較バーのスライダーをドラッグしている（スワイプの境界線のドラッグとは別）。
+    pub slider_drag: bool,
     /// 差分マップのしきい値（不一致度の0〜255）。これを超える画素を差分として示す。
     pub threshold: u8,
     pub map: DiffMap,
@@ -681,6 +693,7 @@ impl Session {
             split: 0.5,
             opacity: 0.5,
             split_drag: false,
+            slider_drag: false,
             threshold: 0,
             map: DiffMap::default(),
         }
@@ -792,6 +805,29 @@ impl Session {
             self.split = (x / width.max(1.)).clamp(0., 1.);
         }
         self.split_drag
+    }
+
+    /// 比較バーのスライダーが示す、表示方法ごとの調整値の割合（0〜1）。スライダーの無い表示方法
+    /// （切り替え・並べる）ではNone。
+    pub fn slider(&self) -> Option<f32> {
+        match self.layout {
+            Layout::Toggle | Layout::SideBySide => None,
+            Layout::Swipe => Some(self.split),
+            Layout::Overlay => Some(self.opacity),
+            Layout::Difference => Some(f32::from(self.threshold) / 255.),
+        }
+    }
+
+    /// 比較バーのスライダーを割合（0〜1）の位置へ動かす。刻みは付けない（キーの刻みは `adjust`）。
+    /// 境界と不透明度は0〜1、しきい値は0〜255にする。
+    pub fn slide(&mut self, fraction: f32) {
+        let fraction = fraction.clamp(0., 1.);
+        match self.layout {
+            Layout::Toggle | Layout::SideBySide => {}
+            Layout::Swipe => self.split = fraction,
+            Layout::Overlay => self.opacity = fraction,
+            Layout::Difference => self.threshold = (fraction * 255.).round() as u8,
+        }
     }
 
     /// 前へ・次への操作による、表示方法ごとの調整。
@@ -1345,6 +1381,53 @@ mod tests {
         session.layout = Layout::Overlay;
         assert!(!session.grab_split(400., 400.));
         assert!(!session.split_drag);
+        session.retire(&mut Vec::new());
+    }
+
+    #[test]
+    fn slider_positions_map_to_each_adjustment_and_stop_at_the_ends() {
+        // 帯（幅200）の上の位置を割合にする。帯の外は端で止まり、幅0でも落ちない。
+        assert_eq!(slider_fraction(50., 200.), 0.25);
+        assert_eq!(slider_fraction(-30., 200.), 0.);
+        assert_eq!(slider_fraction(500., 200.), 1.);
+        assert_eq!(slider_fraction(10., 0.), 0.);
+        assert_eq!(slider_fraction(10., -5.), 0.);
+        let mut session = session(&[[4, 4], [4, 4], [4, 4]]);
+        // 切り替えと並べるにはスライダーが無く、動かしても値は変わらない。
+        for layout in [Layout::Toggle, Layout::SideBySide] {
+            session.layout = layout;
+            assert_eq!(session.slider(), None);
+            session.slide(0.8);
+            assert_eq!(
+                (
+                    session.shown,
+                    session.split,
+                    session.opacity,
+                    session.threshold
+                ),
+                (0, 0.5, 0.5, 0)
+            );
+        }
+        // 境界と不透明度は0〜1を刻みなしで、しきい値は0〜255の段へ丸めて動かす。ほかの値は変えない。
+        session.layout = Layout::Swipe;
+        session.slide(0.333);
+        assert_eq!((session.split, session.opacity), (0.333, 0.5));
+        assert_eq!(session.slider(), Some(0.333));
+        session.layout = Layout::Overlay;
+        session.slide(1.7);
+        assert_eq!((session.split, session.opacity), (0.333, 1.));
+        session.layout = Layout::Difference;
+        for (fraction, threshold) in [(0.1, 26), (1., 255), (-1., 0), (0.002, 1)] {
+            session.slide(fraction);
+            assert_eq!(session.threshold, threshold, "{fraction}");
+        }
+        session.slide(0.6);
+        assert_eq!(session.slider(), Some(153. / 255.));
+        assert_eq!((session.split, session.opacity), (0.333, 1.));
+        // キーの刻みはスライダーで動かした値からも1%単位に揃う。
+        session.layout = Layout::Swipe;
+        session.adjust(1);
+        assert_eq!(session.split, 0.35);
         session.retire(&mut Vec::new());
     }
 

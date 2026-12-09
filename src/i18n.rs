@@ -342,7 +342,7 @@ fn differing_ratio(differing: u64, total: u64) -> String {
 }
 
 /// 不一致度（0〜255）を0〜1の小数2桁で表す。0でない値を0.00と表示しない。
-fn magnitude_fraction(value: u8) -> String {
+pub fn magnitude_fraction(value: u8) -> String {
     let fraction = f32::from(value) / 255.;
     if value > 0 && fraction < 0.005 {
         "<0.01".to_owned()
@@ -351,9 +351,9 @@ fn magnitude_fraction(value: u8) -> String {
     }
 }
 
-/// 不透明度の百分率。重ねる表示の札とステータスバーで同じ値を出す。
-pub fn compare_opacity(opacity: f32) -> String {
-    format!("{:.0}", opacity * 100.)
+/// 境界・不透明度（0〜1）の百分率。比較バーと重ねる表示の札で同じ値を出す。
+pub fn compare_percent(fraction: f32) -> String {
+    format!("{:.0}", fraction * 100.)
 }
 
 pub fn compare_status(status: CompareStatus<'_>) -> String {
@@ -378,7 +378,7 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
         )),
         CompareAdjustment::Opacity(opacity) => text.push_str(&tr!(
             "compare-status-opacity",
-            percent = compare_opacity(opacity)
+            percent = compare_percent(opacity)
         )),
         CompareAdjustment::Threshold {
             threshold: value,

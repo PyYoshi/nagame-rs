@@ -2,7 +2,11 @@
 //! 入る・出る・読み直す処理はViewer（main.rs）にある。
 
 use crate::i18n::{self, tr};
-use crate::{Command, Viewer, compare, resample};
+use crate::{
+    Command, Viewer,
+    compare::{self, Layout},
+    diff, resample,
+};
 use gpui::{prelude::*, *};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -14,6 +18,92 @@ const OUTLINE_MIN: f32 = 8.;
 
 /// 差分の枠と、囲む差分画素の間の余白（論理ピクセル）。枠が差分画素を隠さないようにする。
 const OUTLINE_MARGIN: f32 = 3.;
+
+/// 比較バーの高さ（論理ピクセル）。比較中だけ、メニューバーの下に出す。
+pub const BAR_HEIGHT: f32 = 34.;
+
+/// 比較バーのスライダーの帯の幅と高さ（論理ピクセル）。幅が足りなければ帯から縮む。
+const SLIDER_WIDTH: f32 = 200.;
+const SLIDER_HEIGHT: f32 = 16.;
+
+/// 比較バーの補助の文字（キーの表示・ラベル）の色。
+const DIM: u32 = 0x9299a5;
+
+/// 比較バーの、segmentを並べる枠。
+fn segments() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(0x2c323d))
+}
+
+/// 比較バーの補助の文字。
+fn dim(text: impl Into<SharedString>) -> Div {
+    div().flex_none().text_color(rgb(DIM)).child(text.into())
+}
+
+/// スライダーの帯を描く。差分マップでは、帯を差分マップの色表の凡例にし、つまみより左（隠して
+/// いる差）を暗くし、組の最大差の位置に縦線を引く（maxが最大の不一致度）。
+fn paint_slider(bounds: Bounds<Pixels>, fraction: f32, max: Option<u8>, window: &mut Window) {
+    let scale = window.scale_factor();
+    // 帯の上の割合の位置（x座標）を物理画素へ丸める。隣り合う区間の間に隙間を作らない。
+    let at = |fraction: f32| {
+        let x = f32::from(bounds.left()) + fraction * f32::from(bounds.size.width);
+        (x * scale).round() / scale
+    };
+    let top = f32::from(bounds.top());
+    let band = |from: f32, to: f32, height: f32| {
+        Bounds::new(
+            point(px(at(from)), px(top + (SLIDER_HEIGHT - height) / 2.)),
+            size(px(at(to) - at(from)), px(height)),
+        )
+    };
+    match max {
+        Some(max) => {
+            for pair in diff::COLOUR_STOPS.windows(2) {
+                let [(from, low), (to, high)] = [pair[0], pair[1]];
+                let colour = |[r, g, b]: [u8; 3]| rgb(u32::from_be_bytes([0, r, g, b]));
+                window.paint_quad(fill(
+                    band(f32::from(from) / 255., f32::from(to) / 255., 8.),
+                    linear_gradient(
+                        90.,
+                        linear_color_stop(colour(low), 0.),
+                        linear_color_stop(colour(high), 1.),
+                    ),
+                ));
+            }
+            window.paint_quad(fill(band(0., fraction, 8.), rgba(0x14171ccc)));
+            let line = at(f32::from(max) / 255.);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(line.min(at(1.) - 1.)), px(top)),
+                    size(px(1.), px(SLIDER_HEIGHT)),
+                ),
+                rgba(0xffffffb0),
+            ));
+        }
+        None => {
+            window.paint_quad(fill(band(0., 1., 4.), rgb(0x4a5466)).corner_radii(px(2.)));
+            window.paint_quad(fill(band(0., fraction, 4.), rgb(0x8b9dbb)).corner_radii(px(2.)));
+        }
+    }
+    // つまみ。
+    window.paint_quad(
+        fill(
+            Bounds::new(
+                point(px(at(fraction) - 3.), px(top + 1.)),
+                size(px(6.), px(SLIDER_HEIGHT - 2.)),
+            ),
+            rgb(0xffffff),
+        )
+        .corner_radii(px(2.))
+        .border_widths(px(1.))
+        .border_color(rgba(0x00000088)),
+    );
+}
 
 /// 画像の役割を示す小さな札。左右の位置は呼び出し側が決める。
 fn badge(label: String) -> Div {
@@ -68,7 +158,7 @@ impl Viewer {
     /// （呼び出し側はパンを始めない）。画像領域はウィンドウの左端から始まるので、xは
     /// ウィンドウ座標のまま使える。
     pub(super) fn compare_mouse_down(&mut self, event: &MouseDownEvent, window: &Window) -> bool {
-        let width = Self::area(window)[0];
+        let width = self.area(window)[0];
         self.compare
             .as_mut()
             .is_some_and(|session| session.grab_split(f32::from(event.position.x), width))
@@ -76,7 +166,7 @@ impl Viewer {
 
     /// 比較中のドラッグ。境界のドラッグ中なら境界を動かし、trueを返す。
     pub(super) fn compare_mouse_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
-        let width = Self::area(window)[0];
+        let width = self.area(window)[0];
         self.compare
             .as_mut()
             .is_some_and(|session| session.drag_split(f32::from(event.position.x), width))
@@ -110,8 +200,11 @@ impl Viewer {
             Command::CompareLayout(layout) => {
                 session.layout = layout;
                 session.split_drag = false;
+                session.slider_drag = false;
                 self.compare_layout = layout;
             }
+            Command::CompareShow(index) => session.shown = index.min(session.members.len() - 1),
+            Command::CompareSlide(fraction) => session.slide(fraction),
             Command::Reload => self.reload_compare(cx),
             // 組を読み直して差し替える。表示方法・倍率・調整値は `Session::inherit` で引き継ぐ。
             Command::CompareSwap => {
@@ -163,6 +256,312 @@ impl Viewer {
             | Command::Dismiss => return false,
         }
         true
+    }
+
+    /// 比較バーの、選んだ項目を色で示すボタン（表示方法・表示する画像）。
+    fn segment(
+        &self,
+        id: (&'static str, usize),
+        label: String,
+        selected: bool,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded_sm()
+            .cursor_pointer()
+            .when(selected, |item| {
+                item.bg(rgb(0x465574)).text_color(rgb(0xffffff))
+            })
+            .when(!selected, |item| {
+                item.text_color(rgb(0xc3c9d4))
+                    .hover(|style| style.bg(rgb(0x3a4252)))
+            })
+            .child(label)
+            .children(self.probe(|| format!("{command:?}")))
+            .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+    }
+
+    /// 比較バーの操作ボタン。keyはラベルの右に添える、その操作のキー。
+    fn bar_button(
+        &self,
+        id: &'static str,
+        label: String,
+        key: Option<String>,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(0x2c323d))
+            .hover(|style| style.bg(rgb(0x3a4252)))
+            .child(label)
+            .children(key.map(dim))
+            .children(self.probe(|| format!("{command:?}")))
+            .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+    }
+
+    /// 比較中だけメニューバーの下に出す比較バー。左から、モードの札、表示方法、表示方法ごとの
+    /// 調整欄（切り替えでは表示する画像、スワイプ・重ねる・差分マップではスライダー）、右寄せの
+    /// 操作ボタン。幅が足りなければ調整欄から縮み、はみ出した分は切る。
+    pub(super) fn compare_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.compare.as_ref()?;
+        let layouts = segments().children(Layout::ALL.iter().enumerate().map(|(index, layout)| {
+            self.segment(
+                ("compare-layout", index),
+                layout.label(),
+                session.layout == *layout,
+                Command::CompareLayout(*layout),
+                cx,
+            )
+        }));
+        let value = |text: String| div().flex_none().min_w(px(32.)).child(text);
+        let adjustment = match session.layout {
+            Layout::SideBySide => None,
+            Layout::Toggle => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dim(tr!("compare-bar-shown")))
+                    .child(segments().children(session.members.iter().enumerate().map(
+                        |(index, member)| {
+                            self.segment(
+                                ("compare-show", index),
+                                member.role.label(),
+                                session.shown == index,
+                                Command::CompareShow(index),
+                                cx,
+                            )
+                        },
+                    ))),
+            ),
+            Layout::Swipe | Layout::Overlay => {
+                let fraction = session.slider().unwrap_or_default();
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(dim(compare::Role::Baseline.label()))
+                        .child(self.slider(fraction, None, cx))
+                        .child(dim(compare::Role::Current.label()))
+                        .child(value(tr!(
+                            "compare-bar-percent",
+                            percent = i18n::compare_percent(fraction)
+                        ))),
+                )
+            }
+            Layout::Difference => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dim(tr!("compare-bar-threshold")))
+                    .child(self.slider(
+                        session.slider().unwrap_or_default(),
+                        Some(session.field.max()),
+                        cx,
+                    ))
+                    .child(value(i18n::magnitude_fraction(session.threshold))),
+            ),
+        };
+        // 前へ・次へに割り当てたキー（メニューと同じ表示）。割り当てが無ければ出さない。
+        let keys = [Command::Previous, Command::Next]
+            .into_iter()
+            .filter_map(|command| self.command_key(command))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let adjustment = adjustment.map(|adjustment| {
+            // 縮めてよいのは調整欄だけ（中のスライダーの帯から縮む）。
+            adjustment
+                .min_w_0()
+                .overflow_hidden()
+                .when(!keys.is_empty(), |adjustment| adjustment.child(dim(keys)))
+        });
+        Some(
+            div()
+                .h(px(BAR_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .bg(rgb(0x232831))
+                .border_b_1()
+                .border_color(rgb(0x2f3644))
+                .overflow_hidden()
+                .text_xs()
+                .children(self.probe(|| "compare-bar".into()))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(rgb(0x4fb3a5))
+                        .text_color(rgb(0x0f1a19))
+                        .font_weight(FontWeight::BOLD)
+                        .child(tr!("compare-mode"))
+                        .children(self.probe(|| "compare-mode".into())),
+                )
+                .child(layouts)
+                .child(dim("Tab"))
+                .when_some(adjustment, |bar, adjustment| {
+                    bar.child(div().flex_none().w(px(1.)).h(px(18.)).bg(rgb(0x3a4252)))
+                        .child(adjustment)
+                })
+                .child(div().flex_1())
+                .child(self.bar_button(
+                    "compare-swap",
+                    tr!("compare-bar-swap"),
+                    None,
+                    Command::CompareSwap,
+                    cx,
+                ))
+                .child(self.bar_button(
+                    "compare-reload",
+                    tr!("compare-bar-reload"),
+                    self.command_key(Command::Reload),
+                    Command::Reload,
+                    cx,
+                ))
+                .child(self.bar_button(
+                    "compare-leave",
+                    tr!("compare-bar-leave"),
+                    Some("Esc".into()),
+                    Command::Compare,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// 比較バーのスライダー。帯を押すとその位置へ、ドラッグで続けて動かす（`Command::CompareSlide`）。
+    /// ドラッグはウィンドウ全体のマウスの移動で追い、カーソルが帯やバーの外へ出ても続け、ボタンを
+    /// 離すと終える。スワイプの境界線のドラッグ（`Session.split_drag`）とは状態を分ける。
+    /// maxがあれば差分マップのしきい値で、帯を凡例として描く。
+    fn slider(&self, fraction: f32, max: Option<u8>, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity();
+        #[cfg(feature = "ui-smoke")]
+        let probes = self.probes.clone();
+        div()
+            .w(px(SLIDER_WIDTH))
+            .min_w_0()
+            .h(px(SLIDER_HEIGHT))
+            .cursor_pointer()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        #[cfg(feature = "ui-smoke")]
+                        probes.borrow_mut().insert("compare-slider".into(), bounds);
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                    },
+                    move |track, hitbox, window, _| {
+                        paint_slider(track, fraction, max, window);
+                        // 帯の上で押したときだけ始める（メニュー・設定画面に覆われていれば押せない）。
+                        let down = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && hitbox.is_hovered(window)
+                            {
+                                cx.stop_propagation();
+                                down.update(cx, |viewer, cx| {
+                                    viewer.slider_down(event.position, track, window, cx)
+                                });
+                            }
+                        });
+                        let moved = entity.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && moved.update(cx, |viewer, cx| {
+                                    viewer.slider_move(
+                                        event.position,
+                                        event.dragging(),
+                                        track,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                entity.update(cx, |viewer, _| viewer.slider_up());
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// 比較バーのスライダーの帯（track）の上で左ボタンを押した。押した位置へ動かし、ドラッグを
+    /// 始める。
+    pub(super) fn slider_down(
+        &mut self,
+        position: Point<Pixels>,
+        track: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = &mut self.compare {
+            session.slider_drag = true;
+        }
+        let fraction = compare::slider_fraction(
+            f32::from(position.x - track.left()),
+            f32::from(track.size.width),
+        );
+        self.command(Command::CompareSlide(fraction), window, cx);
+    }
+
+    /// ウィンドウの上でマウスを動かした。スライダーのドラッグ中なら、カーソルが帯やバーの外に
+    /// あっても横の位置を追う。ボタンを離していれば（draggingがfalse）ドラッグを終える。
+    /// 追ったらtrue（ほかの要素へ渡さない）。
+    pub(super) fn slider_move(
+        &mut self,
+        position: Point<Pixels>,
+        dragging: bool,
+        track: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .compare
+            .as_ref()
+            .is_some_and(|session| session.slider_drag)
+        {
+            return false;
+        }
+        if !dragging {
+            self.slider_up();
+            return false;
+        }
+        self.slider_down(position, track, window, cx);
+        true
+    }
+
+    /// ボタンを離したら、スライダーのドラッグを終える。
+    pub(super) fn slider_up(&mut self) {
+        if let Some(session) = &mut self.compare {
+            session.slider_drag = false;
+        }
     }
 
     /// 比較中の画像領域。全メンバーの表示用リサイズを準備するので（画像を退役させることが
@@ -330,7 +729,7 @@ impl Viewer {
             compare::Layout::Overlay => {
                 let mut images = images.into_iter();
                 let (baseline, current) = (images.next()?, images.next()?);
-                let percent = i18n::compare_opacity(session.opacity);
+                let percent = i18n::compare_percent(session.opacity);
                 content
                     .child(baseline)
                     .child(current.opacity(session.opacity))

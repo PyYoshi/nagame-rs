@@ -86,6 +86,10 @@ enum Command {
     CompareLayout(compare::Layout),
     /// 比較中の基準と現在を入れ替える。
     CompareSwap,
+    /// 切り替え表示で、組のn番目（基準・現在・差分画像の順）を表示する（比較バー）。
+    CompareShow(usize),
+    /// 表示方法ごとの調整値を、スライダーの割合（0〜1）の位置にする（比較バー）。
+    CompareSlide(f32),
 }
 
 /// UI状態の所有者。ワーカーの結果はtick等で世代を照合してから反映する。
@@ -167,6 +171,9 @@ struct Viewer {
     compare_layout: compare::Layout,
     /// 比較を出た後、通常側の画像をまだ読み直していない。
     compare_left: bool,
+    /// 実ウィンドウのテストが押す部品の、直前のフレームでの位置（`probe`）。
+    #[cfg(feature = "ui-smoke")]
+    probes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
 }
 
 impl Viewer {
@@ -246,6 +253,8 @@ impl Viewer {
             pending_compare: None,
             compare_layout: compare::Layout::default(),
             compare_left: false,
+            #[cfg(feature = "ui-smoke")]
+            probes: Default::default(),
         };
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_state.record(
@@ -286,11 +295,17 @@ impl Viewer {
         }
     }
 
-    fn area(window: &Window) -> [f32; 2] {
+    /// 画像領域の寸法。比較中は比較バーの分だけ低い。
+    fn area(&self, window: &Window) -> [f32; 2] {
         let size = window.viewport_size();
+        let bar = if self.compare.is_some() {
+            compare_ui::BAR_HEIGHT
+        } else {
+            0.
+        };
         [
             f32::from(size.width).max(1.),
-            (f32::from(size.height) - menu_ui::HEIGHT - FOOTER).max(1.),
+            (f32::from(size.height) - menu_ui::HEIGHT - FOOTER - bar).max(1.),
         ]
     }
 
@@ -319,7 +334,7 @@ impl Viewer {
 
     /// 倍率・パンの操作対象（比較中は組で共有する表示）と、その画像の寸法・描く領域。
     fn active_view(&mut self, window: &Window) -> (&mut Viewport, [f32; 2], [f32; 2]) {
-        let area = Self::area(window);
+        let area = self.area(window);
         match &mut self.compare {
             Some(session) => {
                 let (frame, pane) = (session.frame(), session.pane(area));
@@ -1183,7 +1198,7 @@ impl Viewer {
             Command::Compare => self.detect_compare(cx),
             Command::CompareLayout(layout) => self.compare_layout = layout,
             // 比較中だけ働く（`compare_command`）。
-            Command::CompareSwap => {}
+            Command::CompareSwap | Command::CompareShow(_) | Command::CompareSlide(_) => {}
         }
         cx.notify();
     }
@@ -1426,11 +1441,39 @@ impl Viewer {
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
     }
+
+    /// 実ウィンドウのテスト（`ui-smoke`）が部品の位置を名前で知るための、親と同じ大きさの透明な
+    /// 要素。描画もヒットテストもしない。
+    #[cfg(feature = "ui-smoke")]
+    fn probe(&self, name: impl FnOnce() -> String) -> Option<AnyElement> {
+        let (probes, name) = (self.probes.clone(), name());
+        Some(
+            canvas(
+                move |bounds, _, _| {
+                    probes.borrow_mut().insert(name, bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    /// 通常のビルドでは何も足さない。
+    #[cfg(not(feature = "ui-smoke"))]
+    fn probe(&self, _: impl FnOnce() -> String) -> Option<AnyElement> {
+        None
+    }
 }
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let area = Self::area(window);
+        #[cfg(feature = "ui-smoke")]
+        self.probes.borrow_mut().clear();
+        let area = self.area(window);
         self.view.clamp(self.dimensions, area);
         let scale = self.view.scale(self.dimensions, area);
         let device_scale = window.scale_factor();
@@ -1675,6 +1718,8 @@ impl Render for Viewer {
                 this.open_paths(paths.paths(), cx);
             }))
             .child(self.menu_bar(window, cx))
+            // 比較中だけ、メニューバーの下に比較バーを出す。画像領域はその分だけ低い（`area`）。
+            .children(self.compare_bar(cx))
             .child(
                 div()
                     .id("viewport")
@@ -1682,6 +1727,7 @@ impl Render for Viewer {
                     .w_full()
                     .h(px(area[1]))
                     .overflow_hidden()
+                    .children(self.probe(|| "viewport".into()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, _| {

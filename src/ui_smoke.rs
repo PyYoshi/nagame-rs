@@ -527,7 +527,7 @@ async fn compare_check(
                 session.map.regions(),
                 Some(Some(&[[20, 30, 10, 6], [150, 90, 1, 1]][..]))
             );
-            let status = v.compare_status(Viewer::area(window)).unwrap();
+            let status = v.compare_status(v.area(window)).unwrap();
             assert!(status.contains("0.02"), "{status}");
         })
         .unwrap();

@@ -132,26 +132,30 @@ impl Field {
     }
 }
 
-/// 不一致度の色（BGR）。小さな差は寒色、大きな差は暖色。
+/// 不一致度（0〜255）の色表（RGB）。間は線形に補う。小さな差は寒色、大きな差は暖色。
+/// 差分マップの着色と、比較バーのしきい値の凡例が同じ表を使う。
+pub const COLOUR_STOPS: [(u8, [u8; 3]); 5] = [
+    (0, [48, 96, 255]),
+    (64, [0, 200, 255]),
+    (128, [64, 220, 64]),
+    (192, [255, 200, 0]),
+    (255, [255, 32, 32]),
+];
+
+/// 不一致度の色（BGR）。
 fn colour(m: u8) -> [u8; 3] {
-    // 不一致度（0〜255）とRGB。間は線形に補う。
-    const STOPS: [(f32, [f32; 3]); 5] = [
-        (0., [48., 96., 255.]),
-        (64., [0., 200., 255.]),
-        (128., [64., 220., 64.]),
-        (192., [255., 200., 0.]),
-        (255., [255., 32., 32.]),
-    ];
-    let m = f32::from(m);
-    let upper = STOPS
+    let upper = COLOUR_STOPS
         .iter()
         .position(|(at, _)| m <= *at)
         .unwrap_or(4)
         .max(1);
-    let (from, a) = STOPS[upper - 1];
-    let (to, b) = STOPS[upper];
-    let t = (m - from) / (to - from);
-    let mix = |index: usize| (a[index] + (b[index] - a[index]) * t).round() as u8;
+    let (from, a) = COLOUR_STOPS[upper - 1];
+    let (to, b) = COLOUR_STOPS[upper];
+    let t = f32::from(m - from) / f32::from(to - from);
+    let mix = |index: usize| {
+        let (a, b) = (f32::from(a[index]), f32::from(b[index]));
+        (a + (b - a) * t).round() as u8
+    };
     [mix(2), mix(1), mix(0)]
 }
 

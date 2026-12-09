@@ -398,6 +398,14 @@ compare-layout-difference = Difference map
 compare-swap = Swap baseline and current
 compare-leave = Exit comparison mode
 
+# Comparison bar shown below the menu bar only in comparison mode. Keys are shown separately.
+compare-bar-shown = Show
+compare-bar-threshold = Threshold
+compare-bar-percent = { $percent }%
+compare-bar-swap = Swap
+compare-bar-reload = Reload
+compare-bar-leave = Exit
+
 compare-loading = Loading the images to compare…
 compare-busy = Enter comparison mode after the image finishes loading
 # File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).
