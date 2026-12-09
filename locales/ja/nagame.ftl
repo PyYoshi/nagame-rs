@@ -174,6 +174,8 @@ memory-auto = 自動
 
 field-wheel = ホイールでズーム（Ctrlで画像送り）
 
+field-compare-on-open = 開いた画像と組になる画像があれば比較に入る
+
 field-shrink = 縮小表示の補間方法
 
 field-enlarge = 拡大表示の補間方法
@@ -283,6 +285,7 @@ lanczos3 = Lanczos3
 
 cli-help = Nagame
     使い方: nagame [画像・PDF・フォルダ]
+            nagame 基準 現在 [差分画像]（2〜3枚の画像を比較）
 
     Ctrl+O: 開く | ←/→: 画像送り | +/-: ズーム | F: フィット | 1: 原寸
     R: 右回転 | F11: 全画面 | S: 自動送り | Esc: 停止・全画面解除
@@ -389,7 +392,9 @@ compare-layout-overlay = 重ねる
 compare-layout-difference = 差分マップ
 
 compare-loading = 比較する画像を読み込み中…
-compare-not-found = 組になる画像が見つかりません
+# 相方が見つからないときのファイル選択。compare-choose は決定ボタン（ダイアログの題は固定）。
+compare-choose = 比較する
+compare-choose-current = 組になる画像が見つかりません。現在として比べる画像を選んでください
 compare-pdf = PDFは比較できません
 compare-unsupported = 比較できない形式です: { $filename }
 compare-too-large = 比較する画像が大きすぎます（必要 { $required } MiB、上限 { $limit } MiB）

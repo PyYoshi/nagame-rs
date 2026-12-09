@@ -127,7 +127,7 @@ impl Viewer {
             | Command::SaveAs
             | Command::CopyImage
             | Command::Info => self.notice = Some(tr!("compare-unavailable")),
-            // 比較中もそのまま働く。開く操作はダイアログの確定後に `open` が比較を終える。
+            // 比較中もそのまま働く。開く操作はダイアログの確定後に `open_with` が比較を終える。
             // 一覧の端の確認（Wrap・BoundaryFolder・Dismiss）は比較中に出ない。
             Command::Open
             | Command::OpenFolder

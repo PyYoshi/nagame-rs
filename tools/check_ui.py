@@ -59,6 +59,7 @@ def main():
         env.pop('NAGAME_UI_ANIMATION', None)
         env.pop('NAGAME_UI_PDF', None)
         env.pop('NAGAME_UI_COMPARE', None)
+        env.pop('NAGAME_UI_COMPARE_LAUNCH', None)
         # PDFの補助プロセスが使う、`just pdfium` で取得した固定版のPDFium。
         if 'NAGAME_PDFIUM_LIBRARY' not in env:
             library = subprocess.run([sys.executable, str(ROOT / 'tools/fetch_pdfium.py')], check=True,
@@ -71,8 +72,10 @@ def main():
             env.pop('WAYLAND_DISPLAY', None)
             env.pop('WAYLAND_SOCKET', None)
 
-        def run(path, extra):
-            process = subprocess.Popen([str(binary), str(path)], env=dict(env, **extra))
+        def run(paths, extra, cwd=None):
+            """pathsは1つのパスか、起動引数に並べるパスのリスト。cwdは作業ディレクトリー。"""
+            paths = paths if isinstance(paths, list) else [paths]
+            process = subprocess.Popen([str(binary), *map(str, paths)], env=dict(env, **extra), cwd=cwd)
             try:
                 result = process.wait(timeout=40)
             except subprocess.TimeoutExpired:
@@ -108,6 +111,9 @@ def main():
         png(shots / 'shot-actual.png', 200, 120, white, marks)
         png(shots / 'shot-diff.png', 200, 120, white, [(*mark[:4], (255, 0, 0, 255)) for mark in marks])
         run(shots / 'shot-actual.png', {'NAGAME_UI_COMPARE': '1'})
+        # 起動引数の組。役割は名前から決まることを確かめるため、現在を先に渡す。端末での使い方に
+        # 合わせ、組のフォルダで相対パスを渡す。
+        run(['shot-actual.png', 'shot-expected.png', 'shot-diff.png'], {'NAGAME_UI_COMPARE_LAUNCH': '1'}, cwd=shots)
         pages = root / 'pages'
         pages.mkdir()
         png(pages / '01.png', 400, 600, (255, 0, 0, 255))

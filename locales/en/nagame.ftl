@@ -175,6 +175,8 @@ memory-auto = Automatic
 
 field-wheel = Wheel zooms (Ctrl to browse)
 
+field-compare-on-open = Compare when an opened image has matching images
+
 field-shrink = Downscaling filter
 
 field-enlarge = Upscaling filter
@@ -284,6 +286,7 @@ lanczos3 = Lanczos3
 
 cli-help = Nagame
     Usage: nagame [IMAGE_PDF_OR_FOLDER]
+           nagame BASELINE CURRENT [DIFF_IMAGE]  (compare 2–3 images)
 
     Ctrl+O: open | Left/Right: browse | +/-: zoom | F: fit | 1: actual size
     R: rotate | F11: fullscreen | S: slideshow | Esc: stop / leave fullscreen
@@ -394,7 +397,9 @@ compare-layout-overlay = Overlay
 compare-layout-difference = Difference map
 
 compare-loading = Loading the images to compare…
-compare-not-found = No matching image to compare was found
+# File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).
+compare-choose = Compare
+compare-choose-current = No matching image was found. Choose the image to compare as the current one
 compare-pdf = PDF files cannot be compared
 compare-unsupported = This format cannot be compared: { $filename }
 compare-too-large = The images to compare are too large (needs { $required } MiB, limit { $limit } MiB)

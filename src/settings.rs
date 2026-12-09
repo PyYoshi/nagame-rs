@@ -96,6 +96,10 @@ pub struct Settings {
     /// その後に増えた操作の初期キーを一度だけ補う。
     #[serde(default)]
     pub shortcut_defaults: u32,
+    /// 開く操作（ダイアログ・1件のドロップ・引数1個の起動）で、開いた画像と組になる画像が
+    /// あれば比較に入る。前後移動・フォルダ移動・F5では入らない。無効なら組を探さない。
+    #[serde(default)]
+    pub compare_on_open: bool,
 }
 
 /// 初期キーの版。操作と初期キーを増やしたら上げ、`Settings::add_shortcut_defaults` で補う。
@@ -129,6 +133,7 @@ impl Default for Settings {
             manga_reverse_controls: true,
             memory_limit_mib: 0,
             shortcut_defaults: SHORTCUT_DEFAULTS,
+            compare_on_open: false,
         }
     }
 }
@@ -227,6 +232,7 @@ mod tests {
             boundary: BoundaryAction::Folder,
             reverse: true,
             memory_limit_mib: 2048,
+            compare_on_open: true,
             ..Settings::default()
         };
         saved.save(&path).unwrap();
@@ -238,6 +244,7 @@ mod tests {
         assert_eq!(old.sort, SortOrder::Size);
         assert!(old.prefetch);
         assert_eq!(old.memory_limit_mib, 0);
+        assert!(!old.compare_on_open);
         fs::write(&path, br#"{"memory_limit_mib":1}"#).unwrap();
         assert_eq!(Settings::read(&path).unwrap().memory_limit_mib, 128);
         fs::write(&path, b"broken JSON").unwrap();

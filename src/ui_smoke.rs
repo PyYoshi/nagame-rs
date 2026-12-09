@@ -641,6 +641,145 @@ async fn compare_check(
     eprintln!("PASS: 200 layout and adjustment changes, leaving by Escape and by navigation");
 }
 
+/// 比較モードの起動経路。合成した組を、現在・基準・差分画像の順に相対パスの起動引数で渡して
+/// 始める（作業ディレクトリーは組のフォルダ）。引数・Escと、設定 `compare_on_open` が
+/// 開く操作でだけ働くこと（前後移動・F5では比較に入らない）を確かめる。
+/// 引数の組は相対パス、検出した組と一覧は正規化したパスになるので、ファイル名で比べる。
+async fn compare_launch_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use std::path::{Path, PathBuf};
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    // 組の基準・現在・差分画像のファイル名と、差分画素数。
+    let pair_of = |v: &Viewer| {
+        let session = v.compare.as_ref().expect("comparing");
+        (
+            name(&session.pair.baseline),
+            name(&session.pair.current),
+            session.pair.diff.as_deref().map(name),
+            session.field.differing(0),
+        )
+    };
+    let album_file = |v: &Viewer| v.album.current_path().map(name);
+    // 比較に入らないことを確かめる（入るなら、組の小さな画像はこの間に読み終わる）。
+    let stays_normal = async |cx: &mut AsyncApp, what: &str, file: &str| {
+        wait_for(handle, cx, executor, what, |v| {
+            v.image.is_some() && !v.loading
+        })
+        .await;
+        executor.timer(Duration::from_millis(400)).await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.compare.is_none(), "{what} entered the comparison");
+                assert!(
+                    v.notice.is_none() && v.error.is_none(),
+                    "{what}: {:?} {:?}",
+                    v.notice,
+                    v.error
+                );
+                assert_eq!(album_file(v).as_deref(), Some(file), "{what}");
+            })
+            .unwrap();
+    };
+    let leaves = async |cx: &mut AsyncApp, what: &str, file: &str| {
+        wait_for(handle, cx, executor, what, |v| {
+            v.compare.is_none() && v.image.is_some() && !v.loading
+        })
+        .await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.error.is_none(), "{what}: {:?}", v.error);
+                assert_eq!(album_file(v).as_deref(), Some(file), "{what}");
+            })
+            .unwrap();
+    };
+    let names = |baseline: &str, current: &str, diff: Option<&str>| {
+        (
+            baseline.to_owned(),
+            current.to_owned(),
+            diff.map(str::to_owned),
+            61,
+        )
+    };
+    // 3つの引数で比較に入る。役割は名前から決まり、一覧は基準のフォルダで基準を選ぶ。
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the comparison from the arguments",
+        |v| v.compare.is_some(),
+    )
+    .await;
+    let actual = handle
+        .read_with(cx, |v, _| {
+            assert!(v.image.is_none() && v.player.is_none() && !v.loading && v.error.is_none());
+            assert!(!v.settings.compare_on_open);
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-expected.png",
+                    "shot-actual.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert_eq!(album_file(v).as_deref(), Some("shot-expected.png"));
+            // 引数のとおりの相対パス。
+            let current = &v.compare.as_ref().unwrap().pair.current;
+            assert!(current.is_relative(), "{current:?}");
+            current.clone()
+        })
+        .unwrap();
+    // Escで比較を出ると、基準の通常表示になる。
+    key(handle, cx, "escape");
+    leaves(cx, "the baseline", "shot-expected.png").await;
+    eprintln!("PASS: three launch arguments compare by their names and Escape shows the baseline");
+    // 設定が無効（既定）なら、1件を開いても比較に入らない。
+    let open = |cx: &mut AsyncApp, path: PathBuf| {
+        handle
+            .update(cx, |v, _, cx| v.open_paths(&[path], cx))
+            .unwrap();
+    };
+    open(cx, actual.clone());
+    stays_normal(cx, "opening with the setting off", "shot-actual.png").await;
+    // 有効なら、組になる画像がある画像を開くと比較に入る（相対パスで開いても探せる）。
+    handle
+        .update(cx, |v, _, _| v.settings.compare_on_open = true)
+        .unwrap();
+    open(cx, actual.clone());
+    wait_for(handle, cx, executor, "the comparison on open", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-expected.png",
+                    "shot-actual.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert!(v.image.is_none());
+        })
+        .unwrap();
+    key(handle, cx, "escape");
+    leaves(cx, "the opened image", "shot-actual.png").await;
+    // 前後移動とF5では、組になる画像があっても比較に入らない。
+    key(handle, cx, "right");
+    stays_normal(cx, "the next image", "shot-diff.png").await;
+    key(handle, cx, "f5");
+    stays_normal(cx, "reloading", "shot-diff.png").await;
+    // 組になる画像が無ければ、何も出さずに通常どおり表示する。
+    open(cx, actual.with_file_name("first.png"));
+    stays_normal(cx, "opening an image without a partner", "first.png").await;
+    eprintln!(
+        "PASS: comparing on open follows the setting and never starts from navigation or reload"
+    );
+}
+
 async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &BackgroundExecutor) {
     use crate::pdf::synthetic::{Item, Page, pdf};
     let root = std::env::temp_dir().join(format!("nagame-ui-pdf-{}", std::process::id()));
@@ -846,6 +985,13 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
 pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
+        if std::env::var_os("NAGAME_UI_COMPARE_LAUNCH").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            compare_launch_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
         if std::env::var_os("NAGAME_UI_COMPARE").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             compare_check(handle, cx, &executor).await;

@@ -232,10 +232,6 @@ impl Pair {
     /// 利用者が指定した2〜3個のパスを組にする。名前から役割が重複なく分かればそれに従い、
     /// 分からなければ指定の順（基準・現在・差分画像）にする。ドロップの順はファイル
     /// マネージャーが決めるので、名前を優先する。対応形式でないパスを含むならNone。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "起動引数とドロップからの比較で使う")
-    )]
     pub fn from_paths(paths: &[PathBuf]) -> Option<Self> {
         if !(2..=3).contains(&paths.len()) || !paths.iter().all(|path| supported(path)) {
             return None;
@@ -276,6 +272,32 @@ impl Pair {
             current: self.baseline,
             diff: self.diff,
         }
+    }
+}
+
+/// 画像を開く操作のあとで、比較に入るか。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// 入らない（F5・前後移動・フォルダ移動など、開いている一覧の中での移動）。
+    None,
+    /// 設定 `compare_on_open` が有効なら、開いた画像と組になる画像を探し、見つかれば入る。
+    Detect,
+    /// 利用者が指定した組で入る。
+    Explicit(Pair),
+}
+
+/// 起動引数・ドロップしたパスの開き方（開くパスと、その後の比較）。2〜3個がすべて対応形式の
+/// ファイル（PDF・フォルダを除く）なら、組の基準を開いて比較に入る。1個なら開いて組になる
+/// 画像を探し、それ以外は1件目を開くだけにする。is_fileは通常のファイルかを調べる。
+pub fn opening(paths: &[PathBuf], is_file: &dyn Fn(&Path) -> bool) -> Option<(PathBuf, Request)> {
+    let first = paths.first()?;
+    if paths.len() == 1 {
+        return Some((first.clone(), Request::Detect));
+    }
+    // フォルダは、名前が対応形式に見えても組にしない。
+    match Pair::from_paths(paths).filter(|_| paths.iter().all(|path| is_file(path))) {
+        Some(pair) => Some((pair.baseline.clone(), Request::Explicit(pair))),
+        None => Some((first.clone(), Request::None)),
     }
 }
 
@@ -972,6 +994,52 @@ mod tests {
             pair("/a.png", "/b.png", Some("/d.png")).map(Pair::swapped),
             pair("/b.png", "/a.png", Some("/d.png"))
         );
+    }
+
+    #[test]
+    fn launch_paths_compare_only_two_or_three_image_files() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // 名前が画像に見えるフォルダ（/r/folder.png）がある。
+        let is_file = |path: &Path| !path.ends_with("folder.png") && !path.ends_with("shots");
+        let open = |names: &[&str]| opening(&paths(names), &is_file);
+        let opened = |path: &str, request: Request| Some((PathBuf::from(path), request));
+        // 2〜3個の画像は、組の基準を開いて比較に入る。役割は名前から決める。
+        let three = pair(
+            "/r/a-expected.png",
+            "/r/a-actual.png",
+            Some("/r/a-diff.png"),
+        )
+        .unwrap();
+        assert_eq!(
+            open(&["/r/a-actual.png", "/r/a-expected.png", "/r/a-diff.png"]),
+            opened("/r/a-expected.png", Request::Explicit(three))
+        );
+        let two = pair("/r/old.png", "/r/new.png", None).unwrap();
+        assert_eq!(
+            open(&["/r/old.png", "/r/new.png"]),
+            opened("/r/old.png", Request::Explicit(two))
+        );
+        // 1個は開いて組になる画像を探す（設定が有効な場合）。フォルダやPDFでも同じ。
+        assert_eq!(open(&["/r/a.png"]), opened("/r/a.png", Request::Detect));
+        assert_eq!(open(&["/r/shots"]), opened("/r/shots", Request::Detect));
+        // 4個以上、PDF・フォルダを含む組は、1件目を開くだけにする。
+        assert_eq!(
+            open(&["/a.png", "/b.png", "/c.png", "/d.png"]),
+            opened("/a.png", Request::None)
+        );
+        assert_eq!(
+            open(&["/r/b.pdf", "/r/a.png"]),
+            opened("/r/b.pdf", Request::None)
+        );
+        assert_eq!(
+            open(&["/r/a.png", "/r/folder.png"]),
+            opened("/r/a.png", Request::None)
+        );
+        assert_eq!(
+            open(&["/r/shots", "/r/a.png"]),
+            opened("/r/shots", Request::None)
+        );
+        assert_eq!(open(&[]), None);
     }
 
     /// 単色の合成PNGを書く。pointsの画素だけ白にする。

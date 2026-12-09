@@ -167,7 +167,7 @@ struct Viewer {
 
 impl Viewer {
     fn new(
-        path: Option<PathBuf>,
+        paths: Vec<PathBuf>,
         window_state: window_state::WindowState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -266,9 +266,7 @@ impl Viewer {
                 }
             }
         }));
-        if let Some(path) = path {
-            viewer.open(path, cx);
-        }
+        viewer.open_paths(&paths, cx);
         viewer
     }
 
@@ -417,10 +415,25 @@ impl Viewer {
         self.live_images().map(|(id, _)| id).collect()
     }
 
+    /// 起動引数・ドロップしたパスを開く。2〜3枚の画像なら比較に入る（`compare::opening`）。
+    fn open_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some((path, request)) = compare::opening(paths, &|path| path.is_file()) {
+            self.open_with(path, request, cx);
+        }
+    }
+
+    /// pathを開く。比較には入らない（読み直しや、ダイアログでフォルダを開く場合）。
     fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_with(path, compare::Request::None, cx);
+    }
+
+    /// pathを開き、requestに従って比較に入る。
+    fn open_with(&mut self, path: PathBuf, request: compare::Request, cx: &mut Context<Self>) {
         self.close_compare();
         let settings = self.settings.clone();
-        self.resolve_album(
+        // 設定が無効なら、組になる画像を探さない（ディレクトリーを走査しない）。
+        let detect = request == compare::Request::Detect && settings.compare_on_open;
+        self.resolve(
             move || {
                 let folder = path.is_dir();
                 let mut album = Album::open_selected(&path)?;
@@ -428,7 +441,15 @@ impl Viewer {
                 if folder {
                     album.index = 0;
                 }
-                Ok(album)
+                let pair = match request {
+                    compare::Request::Explicit(pair) => Some(pair),
+                    // 一覧のパスは正規化済みなので、相対パスで開いても隣のファイルを探せる。
+                    _ if detect && !folder => album
+                        .current_path()
+                        .and_then(|path| compare::detect(path, &compare::files)),
+                    _ => None,
+                };
+                Ok((album, pair))
             },
             cx,
         );
@@ -437,6 +458,16 @@ impl Viewer {
     fn resolve_album(
         &mut self,
         work: impl FnOnce() -> Result<Album, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolve(move || Ok((work()?, None)), cx);
+    }
+
+    /// 背景で一覧を作って表示する。組も返れば、続けて比較に入る（組を読む間は通常の表示で、
+    /// 読めなければそのまま残る）。
+    fn resolve(
+        &mut self,
+        work: impl FnOnce() -> Result<(Album, Option<compare::Pair>), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         self.generation += 1;
@@ -453,12 +484,15 @@ impl Viewer {
                     return;
                 }
                 match result {
-                    Ok(album) => {
+                    Ok((album, pair)) => {
                         this.album = album;
                         this.load(true, cx);
                         // 開けないPDFへ隣接移動した場合は、空の一覧とその理由を示す。
                         if let Some(failure) = &this.album.failure {
                             this.error = Some(failure.clone());
+                        }
+                        if let Some(pair) = pair {
+                            this.start_compare(pair, cx);
                         }
                     }
                     Err(error) => {
@@ -542,7 +576,8 @@ impl Viewer {
         self.compare_generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// 開いている画像と組になる画像を命名規則から探し、見つかれば比較に入る。
+    /// 開いている画像と組になる画像を命名規則から探し、見つかれば比較に入る。見つからなければ、
+    /// 比べる画像をダイアログで選ばせる。
     fn detect_compare(&mut self, cx: &mut Context<Self>) {
         if self.album.document {
             self.notice = Some(tr!("compare-pdf"));
@@ -558,6 +593,7 @@ impl Viewer {
         };
         let compare_generation = self.next_compare_generation();
         let generation = self.generation;
+        let baseline = path.clone();
         let task = cx
             .background_executor()
             .spawn(async move { compare::detect(&path, &compare::files) });
@@ -571,14 +607,60 @@ impl Viewer {
                 }
                 match pair {
                     Some(pair) => this.start_compare(pair, cx),
-                    None => {
-                        this.notice = Some(tr!("compare-not-found"));
-                        cx.notify();
-                    }
+                    None => this.prompt_partner(baseline, compare_generation, generation, cx),
                 }
             });
         })
         .detach();
+    }
+
+    /// 比べる画像をダイアログで選ばせ、開いている画像（baseline）を基準、選んだ画像を現在として
+    /// 比較に入る。選ぶ間に比較の世代か通常側の世代が進んだら（別の画像へ移った、比較を始めた）、
+    /// 選んだ画像を使わない。
+    fn prompt_partner(
+        &mut self,
+        baseline: PathBuf,
+        compare_generation: u64,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // ダイアログの題は固定なので、何を選ぶかをステータスバーで示す。
+        self.notice = Some(tr!("compare-choose-current"));
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr!("compare-choose").into()),
+        });
+        cx.spawn(async move |viewer, cx| {
+            let result = selection.await;
+            let _ = viewer.update(cx, |this, cx| {
+                if this.compare_generation.load(Ordering::Relaxed) != compare_generation
+                    || this.generation != generation
+                {
+                    return;
+                }
+                this.notice = None;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(current) = paths.into_iter().next() {
+                            let pair = compare::Pair {
+                                baseline,
+                                current,
+                                diff: None,
+                            };
+                            this.start_compare(pair, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => this.error = Some(error.to_string()),
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 組を背景で読み、準備ができてから比較の表示へ切り替える。失敗した場合は通知だけを
@@ -794,7 +876,7 @@ impl Viewer {
             let _ = entity.update(cx, |this, cx| match result {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
-                        this.open(path, cx);
+                        this.open_with(path, compare::Request::Detect, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -1554,9 +1636,7 @@ impl Render for Viewer {
                     cx.stop_propagation();
                     return;
                 }
-                if let Some(path) = paths.paths().first() {
-                    this.open(path.clone(), cx);
-                }
+                this.open_paths(paths.paths(), cx);
             }))
             .child(self.menu_bar(window, cx))
             .child(
@@ -1725,9 +1805,9 @@ fn main() {
         std::process::exit(code);
     }
     memory::tune_allocator();
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
-    if path
-        .as_deref()
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if paths
+        .first()
         .is_some_and(|p| p == std::path::Path::new("--help") || p == std::path::Path::new("-h"))
     {
         let language = Settings::path()
@@ -1793,7 +1873,7 @@ fn main() {
                 )),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Viewer::new(path, window_state, window, cx)),
+            |window, cx| cx.new(|cx| Viewer::new(paths, window_state, window, cx)),
         );
         match result {
             Ok(_handle) => {
