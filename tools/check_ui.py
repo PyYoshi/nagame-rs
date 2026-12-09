@@ -19,13 +19,19 @@ import zlib
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def png(path, width, height, color):
-    """単色のRGBA PNGを書く。"""
+def png(path, width, height, color, rectangles=()):
+    """単色のRGBA PNGを書く。rectanglesは (x, y, 幅, 高さ, 色) で、後のものが上に重なる。"""
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
-    row = b'\0' + bytes(color) * width
+    rows = []
+    for y in range(height):
+        row = bytearray(bytes(color) * width)
+        for left, top, w, h, fill in rectangles:
+            if top <= y < top + h:
+                row[left * 4:(left + w) * 4] = bytes(fill) * w
+        rows.append(b'\0' + bytes(row))
     path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
-                     + chunk(b'IDAT', zlib.compress(row * height)) + chunk(b'IEND', b''))
+                     + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
 
 
 def main():
@@ -52,6 +58,7 @@ def main():
         env.pop('NAGAME_UI_WINDOW_STATE', None)
         env.pop('NAGAME_UI_ANIMATION', None)
         env.pop('NAGAME_UI_PDF', None)
+        env.pop('NAGAME_UI_COMPARE', None)
         # PDFの補助プロセスが使う、`just pdfium` で取得した固定版のPDFium。
         if 'NAGAME_PDFIUM_LIBRARY' not in env:
             library = subprocess.run([sys.executable, str(ROOT / 'tools/fetch_pdfium.py')], check=True,
@@ -91,6 +98,16 @@ def main():
         run(images / '0000.png', {'NAGAME_UI_STRESS': '1'})
         run(source, {'NAGAME_UI_ANIMATION': '1'})
         run(source, {'NAGAME_UI_PDF': '1'})
+        # 比較モード: 基準、矩形（10×6）と離れた1画素だけ違う現在、差分画像の組。
+        shots = root / 'shots'
+        shots.mkdir()
+        white, changed = (250, 250, 250, 255), (200, 40, 40, 255)
+        marks = [(20, 30, 10, 6, changed), (150, 90, 1, 1, changed)]
+        png(shots / 'first.png', 64, 64, (50, 80, 180, 255))
+        png(shots / 'shot-expected.png', 200, 120, white)
+        png(shots / 'shot-actual.png', 200, 120, white, marks)
+        png(shots / 'shot-diff.png', 200, 120, white, [(*mark[:4], (255, 0, 0, 255)) for mark in marks])
+        run(shots / 'shot-actual.png', {'NAGAME_UI_COMPARE': '1'})
         pages = root / 'pages'
         pages.mkdir()
         png(pages / '01.png', 400, 600, (255, 0, 0, 255))

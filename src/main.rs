@@ -636,8 +636,9 @@ impl Viewer {
             self.generation += 1;
             self.requests.cancel(self.generation);
             self.loading = false;
-            self.error = None;
         }
+        // 通常側のエラーはステータスバーで比較の表示より優先されるので、残さない。
+        self.error = None;
         self.notice = None;
         self.compare = Some(session);
         self.live_dirty = true;

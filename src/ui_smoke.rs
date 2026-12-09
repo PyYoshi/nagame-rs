@@ -388,6 +388,174 @@ async fn memory_profile(
 
 /// 合成したPDFで、開いた直後の状態、拡大時の描き直し、連続のページ送り、見開き、
 /// メモリー逼迫で補助プロセスを止めた後の回復、最終ページから次の文書への移動を確かめる。
+/// 比較モード。合成した組（基準・現在・差分画像）のうち現在を開いた状態から始める。
+async fn compare_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::compare::Layout;
+    // 目視用の停止点。NAGAME_UI_COMPARE_SNAPSHOTがあれば、名前を出して数秒止まる。
+    let snapshot = async |name: &str| {
+        if std::env::var_os("NAGAME_UI_COMPARE_SNAPSHOT").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            eprintln!("SNAPSHOT: {name}");
+            executor.timer(Duration::from_secs(3)).await;
+        }
+    };
+    let state = |cx: &mut AsyncApp| {
+        handle
+            .read_with(cx, |v, _| {
+                let session = v.compare.as_ref().expect("comparing");
+                (
+                    session.layout,
+                    session.shown,
+                    session.split,
+                    session.opacity,
+                    v.album.index,
+                )
+            })
+            .unwrap()
+    };
+    wait_for(handle, cx, executor, "the current image", |v| {
+        v.image.is_some() && !v.loading
+    })
+    .await;
+    let (path, index) = handle
+        .read_with(cx, |v, _| {
+            (v.album.current_path().unwrap().to_path_buf(), v.album.index)
+        })
+        .unwrap();
+    assert!(path.ends_with("shot-actual.png") && index > 0, "{path:?}");
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            assert!(v.image.is_none() && !v.loading && v.error.is_none());
+            assert_eq!(session.members.len(), 3);
+            assert!(session.pair.baseline.ends_with("shot-expected.png"));
+            assert!(session.pair.current.ends_with("shot-actual.png"));
+            // 10×6の矩形と、離れた1画素。
+            assert_eq!(session.field.differing(0), 61);
+            assert_eq!(session.layout, Layout::SideBySide);
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+        })
+        .unwrap();
+    // Tabで表示方法が一巡し、Shift+Tabで戻る。
+    let mut seen = Vec::new();
+    for _ in 0..Layout::ALL.len() {
+        key(handle, cx, "tab");
+        seen.push(state(cx).0);
+    }
+    assert_eq!(seen.last(), Some(&Layout::SideBySide));
+    assert!(Layout::ALL.iter().all(|layout| seen.contains(layout)));
+    key(handle, cx, "shift-tab");
+    assert_eq!(state(cx).0, Layout::Toggle);
+    // 前へ・次へは表示方法ごとの調整になり、アルバムの位置を変えない。
+    for layout in Layout::ALL {
+        while state(cx).0 != *layout {
+            key(handle, cx, "tab");
+        }
+        let before = state(cx);
+        key(handle, cx, "right");
+        let after = state(cx);
+        assert_eq!(after.4, index, "{layout:?} moved in the album");
+        let changed = (
+            before.1 != after.1,
+            before.2 != after.2,
+            before.3 != after.3,
+        );
+        let expected = match layout {
+            Layout::Toggle => (true, false, false),
+            Layout::SideBySide => (false, false, false),
+            Layout::Swipe => (false, true, false),
+            Layout::Overlay => (false, false, true),
+        };
+        assert_eq!(changed, expected, "{layout:?}");
+        executor.timer(Duration::from_millis(100)).await;
+        snapshot(&format!("compare {layout:?}")).await;
+    }
+    eprintln!("PASS: comparison entry, layout cycling and per-layout adjustment");
+    // 全メンバーを補間し、結果を台帳に載せる。逼迫の段階2で捨てる。
+    handle
+        .update(cx, |v, _, cx| {
+            v.settings.enlarge_algorithm = crate::resample::Algorithm::Nearest;
+            v.settings.shrink_algorithm = crate::resample::Algorithm::Nearest;
+            cx.notify();
+        })
+        .unwrap();
+    key(handle, cx, "1");
+    key(handle, cx, "+");
+    wait_for(handle, cx, executor, "resampled members", |v| {
+        v.compare.as_ref().unwrap().members.iter().all(|member| {
+            member.resampling.ready_images().count() == 1
+                && member
+                    .resampling
+                    .ready_images()
+                    .all(|image| v.ledger.holds(crate::memory::Holder::Viewer, image.id))
+        })
+    })
+    .await;
+    snapshot("compare zoomed").await;
+    crate::memory::signal_pressure();
+    executor.timer(Duration::from_millis(100)).await;
+    crate::memory::signal_pressure();
+    wait_for(handle, cx, executor, "dropped resampling", |v| {
+        v.pressure_level >= 2
+            && v.compare
+                .as_ref()
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.resampling.ready_images().next().is_none())
+    })
+    .await;
+    // F5は組を読み直し、表示方法と調整値を引き継ぐ。
+    let before = state(cx);
+    let first = |v: &Viewer| v.compare.as_ref().unwrap().members[0].image.id;
+    let old = handle.read_with(cx, |v, _| first(v)).unwrap();
+    key(handle, cx, "f5");
+    wait_for(handle, cx, executor, "the reloaded set", |v| {
+        first(v) != old
+    })
+    .await;
+    assert_eq!(state(cx), before);
+    eprintln!("PASS: comparison resampling, memory pressure and reload");
+    // 表示方法と調整値を続けて変えても、退役した画像の解放で落ちない。
+    for _ in 0..200 {
+        key(handle, cx, "tab");
+        key(handle, cx, "right");
+        executor.timer(Duration::from_millis(8)).await;
+    }
+    key(handle, cx, "escape");
+    wait_for(handle, cx, executor, "the normal view", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+            assert!(v.error.is_none(), "{:?}", v.error);
+        })
+        .unwrap();
+    // 比較中に別の画像へ移る操作は、比較を出てから働く。
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison again", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    key(handle, cx, "ctrl-home");
+    wait_for(handle, cx, executor, "the first image", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading && v.album.index == 0
+    })
+    .await;
+    eprintln!("PASS: 200 layout and adjustment changes, leaving by Escape and by navigation");
+}
+
 async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &BackgroundExecutor) {
     use crate::pdf::synthetic::{Item, Page, pdf};
     let root = std::env::temp_dir().join(format!("nagame-ui-pdf-{}", std::process::id()));
@@ -593,6 +761,13 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
 pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
+        if std::env::var_os("NAGAME_UI_COMPARE").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            compare_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
         if std::env::var_os("NAGAME_UI_PDF").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             pdf_check(handle, cx, &executor).await;

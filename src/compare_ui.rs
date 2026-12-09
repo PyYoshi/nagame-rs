@@ -30,8 +30,8 @@ impl Viewer {
         if self.compare.is_none() {
             return false;
         }
-        // 通知は画像の読み込みでしか消えないので、次の操作で消す。
-        if self.notice.take().is_some() {
+        // 通知とエラーは画像の読み込みでしか消えないので、次の操作で消す。
+        if self.notice.take().is_some() | self.error.take().is_some() {
             cx.notify();
         }
         let mods = &event.keystroke.modifiers;
@@ -83,6 +83,7 @@ impl Viewer {
             return false;
         };
         self.notice = None;
+        self.error = None;
         match command {
             // 前へ・次へは、表示方法ごとの調整に読み替える。
             Command::Previous => session.adjust(-1),
