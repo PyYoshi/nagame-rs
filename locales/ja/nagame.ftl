@@ -394,7 +394,6 @@ compare-swap = 基準と現在を入れ替え
 compare-leave = 比較モードを終了
 
 # 比較モード中だけメニューバーの下に出す比較バー。キーの表示は別に添える。
-compare-bar-shown = 表示
 compare-bar-threshold = しきい値
 compare-bar-percent = { $percent }%
 compare-bar-swap = 入れ替え

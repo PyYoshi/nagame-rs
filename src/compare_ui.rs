@@ -342,24 +342,17 @@ impl Viewer {
         let value = |text: String| div().flex_none().min_w(px(32.)).child(text);
         let adjustment = match session.layout {
             Layout::SideBySide => None,
-            Layout::Toggle => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(dim(tr!("compare-bar-shown")))
-                    .child(segments().children(session.members.iter().enumerate().map(
-                        |(index, member)| {
-                            self.segment(
-                                ("compare-show", index),
-                                member.role.label(),
-                                session.shown == index,
-                                Command::CompareShow(index),
-                                cx,
-                            )
-                        },
-                    ))),
-            ),
+            Layout::Toggle => Some(div().flex().items_center().gap(px(6.)).child(
+                segments().children(session.members.iter().enumerate().map(|(index, member)| {
+                    self.segment(
+                        ("compare-show", index),
+                        member.role.label(),
+                        session.shown == index,
+                        Command::CompareShow(index),
+                        cx,
+                    )
+                })),
+            )),
             Layout::Swipe | Layout::Overlay => {
                 let fraction = session.slider().unwrap_or_default();
                 Some(

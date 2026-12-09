@@ -399,7 +399,6 @@ compare-swap = Swap baseline and current
 compare-leave = Exit comparison mode
 
 # Comparison bar shown below the menu bar only in comparison mode. Keys are shown separately.
-compare-bar-shown = Show
 compare-bar-threshold = Threshold
 compare-bar-percent = { $percent }%
 compare-bar-swap = Swap
