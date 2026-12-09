@@ -230,38 +230,40 @@ fn role_of(path: &Path) -> Option<Role> {
 }
 
 impl Pair {
-    /// 利用者が指定した2〜3個のパスを組にする。名前から役割が重複なく分かればそれに従い、
-    /// 分からなければ指定の順（基準・現在・差分画像）にする。ドロップの順はファイル
-    /// マネージャーが決めるので、名前を優先する。対応形式でないパスを含むならNone。
+    /// 利用者が指定した2〜3個のパスを組にする。名前から分かる役割を先に割り当て、残りのパスを
+    /// 空いた役割へ基準・現在・差分画像の順に、指定の順で割り当てる。2個のときは差分画像の
+    /// 名前も役割に使わない。同じ役割の名前が重なれば、すべて指定の順にする。ドロップの順は
+    /// ファイルマネージャーが決めるので、名前を優先する。対応形式でないパスを含むならNone。
     pub fn from_paths(paths: &[PathBuf]) -> Option<Self> {
         if !(2..=3).contains(&paths.len()) || !paths.iter().all(|path| supported(path)) {
             return None;
         }
-        let named = |role: Role| {
-            let mut matching = paths.iter().filter(|path| role_of(path) == Some(role));
-            matching.next().filter(|_| matching.next().is_none())
-        };
-        let roles = (
-            named(Role::Baseline),
-            named(Role::Current),
-            named(Role::Diff),
-        );
-        Some(match (roles, paths.len()) {
-            ((Some(baseline), Some(current), None), 2) => Self {
-                baseline: baseline.clone(),
-                current: current.clone(),
-                diff: None,
-            },
-            ((Some(baseline), Some(current), Some(diff)), 3) => Self {
-                baseline: baseline.clone(),
-                current: current.clone(),
-                diff: Some(diff.clone()),
-            },
-            _ => Self {
-                baseline: paths[0].clone(),
-                current: paths[1].clone(),
-                diff: paths.get(2).cloned(),
-            },
+        // 役割（基準・現在・差分画像の順）ごとのパス。2個なら差分画像の役割は無い。
+        let mut slots: Vec<Option<&PathBuf>> = vec![None; paths.len()];
+        let mut rest = Vec::new();
+        for path in paths {
+            match role_of(path).map(|role| role as usize) {
+                Some(slot) if slot < slots.len() => {
+                    if slots[slot].replace(path).is_some() {
+                        // 同じ役割の名前が重なった。
+                        return Some(Self {
+                            baseline: paths[0].clone(),
+                            current: paths[1].clone(),
+                            diff: paths.get(2).cloned(),
+                        });
+                    }
+                }
+                _ => rest.push(path),
+            }
+        }
+        let mut rest = rest.into_iter();
+        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = rest.next();
+        }
+        Some(Self {
+            baseline: slots[0]?.clone(),
+            current: slots[1]?.clone(),
+            diff: slots.get(2).copied().flatten().cloned(),
         })
     }
 
@@ -1003,14 +1005,41 @@ mod tests {
             Pair::from_paths(&paths(&["/w/actual/a.png", "/w/expected/a.png"])),
             pair("/w/expected/a.png", "/w/actual/a.png", None)
         );
-        // 名前から決まらなければ指定の順。役割が重複する場合も同じ。
+        // 名前で決まった役割を先に埋め、残りは空いた役割へ（基準・現在・差分画像の順に）指定の順で
+        // 入る。名前から何も決まらなければ指定の順。
+        assert_eq!(
+            Pair::from_paths(&paths(&["/r/shot-actual.png", "/r/ref.png"])),
+            pair("/r/ref.png", "/r/shot-actual.png", None)
+        );
+        assert_eq!(
+            Pair::from_paths(&paths(&[
+                "/r/x.png",
+                "/r/a-expected.png",
+                "/r/a-actual.png"
+            ])),
+            pair("/r/a-expected.png", "/r/a-actual.png", Some("/r/x.png"))
+        );
+        assert_eq!(
+            Pair::from_paths(&paths(&["/r/x.png", "/r/a-diff.png", "/r/y.png"])),
+            pair("/r/x.png", "/r/y.png", Some("/r/a-diff.png"))
+        );
         assert_eq!(
             Pair::from_paths(&paths(&["/r/old.png", "/r/new.png"])),
             pair("/r/old.png", "/r/new.png", None)
         );
+        // 2個のときは差分画像の名前を役割に使わない。
+        assert_eq!(
+            Pair::from_paths(&paths(&["/r/a-diff.png", "/r/a-expected.png"])),
+            pair("/r/a-expected.png", "/r/a-diff.png", None)
+        );
+        // 同じ役割の名前が重なれば、すべて指定の順。
         assert_eq!(
             Pair::from_paths(&paths(&["/r/b-actual.png", "/r/a-actual.png", "/r/x.png"])),
             pair("/r/b-actual.png", "/r/a-actual.png", Some("/r/x.png"))
+        );
+        assert_eq!(
+            Pair::from_paths(&paths(&["/r/x.png", "/w/actual/a.png", "/r/a-actual.png"])),
+            pair("/r/x.png", "/w/actual/a.png", Some("/r/a-actual.png"))
         );
         // 1個、4個以上、対応形式でないパス（PDFを含む）は組にしない。
         assert_eq!(Pair::from_paths(&paths(&["/r/a.png"])), None);
