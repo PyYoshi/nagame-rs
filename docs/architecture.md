@@ -17,9 +17,9 @@
 | [animation.rs](../src/animation.rs) | `Stream`, `Player`, `Chunk`, `Clip` | GIFの逐次デコードスレッド、チャンク化、全フレーム保持と逐次デコードの切り替え、再生の時刻管理 |
 | [memory.rs](../src/memory.rs) | `Budget`, `Ledger`, `current`, `start_monitor` | メモリー予算、画素データの台帳、メモリー逼迫の検知、glibcの返却設定 |
 | [resample.rs](../src/resample.rs) | `Algorithm`, `State`, `Vector` | 表示専用リサイズのワーカー（文字・図形を含むPDFのページは拡大時に描き直す）、要求の集約、古い結果の破棄 |
-| [diff.rs](../src/diff.rs) | `Field`, `magnitude`, `compare`, `render`, `regions` | 比較する2枚の画素ごとの不一致度（YIQ色差）と統計、差分マップの着色と最大値での縮小、差分のまとまりの矩形。GPUIに依存しない |
-| [compare.rs](../src/compare.rs) | `Pair`, `detect`, `opening`, `load`, `Session`, `DiffMap` | 比較モードの組と役割、命名規則からの相方の検出、起動引数の振り分け、組の読み込みと予算の検査、比較中の状態（表示方法・共有の倍率・調整値）、差分マップの作り直し |
-| [compare_ui.rs](../src/compare_ui.rs) | `compare_content`, `compare_key`, `compare_command`, `compare_status` | 比較中の描画（表示方法ごとの配置・差分マップ・枠）、固定キー（Tab・Esc）、コマンドの振り分け、スワイプの境界のドラッグ、ステータス |
+| [diff.rs](../src/diff.rs) | `Field`, `magnitude`, `compare`, `render`, `regions`, `COLOUR_STOPS` | 比較する2枚の画素ごとの不一致度（YIQ色差）と統計、差分マップの着色（色表は比較バーの凡例と共有）と最大値での縮小、差分のまとまりの矩形。GPUIに依存しない |
+| [compare.rs](../src/compare.rs) | `Pair`, `detect`, `opening`, `load`, `Session`, `DiffMap`, `slider_fraction` | 比較モードの組と役割、命名規則からの相方の検出、起動引数の振り分け、組の読み込みと予算の検査、比較中の状態（表示方法・共有の倍率・調整値）、比較バーのスライダーの位置と値、差分マップの作り直し |
+| [compare_ui.rs](../src/compare_ui.rs) | `compare_bar`, `compare_content`, `compare_key`, `compare_command`, `compare_status` | 比較中だけ出す比較バー（表示方法・調整欄・操作ボタン・スライダー）、比較中の描画（表示方法ごとの配置・差分マップ・枠）、固定キー（Tab・Esc）、コマンドの振り分け、スワイプの境界のドラッグ、ステータス |
 | [settings.rs](../src/settings.rs) | `Settings`, `BoundaryAction`, `SortOrder` | 設定値、既定値、正規化、JSONの読み書き |
 | [window_state.rs](../src/window_state.rs) | `WindowState`, `restore_position` | 通常サイズ・位置・最大化の保存、画面変更時の補正、X11の位置復元 |
 | [settings_ui.rs](../src/settings_ui.rs) | `Tab`, `Field`, `Selector` | 設定の下書き編集、候補一覧、キー割り当ての入力 |
@@ -145,6 +145,7 @@ PDFiumは補助プロセス（同じ実行ファイルを `--pdf-helper` で起�
 - 描画: `compare_content` は全メンバーの表示用リサイズを準備し、画像を退役させることがあるため、`render` の退役の処理より前に呼ぶ。比較中は通常側の `resampling` を無効にする。全メンバーを共有の `Viewport`（枠は幅・高さの最大値）で左上に揃え、位置と寸法を物理画素へ丸める。`img` は `ObjectFit::Fill` でIDを付けない。スワイプは現在を全面に描き、原点0のラッパーで基準を切り抜く（2枚の位置を同じ値にして丸めを揃える）。補間の上限は `Budget::resample / (メンバー数 + 1)`（差分マップの拡大の分を含む）。差分マップは表示寸法と `Field` の寸法の小さい方で背景で作り（縮小は最大値）、`Field` より大きく表示するときは専用の `resample::State` で最近傍で拡大する。差分マップ以外の表示方法では、その拡大結果を手放す。
 - 逼迫: 段階2で `Session::reduce` が全メンバーの補間結果と差分マップの拡大を捨てる。
 - 入力: `Viewer::key` は情報画面の後に `compare_key`（Tab・Shift+Tab・Esc）を処理し、`command` は先頭で `compare_command` に振り分ける。比較中は `reversed_manga_controls` が偽になる（左右は調整値の増減）。
+- 比較バー: 比較中だけメニューバーの下に `compare_bar` を置き、`Viewer::area` はその高さ（`compare_ui::BAR_HEIGHT`）を引く。倍率・パン・ペイン・スワイプの境界は `area` から求めるので、通常の表示の値は変わらない。ボタンは `command`（`CompareLayout`・`CompareShow`・`CompareSwap`・`Reload`・`Compare`）を通す。スライダーは `canvas` のヒットボックスの上の押下で始め、ウィンドウ全体のマウスのリスナーで帯の外まで追い（`slider_down`・`slider_move`・`slider_up`）、値は `Command::CompareSlide` で変える。ドラッグの状態は `Session.slider_drag` で、スワイプの境界線の `split_drag` と分ける。しきい値の凡例は `diff::COLOUR_STOPS` から描き、色表を二重に持たない。
 
 ### テクスチャの退役
 
@@ -164,7 +165,7 @@ PDFを開くとアルバムはそのページ列になり（`document`、`direct
 
 `Viewport` はフィット、倍率、パンを保持し、`clamp` で画像が画面外へ消えないよう制限する。見開きの前進は `Loaded.pages` 枚単位で進み、後退は `decoder::dimensions` による直前画像の寸法も使う。横長単独設定、読む方向、左右キーの反転を混同しない。
 
-キーボードは `Viewer::key` が設定画面、メニュー、情報画面、比較中の固定キー（`compare_key`）の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。ツールバーは持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。
+キーボードは `Viewer::key` が設定画面、メニュー、情報画面、比較中の固定キー（`compare_key`）の順で振り分け、その後に設定済み `Shortcut`、スクロール等を処理する。`shortcut_command` で `Command` へ変換し、ボタンやメニューも `command` へ集約する。メニューの項目に出すキーは、設定の割り当てを `shortcut_command` で `Command` へ変換して逆引きする（漫画モードで左右を入れ替えた場合も、実際にその操作を行うキーになる）。同じ操作に複数のキーがある場合は `menu_ui::preferred_key` が選ぶ（「次（Space）」は別名として後回し、既定の割り当ては `bindings::DEFAULTS` の並び、利用者が加えたキーは修飾キーの少ない順）。メニューは `anchored` で開き、画面の端では画面内へずらす。通常の表示にはツールバーを持たず、操作の入口はメニューバー・右クリックメニュー・キー・ホイールにする。比較モード中だけ、メニューバーの下に比較バーを出す（[比較モード](#比較モード)）。
 
 ## 設定と外部出力
 

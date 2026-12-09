@@ -60,6 +60,7 @@ def main():
         env.pop('NAGAME_UI_PDF', None)
         env.pop('NAGAME_UI_COMPARE', None)
         env.pop('NAGAME_UI_COMPARE_LAUNCH', None)
+        env.pop('NAGAME_UI_COMPARE_BAR', None)
         # PDFの補助プロセスが使う、`just pdfium` で取得した固定版のPDFium。
         if 'NAGAME_PDFIUM_LIBRARY' not in env:
             library = subprocess.run([sys.executable, str(ROOT / 'tools/fetch_pdfium.py')], check=True,
@@ -111,6 +112,8 @@ def main():
         png(shots / 'shot-actual.png', 200, 120, white, marks)
         png(shots / 'shot-diff.png', 200, 120, white, [(*mark[:4], (255, 0, 0, 255)) for mark in marks])
         run(shots / 'shot-actual.png', {'NAGAME_UI_COMPARE': '1'})
+        # 比較バーのボタン・スライダーを、アプリ内で発行したマウスの入力で操作する。
+        run(shots / 'shot-actual.png', {'NAGAME_UI_COMPARE_BAR': '1'})
         # 起動引数の組。役割は名前から決まることを確かめるため、現在を先に渡す。端末での使い方に
         # 合わせ、組のフォルダで相対パスを渡す。兄弟フォルダの無いフォルダの組（フォルダ移動の
         # 失敗から比較の前の画像へ戻ること）も使う。
