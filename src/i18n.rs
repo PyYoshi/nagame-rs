@@ -234,6 +234,10 @@ pub enum CompareAdjustment<'a> {
     None,
     /// 切り替えで見せている役割の名前。
     Shown(&'a str),
+    /// スワイプの境界の位置（0〜1）。
+    Split(f32),
+    /// 重ねる表示での、現在の不透明度（0〜1）。
+    Opacity(f32),
 }
 
 pub fn settings_read_error(error: &str) -> String {
@@ -330,6 +334,11 @@ fn differing_ratio(differing: u64, total: u64) -> String {
     }
 }
 
+/// 不透明度の百分率。重ねる表示の札とステータスバーで同じ値を出す。
+pub fn compare_opacity(opacity: f32) -> String {
+    format!("{:.0}", opacity * 100.)
+}
+
 pub fn compare_status(status: CompareStatus<'_>) -> String {
     let mut text = tr!(
         "compare-status",
@@ -344,6 +353,14 @@ pub fn compare_status(status: CompareStatus<'_>) -> String {
         CompareAdjustment::Shown(role) => {
             text.push_str(&tr!("compare-status-shown", role = role));
         }
+        CompareAdjustment::Split(split) => text.push_str(&tr!(
+            "compare-status-split",
+            percent = format!("{:.0}", split * 100.)
+        )),
+        CompareAdjustment::Opacity(opacity) => text.push_str(&tr!(
+            "compare-status-opacity",
+            percent = compare_opacity(opacity)
+        )),
     }
     text.push_str(&if status.differing == 0 {
         tr!("compare-status-identical")
@@ -749,6 +766,23 @@ mod tests {
             assert!(differing.contains(part), "{part}: {differing}");
         }
         assert!(!differing.contains("ROLE"), "{differing}");
+        let adjusted = |adjustment| {
+            without_isolates(&compare_status(CompareStatus {
+                layout: "LAYOUT",
+                frame: [1., 1.],
+                percent: 100.,
+                fit: false,
+                adjustment,
+                differing: 0,
+                total: 1,
+                sizes: None,
+                baseline: "a",
+                current: "b",
+                diff: None,
+            }))
+        };
+        assert!(adjusted(CompareAdjustment::Split(0.52)).contains("52%"));
+        assert!(adjusted(CompareAdjustment::Opacity(0.05)).contains(" 5%"));
         assert_ne!(
             identical.replace("ROLE", ""),
             status(1, None, None).replace("ROLE", "")

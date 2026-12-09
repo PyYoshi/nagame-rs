@@ -1568,6 +1568,9 @@ impl Render for Viewer {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, _| {
                             window.focus(&this.focus);
+                            if this.compare_mouse_down(event, window) {
+                                return;
+                            }
                             let pan = this.active_view(window).0.pan;
                             this.drag = Some((event.position, pan));
                             if event.click_count == 2 {
@@ -1589,11 +1592,19 @@ impl Render for Viewer {
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.drag = None),
+                        cx.listener(|this, _, _, _| {
+                            this.drag = None;
+                            this.compare_mouse_up();
+                        }),
                     )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         if event.pressed_button != Some(MouseButton::Left) {
                             this.drag = None;
+                            this.compare_mouse_up();
+                            return;
+                        }
+                        if this.compare_mouse_move(event, window) {
+                            cx.notify();
                             return;
                         }
                         if let Some((origin, pan)) = this.drag {

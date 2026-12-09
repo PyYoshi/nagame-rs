@@ -5,12 +5,11 @@ use crate::i18n::{self, tr};
 use crate::{Command, Viewer, compare, resample};
 use gpui::{prelude::*, *};
 
-/// 画像の役割を示す小さな札。
+/// 画像の役割を示す小さな札。左右の位置は呼び出し側が決める。
 fn badge(label: String) -> Div {
     div()
         .absolute()
         .top(px(6.))
-        .left(px(6.))
         .px(px(6.))
         .py(px(1.))
         .rounded_sm()
@@ -53,6 +52,31 @@ impl Viewer {
         true
     }
 
+    /// 比較中に画像領域を押した。スワイプの境界線の近くなら境界のドラッグを始め、trueを返す
+    /// （呼び出し側はパンを始めない）。画像領域はウィンドウの左端から始まるので、xは
+    /// ウィンドウ座標のまま使える。
+    pub(super) fn compare_mouse_down(&mut self, event: &MouseDownEvent, window: &Window) -> bool {
+        let width = Self::area(window)[0];
+        self.compare
+            .as_mut()
+            .is_some_and(|session| session.grab_split(f32::from(event.position.x), width))
+    }
+
+    /// 比較中のドラッグ。境界のドラッグ中なら境界を動かし、trueを返す。
+    pub(super) fn compare_mouse_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+        let width = Self::area(window)[0];
+        self.compare
+            .as_mut()
+            .is_some_and(|session| session.drag_split(f32::from(event.position.x), width))
+    }
+
+    /// ボタンを離したら、境界のドラッグを終える。
+    pub(super) fn compare_mouse_up(&mut self) {
+        if let Some(session) = &mut self.compare {
+            session.split_drag = false;
+        }
+    }
+
     /// 比較中のコマンドを振り分ける。trueなら処理済みで、通常の処理へ進まない。
     pub(super) fn compare_command(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         let Some(session) = &mut self.compare else {
@@ -66,6 +90,7 @@ impl Viewer {
             // 次に比較へ入るときも同じ表示方法にする。
             Command::CompareLayout(layout) => {
                 session.layout = layout;
+                session.split_drag = false;
                 self.compare_layout = layout;
             }
             Command::Reload => self.reload_compare(cx),
@@ -182,7 +207,7 @@ impl Viewer {
         Some(match session.layout {
             compare::Layout::Toggle => content
                 .child(images.swap_remove(session.shown))
-                .child(badge(session.members[session.shown].role.label()))
+                .child(badge(session.members[session.shown].role.label()).left(px(6.)))
                 .into_any_element(),
             compare::Layout::SideBySide => {
                 // ペインの左端も物理画素へ丸める。画像はペインの中で同じ位置に置くので、
@@ -202,7 +227,7 @@ impl Viewer {
                             .h(px(area[1]))
                             .overflow_hidden()
                             .child(image)
-                            .child(badge(member.role.label()))
+                            .child(badge(member.role.label()).left(px(6.)))
                             // ペインの間の区切り線。
                             .when(index > 0, |pane| {
                                 pane.child(
@@ -216,6 +241,69 @@ impl Viewer {
                                 )
                             })
                     }))
+                    .into_any_element()
+            }
+            // 差分画像がある組でも、スワイプと重ねる表示は基準と現在の2枚を使う。
+            compare::Layout::Swipe => {
+                let mut images = images.into_iter();
+                let (baseline, current) = (images.next()?, images.next()?);
+                let boundary = (session.split * area[0] * device_scale).round() / device_scale;
+                let bar = |left: f32, width: f32, color: u32| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top_0()
+                        .w(px(width))
+                        .h(px(area[1]))
+                        .bg(rgb(color))
+                };
+                content
+                    // 現在を全面に描き、原点が同じラッパーで基準を境界まで切り抜く。2枚の位置が
+                    // 同じ親・同じ値になるので、物理画素への丸めがずれない。
+                    .child(current)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(boundary))
+                            .h(px(area[1]))
+                            .overflow_hidden()
+                            .child(baseline),
+                    )
+                    // 境界線は明暗の2本にして、どの色の画像の上でも見えるようにする。
+                    .child(bar(boundary - 1., 1., 0x20242b))
+                    .child(bar(boundary, 1., 0xe3e6ec))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(boundary - 5.))
+                            .top(px(area[1] / 2. - 16.))
+                            .w(px(10.))
+                            .h(px(32.))
+                            .rounded_sm()
+                            .bg(rgb(0xe3e6ec))
+                            .border_1()
+                            .border_color(rgb(0x20242b)),
+                    )
+                    // 境界線をつかめる範囲では、カーソルを左右の矢印にする。
+                    .child(
+                        bar(boundary - compare::SPLIT_GRAB, compare::SPLIT_GRAB * 2., 0)
+                            .bg(transparent_black())
+                            .cursor_col_resize(),
+                    )
+                    .child(badge(compare::Role::Baseline.label()).left(px(6.)))
+                    .child(badge(compare::Role::Current.label()).right(px(6.)))
+                    .into_any_element()
+            }
+            compare::Layout::Overlay => {
+                let mut images = images.into_iter();
+                let (baseline, current) = (images.next()?, images.next()?);
+                let percent = i18n::compare_opacity(session.opacity);
+                content
+                    .child(baseline)
+                    .child(current.opacity(session.opacity))
+                    .child(badge(tr!("compare-overlay-label", percent = percent)).left(px(6.)))
                     .into_any_element()
             }
         })
@@ -236,6 +324,8 @@ impl Viewer {
             adjustment: match session.layout {
                 compare::Layout::Toggle => i18n::CompareAdjustment::Shown(&shown),
                 compare::Layout::SideBySide => i18n::CompareAdjustment::None,
+                compare::Layout::Swipe => i18n::CompareAdjustment::Split(session.split),
+                compare::Layout::Overlay => i18n::CompareAdjustment::Opacity(session.opacity),
             },
             differing: session.field.differing(0),
             total: session.field.total(),

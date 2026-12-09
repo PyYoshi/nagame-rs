@@ -389,6 +389,8 @@ compare-current = Current
 compare-diff-image = Diff image
 compare-layout-toggle = Toggle
 compare-layout-side-by-side = Side by side
+compare-layout-swipe = Swipe
+compare-layout-overlay = Overlay
 
 compare-loading = Loading the images to compare…
 compare-not-found = No matching image to compare was found
@@ -405,6 +407,8 @@ compare-status = { $view ->
        *[normal] Compare: { $layout }    { $width } × { $height }    { $percent }%
     }
 compare-status-shown = { "    " }Showing: { $role }
+compare-status-split = { "    " }Divider { $percent }%
+compare-status-opacity = { "    " }Current opacity { $percent }%
 compare-status-identical = { "    " }No differences
 compare-status-differing = { $count ->
         [one] { "    " }{ $differing } differing pixel ({ $ratio }%)
@@ -413,3 +417,6 @@ compare-status-differing = { $count ->
 compare-status-sizes = { "    " }Sizes differ (baseline { $baseline_width } × { $baseline_height }, current { $current_width } × { $current_height })
 compare-status-files = { "    " }Baseline: { $baseline }    Current: { $current }
 compare-status-files-diff = { "    " }Baseline: { $baseline }    Current: { $current }    Diff image: { $diff }
+
+# Tag shown over the images in the overlay layout.
+compare-overlay-label = Baseline + Current { $percent }%

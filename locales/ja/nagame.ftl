@@ -384,6 +384,8 @@ compare-current = 現在
 compare-diff-image = 差分画像
 compare-layout-toggle = 切り替え
 compare-layout-side-by-side = 並べる
+compare-layout-swipe = スワイプ
+compare-layout-overlay = 重ねる
 
 compare-loading = 比較する画像を読み込み中…
 compare-not-found = 組になる画像が見つかりません
@@ -399,8 +401,13 @@ compare-status = { $view ->
        *[normal] 比較: { $layout }    { $width } × { $height }    { $percent }%
     }
 compare-status-shown = { "    " }表示: { $role }
+compare-status-split = { "    " }境界 { $percent }%
+compare-status-opacity = { "    " }現在の不透明度 { $percent }%
 compare-status-identical = { "    " }差分なし
 compare-status-differing = { "    " }差分 { $differing } px（{ $ratio }%）
 compare-status-sizes = { "    " }寸法が異なります（基準 { $baseline_width } × { $baseline_height }、現在 { $current_width } × { $current_height }）
 compare-status-files = { "    " }基準: { $baseline }    現在: { $current }
 compare-status-files-diff = { "    " }基準: { $baseline }    現在: { $current }    差分画像: { $diff }
+
+# 重ねる表示の画像の上に出す札。
+compare-overlay-label = 基準 ＋ 現在 { $percent }%

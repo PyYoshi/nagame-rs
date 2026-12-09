@@ -286,16 +286,22 @@ pub enum Layout {
     /// 領域を等分して全メンバーを並べる。
     #[default]
     SideBySide,
+    /// 境界線の左に基準、右に現在を見せる。
+    Swipe,
+    /// 基準の上に、現在を半透明で重ねる。
+    Overlay,
 }
 
 impl Layout {
     /// Tabで切り替える順。
-    pub const ALL: &'static [Self] = &[Self::Toggle, Self::SideBySide];
+    pub const ALL: &'static [Self] = &[Self::Toggle, Self::SideBySide, Self::Swipe, Self::Overlay];
 
     pub fn label(self) -> String {
         match self {
             Self::Toggle => tr!("compare-layout-toggle"),
             Self::SideBySide => tr!("compare-layout-side-by-side"),
+            Self::Swipe => tr!("compare-layout-swipe"),
+            Self::Overlay => tr!("compare-layout-overlay"),
         }
     }
 
@@ -410,6 +416,9 @@ pub fn load(
     Ok(Loaded { members, field })
 }
 
+/// スワイプの境界線をつかめる距離（論理ピクセル）。
+pub const SPLIT_GRAB: f32 = 8.;
+
 /// 比較中の状態。手放すときは必ず `retire` を通す（`resample::State` は破棄されても
 /// 補間結果を退役させないため、そのまま破棄するとGPUのテクスチャが残る）。
 pub struct Session {
@@ -422,6 +431,12 @@ pub struct Session {
     pub view: Viewport,
     /// 切り替えで見せているメンバー。
     pub shown: usize,
+    /// スワイプの境界の位置。表示領域の幅に対する割合（0〜1）で、倍率やパンでは動かない。
+    pub split: f32,
+    /// 重ねる表示での、現在の不透明度（0〜1）。
+    pub opacity: f32,
+    /// スワイプの境界線をドラッグしている。
+    pub split_drag: bool,
 }
 
 impl Session {
@@ -433,6 +448,9 @@ impl Session {
             layout,
             view,
             shown: 0,
+            split: 0.5,
+            opacity: 0.5,
+            split_drag: false,
         }
     }
 
@@ -442,6 +460,8 @@ impl Session {
         self.view = previous.view;
         // 差分画像が無くなっていることがある。
         self.shown = previous.shown.min(self.members.len() - 1);
+        self.split = previous.split;
+        self.opacity = previous.opacity;
     }
 
     /// 全メンバーを左上で揃えて収める枠（各メンバーの幅・高さの最大値）。
@@ -459,7 +479,7 @@ impl Session {
     /// 1枚の画像を描く領域。並べる表示では、領域の幅をメンバーの数で等分する。
     pub fn pane(&self, area: [f32; 2]) -> [f32; 2] {
         match self.layout {
-            Layout::Toggle => area,
+            Layout::Toggle | Layout::Swipe | Layout::Overlay => area,
             Layout::SideBySide => [area[0] / self.members.len() as f32, area[1]],
         }
     }
@@ -514,14 +534,39 @@ impl Session {
         }
     }
 
+    /// スワイプの境界線の近く（xは表示領域の左端からの位置）を押したら、境界のドラッグを
+    /// 始める。始めたらtrue。
+    pub fn grab_split(&mut self, x: f32, width: f32) -> bool {
+        self.split_drag =
+            self.layout == Layout::Swipe && (x - self.split * width).abs() <= SPLIT_GRAB;
+        self.split_drag
+    }
+
+    /// 境界のドラッグ中なら、境界をxへ動かす。ドラッグ中ならtrue。
+    pub fn drag_split(&mut self, x: f32, width: f32) -> bool {
+        if self.split_drag {
+            self.split = (x / width.max(1.)).clamp(0., 1.);
+        }
+        self.split_drag
+    }
+
     /// 前へ・次への操作による、表示方法ごとの調整。
     pub fn adjust(&mut self, direction: isize) {
+        // 1%単位に丸めて、繰り返しても誤差をためない。
+        let step = |value: f32, percent: f32| {
+            (value * 100. + percent * direction.signum() as f32)
+                .round()
+                .clamp(0., 100.)
+                / 100.
+        };
         match self.layout {
             Layout::Toggle => {
                 let count = self.members.len() as isize;
                 self.shown = (self.shown as isize + direction.signum()).rem_euclid(count) as usize;
             }
             Layout::SideBySide => {}
+            Layout::Swipe => self.split = step(self.split, 2.),
+            Layout::Overlay => self.opacity = step(self.opacity, 5.),
         }
     }
 
@@ -914,6 +959,67 @@ mod tests {
         session.retire(&mut retired);
         reloaded.retire(&mut retired);
         assert_eq!(retired.len(), 5);
+    }
+
+    #[test]
+    fn swipe_and_overlay_adjust_within_their_range() {
+        let mut session = session(&[[4, 4], [4, 4], [4, 4]]);
+        assert_eq!((session.split, session.opacity), (0.5, 0.5));
+        // スワイプは境界を2%ずつ、重ねる表示は不透明度を5%ずつ動かす。
+        session.layout = Layout::Swipe;
+        assert_eq!(session.pane([300., 200.]), [300., 200.]);
+        session.adjust(1);
+        assert_eq!(
+            (session.split, session.opacity, session.shown),
+            (0.52, 0.5, 0)
+        );
+        session.layout = Layout::Overlay;
+        session.adjust(-1);
+        assert_eq!((session.split, session.opacity), (0.52, 0.45));
+        // どちらも0〜1に収まり、端で止まる。
+        for (layout, direction, split, opacity) in [
+            (Layout::Swipe, 1, 1., 0.45),
+            (Layout::Overlay, 1, 1., 1.),
+            (Layout::Swipe, -1, 0., 1.),
+            (Layout::Overlay, -1, 0., 0.),
+        ] {
+            session.layout = layout;
+            for _ in 0..60 {
+                session.adjust(direction);
+            }
+            assert_eq!((session.split, session.opacity), (split, opacity));
+        }
+        // 読み直した組へ引き継ぐ。
+        session.split = 0.3;
+        let mut reloaded = self::session(&[[4, 4], [4, 4]]);
+        reloaded.inherit(&session);
+        assert_eq!((reloaded.split, reloaded.opacity), (0.3, 0.));
+        let mut retired = Vec::new();
+        session.retire(&mut retired);
+        reloaded.retire(&mut retired);
+    }
+
+    #[test]
+    fn the_swipe_divider_is_dragged_only_when_grabbed_near_it() {
+        let mut session = session(&[[4, 4], [4, 4]]);
+        // 境界線は幅400の領域の200にある。離れた位置を押してもつかまない（パンになる）。
+        session.layout = Layout::Swipe;
+        assert!(!session.grab_split(220., 400.));
+        assert!(!session.drag_split(300., 400.));
+        assert_eq!(session.split, 0.5);
+        assert!(session.grab_split(207., 400.));
+        assert!(session.drag_split(100., 400.));
+        assert_eq!(session.split, 0.25);
+        // 領域の外まで引いても、端で止まる。
+        assert!(session.drag_split(-50., 400.));
+        assert_eq!(session.split, 0.);
+        assert!(session.drag_split(900., 400.));
+        assert_eq!(session.split, 1.);
+        // ほかの表示方法では、同じ位置を押してもつかまない。
+        session.layout = Layout::Overlay;
+        assert!(!session.grab_split(400., 400.));
+        assert!(!session.split_drag);
+        session.retire(&mut Vec::new());
     }
 
     #[test]
