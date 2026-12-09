@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-FROM docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+FROM docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
 ENV DEBIAN_FRONTEND=noninteractive
 # システムのlibheifとプラグインはあえて入れない。デコードにはAppImageの同梱分を使わせる。
 RUN apt-get update && apt-get install -y --no-install-recommends \
