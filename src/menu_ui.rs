@@ -2,7 +2,7 @@
 
 use crate::bindings::{DEFAULT_KEYS, Shortcut};
 use crate::i18n::tr;
-use crate::{Command, Viewer, settings::SortOrder};
+use crate::{Command, Viewer, compare::Layout, settings::SortOrder};
 use gpui::{prelude::*, *};
 pub const HEIGHT: f32 = 28.;
 /// メニューバーの見出し1つの幅。見出しの位置からメニューを開く位置を決める。
@@ -169,6 +169,21 @@ impl Viewer {
         };
         let manga = Entry::marked(tr!("manga"), Command::Manga, Mark::Check(s.manga));
         let slide = Entry::marked(tr!("slideshow"), Command::Slide, Mark::Check(self.slide));
+        // 比較中の表示方法。比較中でなければ空。
+        let layouts: Vec<Entry> = self
+            .compare
+            .iter()
+            .flat_map(|session| {
+                Layout::ALL.iter().map(|layout| {
+                    Entry::marked(
+                        layout.label(),
+                        Command::CompareLayout(*layout),
+                        Mark::Radio(session.layout == *layout),
+                    )
+                })
+            })
+            .collect();
+        let swap = || Entry::item(tr!("compare-swap"), Command::CompareSwap);
         match menu {
             Menu::File => vec![
                 Entry::item(tr!("open-image-menu"), Command::Open),
@@ -209,25 +224,57 @@ impl Viewer {
                     Mark::Check(s.reverse),
                 ),
             ],
-            Menu::View => vec![
-                Entry::item(tr!("zoom-in"), Command::ZoomIn),
-                Entry::item(tr!("zoom-out"), Command::ZoomOut),
-                Entry::item(tr!("fit-window"), Command::Fit),
-                Entry::item(tr!("actual-size"), Command::Actual),
-                Entry::item(tr!("rotate-right"), Command::Rotate),
-                Separator,
-                manga,
-                Entry::marked(
-                    tr!("right-to-left"),
-                    Command::ReadingDirection,
-                    Mark::Check(s.right_to_left),
-                ),
-                Separator,
-                Entry::item(tr!("fullscreen"), Command::Fullscreen),
-                slide,
-                Separator,
-                Entry::item(tr!("image-info"), Command::Info),
-            ],
+            Menu::View => {
+                let mut entries = vec![
+                    Entry::item(tr!("zoom-in"), Command::ZoomIn),
+                    Entry::item(tr!("zoom-out"), Command::ZoomOut),
+                    Entry::item(tr!("fit-window"), Command::Fit),
+                    Entry::item(tr!("actual-size"), Command::Actual),
+                    Entry::item(tr!("rotate-right"), Command::Rotate),
+                    Separator,
+                    manga,
+                    Entry::marked(
+                        tr!("right-to-left"),
+                        Command::ReadingDirection,
+                        Mark::Check(s.right_to_left),
+                    ),
+                    Separator,
+                    Entry::marked(
+                        tr!("compare-mode"),
+                        Command::Compare,
+                        Mark::Check(self.compare.is_some()),
+                    ),
+                ];
+                // 比較中だけ、表示方法と入れ替えを出す。
+                if !layouts.is_empty() {
+                    entries.extend(layouts);
+                    entries.push(swap());
+                }
+                entries.extend([
+                    Separator,
+                    Entry::item(tr!("fullscreen"), Command::Fullscreen),
+                    slide,
+                    Separator,
+                    Entry::item(tr!("image-info"), Command::Info),
+                ]);
+                entries
+            }
+            // 比較中は、比較中に働く操作だけを並べる（回転・保存・コピー・情報などは無効）。
+            Menu::Context if !layouts.is_empty() => {
+                let mut entries = layouts;
+                entries.extend([
+                    Separator,
+                    swap(),
+                    Entry::item(tr!("reload"), Command::Reload),
+                    Separator,
+                    Entry::item(tr!("fit-window"), Command::Fit),
+                    Entry::item(tr!("actual-size"), Command::Actual),
+                    Entry::item(tr!("fullscreen"), Command::Fullscreen),
+                    Separator,
+                    Entry::item(tr!("compare-leave"), Command::Compare),
+                ]);
+                entries
+            }
             // マウスでよく使う、画像に対する操作。フォルダ移動と並び順はメニューバーとキーで行う。
             Menu::Context => vec![
                 Entry::item(tr!("previous-image"), Command::Previous),

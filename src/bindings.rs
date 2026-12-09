@@ -34,6 +34,7 @@ pub enum Shortcut {
     SaveAs,
     CopyImage,
     CopyPath,
+    Compare,
 }
 impl Shortcut {
     pub const ALL: &'static [Self] = &[
@@ -65,6 +66,7 @@ impl Shortcut {
         Self::SaveAs,
         Self::CopyImage,
         Self::CopyPath,
+        Self::Compare,
     ];
     pub fn label(self) -> String {
         match self {
@@ -96,6 +98,7 @@ impl Shortcut {
             Self::SaveAs => tr!("save-as"),
             Self::CopyImage => tr!("copy-image"),
             Self::CopyPath => tr!("copy-path"),
+            Self::Compare => tr!("compare-mode"),
         }
     }
 }
@@ -141,6 +144,7 @@ pub const DEFAULTS: &[(&str, Shortcut)] = {
         ("ctrl-c", CopyImage),
         ("cmd-c", CopyImage),
         ("ctrl-shift-c", CopyPath),
+        ("c", Compare),
     ]
 };
 /// `DEFAULTS` のキーを、設定に保存する形（`Keystroke::unparse`。Linuxでは `cmd` が `super`）へ

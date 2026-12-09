@@ -175,6 +175,8 @@ memory-auto = Automatic
 
 field-wheel = Wheel zooms (Ctrl to browse)
 
+field-compare-on-open = Enter comparison mode when an opened image has matching images
+
 field-shrink = Downscaling filter
 
 field-enlarge = Upscaling filter
@@ -284,6 +286,7 @@ lanczos3 = Lanczos3
 
 cli-help = Nagame
     Usage: nagame [IMAGE_PDF_OR_FOLDER]
+           nagame BASELINE CURRENT [DIFF_IMAGE]  (open 2–3 images in comparison mode)
 
     Ctrl+O: open | Left/Right: browse | +/-: zoom | F: fit | 1: actual size
     R: rotate | F11: fullscreen | S: slideshow | Esc: stop / leave fullscreen
@@ -382,3 +385,55 @@ pdf-information = File: { $path }
     Pages displayed: { $pages }
 
     Export saves the page rendered at this resolution, including rotation and two-page spreads.
+
+compare-mode = Comparison mode
+compare-baseline = Baseline
+compare-current = Current
+compare-diff-image = Diff image
+compare-layout-toggle = Toggle
+compare-layout-side-by-side = Side by side
+compare-layout-swipe = Swipe
+compare-layout-overlay = Overlay
+compare-layout-difference = Difference map
+compare-swap = Swap baseline and current
+compare-leave = Exit comparison mode
+
+# Comparison bar shown below the menu bar only in comparison mode. Keys are shown separately.
+compare-bar-threshold = Threshold
+compare-bar-percent = { $percent }%
+compare-bar-swap = Swap
+compare-bar-reload = Reload
+compare-bar-leave = Exit
+
+compare-loading = Loading the images to compare…
+compare-busy = Enter comparison mode after the image finishes loading
+# File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).
+compare-choose = Compare
+compare-choose-current = No matching image was found. Choose the image to compare as the current one
+compare-pdf = PDF files cannot be compared
+compare-unsupported = This format cannot be compared: { $filename }
+compare-too-large = The images to compare are too large (needs { $required } MiB, limit { $limit } MiB)
+compare-load-error = Could not load { $filename }: { $error }
+compare-unavailable = Not available in comparison mode
+
+# Status bar (readings). compare-status is followed by items that each start with four spaces.
+# The layout and its adjustment are shown in the comparison bar.
+# The number of differing pixels arrives as a grouped string, so the plural is selected by count.
+compare-status = { $view ->
+        [fit] { $width } × { $height }    { $percent }% · Fit
+       *[normal] { $width } × { $height }    { $percent }%
+    }
+compare-status-identical = { "    " }No differences
+compare-status-within-threshold = { "    " }No differences above the threshold
+compare-status-differing = { $count ->
+        [one] { "    " }{ $differing } differing pixel ({ $ratio }%)
+       *[other] { "    " }{ $differing } differing pixels ({ $ratio }%)
+    }
+compare-status-max = { "    " }Max difference { $max }
+compare-status-regions-omitted = { "    " }Differences too scattered to outline
+compare-status-sizes = { "    " }Sizes differ (baseline { $baseline_width } × { $baseline_height }, current { $current_width } × { $current_height })
+compare-status-files = { "    " }Baseline: { $baseline }    Current: { $current }
+compare-status-files-diff = { "    " }Baseline: { $baseline }    Current: { $current }    Diff image: { $diff }
+
+# Tag shown over the images in the overlay layout.
+compare-overlay-label = Baseline + Current { $percent }%

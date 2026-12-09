@@ -174,6 +174,8 @@ memory-auto = 自動
 
 field-wheel = ホイールでズーム（Ctrlで画像送り）
 
+field-compare-on-open = 開いた画像と組になる画像があれば比較モードに入る
+
 field-shrink = 縮小表示の補間方法
 
 field-enlarge = 拡大表示の補間方法
@@ -283,6 +285,7 @@ lanczos3 = Lanczos3
 
 cli-help = Nagame
     使い方: nagame [画像・PDF・フォルダ]
+            nagame 基準 現在 [差分画像]（2〜3枚の画像を比較モードで開く）
 
     Ctrl+O: 開く | ←/→: 画像送り | +/-: ズーム | F: フィット | 1: 原寸
     R: 右回転 | F11: 全画面 | S: 自動送り | Esc: 停止・全画面解除
@@ -377,3 +380,51 @@ pdf-information = ファイル: { $path }
     表示ページ数: { $pages }
 
     画像の書き出しは、回転・見開きを含め、この解像度で描いたページを保存します。
+
+compare-mode = 比較モード
+compare-baseline = 基準
+compare-current = 現在
+compare-diff-image = 差分画像
+compare-layout-toggle = 切り替え
+compare-layout-side-by-side = 並べる
+compare-layout-swipe = スワイプ
+compare-layout-overlay = 重ねる
+compare-layout-difference = 差分マップ
+compare-swap = 基準と現在を入れ替え
+compare-leave = 比較モードを終了
+
+# 比較モード中だけメニューバーの下に出す比較バー。キーの表示は別に添える。
+compare-bar-threshold = しきい値
+compare-bar-percent = { $percent }%
+compare-bar-swap = 入れ替え
+compare-bar-reload = 読み直し
+compare-bar-leave = 終了
+
+compare-loading = 比較する画像を読み込み中…
+compare-busy = 画像の読み込みが終わってから比較モードに入ってください
+# 相方が見つからないときのファイル選択。compare-choose は決定ボタン（ダイアログの題は固定）。
+compare-choose = 比較する
+compare-choose-current = 組になる画像が見つかりません。現在として比べる画像を選んでください
+compare-pdf = PDFは比較できません
+compare-unsupported = 比較できない形式です: { $filename }
+compare-too-large = 比較する画像が大きすぎます（必要 { $required } MiB、上限 { $limit } MiB）
+compare-load-error = { $filename } を読み込めません: { $error }
+compare-unavailable = 比較モードではこの操作を使えません
+
+# ステータスバー（読み取り値）。compare-status に、空白4つで始まる項目を続けて並べる。
+# 表示方法と調整値は比較バーに出す。
+compare-status = { $view ->
+        [fit] { $width } × { $height }    { $percent }% · フィット
+       *[normal] { $width } × { $height }    { $percent }%
+    }
+compare-status-identical = { "    " }差分なし
+compare-status-within-threshold = { "    " }しきい値を超える差分なし
+compare-status-differing = { "    " }差分 { $differing } px（{ $ratio }%）
+compare-status-max = { "    " }最大差 { $max }
+compare-status-regions-omitted = { "    " }差分が散らばっているため枠を省略
+compare-status-sizes = { "    " }寸法が異なります（基準 { $baseline_width } × { $baseline_height }、現在 { $current_width } × { $current_height }）
+compare-status-files = { "    " }基準: { $baseline }    現在: { $current }
+compare-status-files-diff = { "    " }基準: { $baseline }    現在: { $current }    差分画像: { $diff }
+
+# 重ねる表示の画像の上に出す札。
+compare-overlay-label = 基準 ＋ 現在 { $percent }%

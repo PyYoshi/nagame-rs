@@ -209,6 +209,29 @@ pub struct ImageStatus<'a> {
     pub slideshow: bool,
 }
 
+/// ステータスバーに出す、比較モードの状態。表示方法と調整値は比較バーに出すので含めない。
+pub struct CompareStatus<'a> {
+    /// 全メンバーを収める枠の寸法。
+    pub frame: [f32; 2],
+    pub percent: f32,
+    pub fit: bool,
+    /// 基準と現在で違う画素の数（差分マップではしきい値を超える画素の数）と、枠の画素数。
+    pub differing: u64,
+    pub total: u64,
+    /// differingを数えたしきい値（差分マップ以外では0）。0より大きければ、差が無いことを
+    /// 「しきい値を超える差分なし」と出す。
+    pub threshold: u8,
+    /// 組の最大の不一致度（0〜255）。どの表示方法でも出す。
+    pub max: u8,
+    /// 差分のまとまりが多すぎて、差分マップに枠を出していない。
+    pub omitted: bool,
+    /// 基準と現在の寸法が違う場合の、それぞれの寸法。
+    pub sizes: Option<[[u32; 2]; 2]>,
+    pub baseline: &'a str,
+    pub current: &'a str,
+    pub diff: Option<&'a str>,
+}
+
 pub fn settings_read_error(error: &str) -> String {
     tr!("settings-read-error", error = error)
 }
@@ -292,6 +315,84 @@ pub fn image_status(status: ImageStatus<'_>) -> String {
         filename = status.filename
     )
 }
+
+/// 違う画素の割合（%）。違う画素があるのに0.00と表示しない。
+fn differing_ratio(differing: u64, total: u64) -> String {
+    let percent = differing as f64 / total.max(1) as f64 * 100.;
+    if differing > 0 && percent < 0.005 {
+        "<0.01".to_owned()
+    } else {
+        format!("{percent:.2}")
+    }
+}
+
+/// 不一致度（0〜255）を0〜1の小数2桁で表す。0でない値を0.00と表示しない。
+pub fn magnitude_fraction(value: u8) -> String {
+    let fraction = f32::from(value) / 255.;
+    if value > 0 && fraction < 0.005 {
+        "<0.01".to_owned()
+    } else {
+        format!("{fraction:.2}")
+    }
+}
+
+/// 境界・不透明度（0〜1）の百分率。比較バーと重ねる表示の札で同じ値を出す。
+pub fn compare_percent(fraction: f32) -> String {
+    format!("{:.0}", fraction * 100.)
+}
+
+pub fn compare_status(status: CompareStatus<'_>) -> String {
+    let mut text = tr!(
+        "compare-status",
+        view = if status.fit { "fit" } else { "normal" },
+        width = status.frame[0],
+        height = status.frame[1],
+        percent = format!("{:.0}", status.percent)
+    );
+    text.push_str(&if status.differing > 0 {
+        tr!(
+            "compare-status-differing",
+            count = status.differing,
+            differing = grouped(status.differing),
+            ratio = differing_ratio(status.differing, status.total)
+        )
+    } else if status.threshold > 0 {
+        tr!("compare-status-within-threshold")
+    } else {
+        tr!("compare-status-identical")
+    });
+    text.push_str(&tr!(
+        "compare-status-max",
+        max = magnitude_fraction(status.max)
+    ));
+    if status.omitted {
+        text.push_str(&tr!("compare-status-regions-omitted"));
+    }
+    if let Some([baseline, current]) = status.sizes {
+        text.push_str(&tr!(
+            "compare-status-sizes",
+            baseline_width = baseline[0],
+            baseline_height = baseline[1],
+            current_width = current[0],
+            current_height = current[1]
+        ));
+    }
+    text.push_str(&match status.diff {
+        Some(diff) => tr!(
+            "compare-status-files-diff",
+            baseline = status.baseline,
+            current = status.current,
+            diff = diff
+        ),
+        None => tr!(
+            "compare-status-files",
+            baseline = status.baseline,
+            current = status.current
+        ),
+    });
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +512,11 @@ mod tests {
                 "width",
                 "height",
                 "page",
+                "required",
+                "baseline_width",
+                "baseline_height",
+                "current_width",
+                "current_height",
             ] {
                 args.set(key, 2);
             }
@@ -430,10 +536,17 @@ mod tests {
                 "size",
                 "file_size",
                 "key",
+                "differing",
+                "ratio",
+                "baseline",
+                "current",
+                "diff",
+                "max",
             ] {
                 args.set(key, "test {literal}");
             }
             args.set("mode", "normal");
+            args.set("view", "normal");
             args.set("kind", "image");
             for entry in syntax.body {
                 if let fluent_syntax::ast::Entry::Message(message) = entry {
@@ -452,6 +565,8 @@ mod tests {
                 include_str!("main.rs"),
                 include_str!("animation.rs"),
                 include_str!("bindings.rs"),
+                include_str!("compare.rs"),
+                include_str!("compare_ui.rs"),
                 include_str!("decoder.rs"),
                 include_str!("menu_ui.rs"),
                 include_str!("model.rs"),
@@ -605,5 +720,77 @@ mod tests {
         assert!(message.contains("1.0 KB") && message.contains("1024"));
         let detail = "a {filename} cannot be opened";
         assert!(without_isolates(&error_status(detail)).ends_with(detail));
+    }
+
+    #[test]
+    fn compare_status_lists_the_statistics_and_files() {
+        let status = |differing, threshold, max, omitted, sizes, diff: Option<&str>| {
+            without_isolates(&compare_status(CompareStatus {
+                frame: [1280., 720.],
+                percent: 49.6,
+                fit: true,
+                differing,
+                total: 1280 * 720,
+                threshold,
+                max,
+                omitted,
+                sizes,
+                baseline: "a {diff}.png",
+                current: "b.png",
+                diff,
+            }))
+        };
+        let message = |text: String| without_isolates(&text).trim().to_owned();
+        let identical = status(0, 0, 0, false, None, None);
+        for part in ["1280 × 720", "50%", "a {diff}.png", "b.png"] {
+            assert!(identical.contains(part), "{part}: {identical}");
+        }
+        assert!(identical.contains(&message(tr!("compare-status-identical"))));
+        // 表示方法と調整値は比較バーに出すので、ステータスバーには出さない。
+        for removed in [
+            tr!("compare-layout-toggle"),
+            tr!("compare-layout-side-by-side"),
+            tr!("compare-layout-difference"),
+            tr!("compare-bar-threshold"),
+        ] {
+            assert!(!identical.contains(&removed), "{removed}: {identical}");
+        }
+        // 差分の画素数は桁を区切り、割合を添える。寸法が違う組と差分画像は、ある場合だけ出す。
+        assert!(!identical.contains("d.png") && !identical.contains("800"));
+        let differing = status(
+            12_345,
+            0,
+            247,
+            false,
+            Some([[1280, 720], [1280, 800]]),
+            Some("d.png"),
+        );
+        for part in ["12,345", "1.34%", "1280 × 800", "d.png"] {
+            assert!(differing.contains(part), "{part}: {differing}");
+        }
+        // 最大の差は、しきい値によらず独立した項目として0〜1の小数2桁で出す。0でない値を0.00に
+        // しない。
+        let max = |value| message(tr!("compare-status-max", max = magnitude_fraction(value)));
+        assert!(differing.contains(&max(247)) && max(247).contains("0.97"));
+        assert!(identical.contains(&max(0)) && max(0).contains("0.00"));
+        assert!(status(1, 0, 1, false, None, None).contains(&max(1)));
+        assert!(max(1).contains("<0.01"));
+        assert_eq!(magnitude_fraction(5), "0.02");
+        // 枠を出せないときはその旨を足す。
+        let omitted = message(tr!("compare-status-regions-omitted"));
+        assert!(!differing.contains(&omitted));
+        assert!(status(9, 5, 247, true, None, None).contains(&omitted));
+        // しきい値を超える差が無いことは、差がまったく無いことと区別する。
+        let within = message(tr!("compare-status-within-threshold"));
+        assert!(status(0, 5, 3, false, None, None).contains(&within));
+        assert!(!identical.contains(&within));
+        assert_ne!(identical, status(1, 0, 0, false, None, None));
+        // 1画素だけの差を0.00%にしない。
+        assert_eq!(differing_ratio(1, 1280 * 720), "<0.01");
+        assert_eq!(differing_ratio(0, 1280 * 720), "0.00");
+        assert_eq!(differing_ratio(50, 100), "50.00");
+        assert_eq!(differing_ratio(0, 0), "0.00");
+        assert_eq!(compare_percent(0.05), "5");
+        assert_eq!(compare_percent(0.524), "52");
     }
 }

@@ -386,6 +386,1053 @@ async fn memory_profile(
     }
 }
 
+/// 比較モード。合成した組（基準・現在・差分画像）のうち現在を開いた状態から始める。
+async fn compare_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::compare::Layout;
+    use std::sync::atomic::Ordering;
+    // 目視用の停止点。NAGAME_UI_COMPARE_SNAPSHOTがあれば、名前を出して数秒止まる。
+    let snapshot = async |name: &str| {
+        if std::env::var_os("NAGAME_UI_COMPARE_SNAPSHOT").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            eprintln!("SNAPSHOT: {name}");
+            executor.timer(Duration::from_secs(3)).await;
+        }
+    };
+    let state = |cx: &mut AsyncApp| {
+        handle
+            .read_with(cx, |v, _| {
+                let session = v.compare.as_ref().expect("comparing");
+                (
+                    session.layout,
+                    session.shown,
+                    session.split,
+                    session.opacity,
+                    v.album.index,
+                    session.threshold,
+                )
+            })
+            .unwrap()
+    };
+    wait_for(handle, cx, executor, "the current image", |v| {
+        v.image.is_some() && !v.loading
+    })
+    .await;
+    let (path, index, original) = handle
+        .read_with(cx, |v, _| {
+            (
+                v.album.current_path().unwrap().to_path_buf(),
+                v.album.index,
+                v.settings.clone(),
+            )
+        })
+        .unwrap();
+    assert!(path.ends_with("shot-actual.png") && index > 0, "{path:?}");
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            assert!(v.image.is_none() && !v.loading && v.error.is_none());
+            assert_eq!(session.members.len(), 3);
+            assert!(session.pair.baseline.ends_with("shot-expected.png"));
+            assert!(session.pair.current.ends_with("shot-actual.png"));
+            // 10×6の矩形と、離れた1画素。
+            assert_eq!(session.field.differing(0), 61);
+            assert_eq!(session.layout, Layout::SideBySide);
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+        })
+        .unwrap();
+    // Tabで表示方法が一巡し、Shift+Tabで戻る。
+    let mut seen = Vec::new();
+    for _ in 0..Layout::ALL.len() {
+        key(handle, cx, "tab");
+        seen.push(state(cx).0);
+    }
+    assert_eq!(seen.last(), Some(&Layout::SideBySide));
+    assert!(Layout::ALL.iter().all(|layout| seen.contains(layout)));
+    key(handle, cx, "shift-tab");
+    assert_eq!(state(cx).0, Layout::Toggle);
+    // 前へ・次へは表示方法ごとの調整になり、アルバムの位置を変えない。
+    for layout in Layout::ALL {
+        while state(cx).0 != *layout {
+            key(handle, cx, "tab");
+        }
+        let before = state(cx);
+        key(handle, cx, "right");
+        let after = state(cx);
+        assert_eq!(after.4, index, "{layout:?} moved in the album");
+        let changed = (
+            before.1 != after.1,
+            before.2 != after.2,
+            before.3 != after.3,
+            before.5 != after.5,
+        );
+        let expected = match layout {
+            Layout::Toggle => (true, false, false, false),
+            Layout::SideBySide => (false, false, false, false),
+            Layout::Swipe => (false, true, false, false),
+            Layout::Overlay => (false, false, true, false),
+            Layout::Difference => (false, false, false, true),
+        };
+        assert_eq!(changed, expected, "{layout:?}");
+        executor.timer(Duration::from_millis(100)).await;
+        snapshot(&format!("compare {layout:?}")).await;
+    }
+    eprintln!("PASS: comparison entry, layout cycling and per-layout adjustment");
+    // 差分マップ（しきい値5）を、枠（200×120）の半分の物理画素（100×60）で表示する。表示解像度で
+    // 作った画像にも、矩形と離れた1画素の差が不透明な画素として残り、枠はその2つを別々に囲む。
+    assert_eq!(state(cx).0, Layout::Difference);
+    assert_eq!(state(cx).5, 5);
+    key(handle, cx, "-");
+    handle
+        .update(cx, |v, window, cx| {
+            let session = v.compare.as_mut().unwrap();
+            assert!(!session.view.fit, "zooming out acts on the shared view");
+            session.view.zoom = 0.5 / window.scale_factor();
+            cx.notify();
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the reduced difference map", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session.map.image().is_some_and(|image| {
+            [image.size(0).width, image.size(0).height].map(u32::from) == [100, 60]
+        }) && session.map.regions().is_some()
+    })
+    .await;
+    handle
+        .update(cx, |v, window, _| {
+            let session = v.compare.as_ref().unwrap();
+            let pixels = session.map.image().unwrap().as_bytes(0).unwrap();
+            // 100×60の画像の画素の不透明度。元の画素(x, y)は(x/2, y/2)に入る。
+            let alpha = |x: usize, y: usize| pixels[(y * 100 + x) * 4 + 3];
+            assert_eq!(
+                alpha(75, 45),
+                255,
+                "the isolated pixel (150, 90) survives the reduction"
+            );
+            assert_eq!(
+                alpha(12, 16),
+                255,
+                "the rectangle (20〜29, 30〜35) survives the reduction"
+            );
+            assert_eq!(alpha(50, 30), 0, "matching pixels stay transparent");
+            assert_eq!(
+                session.map.regions(),
+                Some(Some(&[[20, 30, 10, 6], [150, 90, 1, 1]][..]))
+            );
+            // ステータスバーは読み取り値だけを出す。しきい値（0.02）は比較バーに出し、最大差は
+            // 独立した項目として出す。
+            let status = v.compare_status(v.area(window)).unwrap();
+            let max = crate::i18n::magnitude_fraction(session.field.max());
+            assert!(
+                !status.contains("0.02") && status.contains(&max),
+                "{status}"
+            );
+            assert!(!status.contains(&crate::compare::Layout::Difference.label()));
+        })
+        .unwrap();
+    snapshot("compare Difference reduced").await;
+    eprintln!("PASS: difference map keeps single pixels when reduced and outlines both changes");
+    // 全メンバーを補間し、結果を台帳に載せる。逼迫の段階2で捨てる。
+    handle
+        .update(cx, |v, _, cx| {
+            v.settings.enlarge_algorithm = crate::resample::Algorithm::Nearest;
+            v.settings.shrink_algorithm = crate::resample::Algorithm::Nearest;
+            cx.notify();
+        })
+        .unwrap();
+    key(handle, cx, "1");
+    key(handle, cx, "+");
+    // 差分マップは原寸（Fieldの寸法）で作り直し、拡大は常に最近傍で補間する。
+    let held = |v: &Viewer, state: &crate::resample::State| {
+        state.ready_images().count() == 1
+            && state
+                .ready_images()
+                .all(|image| v.ledger.holds(crate::memory::Holder::Viewer, image.id))
+    };
+    wait_for(handle, cx, executor, "resampled members", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session
+            .members
+            .iter()
+            .all(|member| held(v, &member.resampling))
+            && held(v, &session.map.resampling)
+            && session.map.image().is_some_and(|image| {
+                u32::from(image.size(0).width) == 200
+                    && v.ledger.holds(crate::memory::Holder::Viewer, image.id)
+            })
+    })
+    .await;
+    snapshot("compare zoomed").await;
+    // 差分マップの拡大は、ほかの表示方法へ移ると手放し（台帳からも外す）、戻ると作り直す。
+    let enlarged = handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            session.map.resampling.ready_images().next().unwrap().id
+        })
+        .unwrap();
+    key(handle, cx, "tab");
+    wait_for(handle, cx, executor, "the released enlargement", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session.layout != Layout::Difference
+            && session.map.resampling.ready_images().next().is_none()
+            && !v.ledger.holds(crate::memory::Holder::Viewer, enlarged)
+            && session
+                .members
+                .iter()
+                .all(|member| held(v, &member.resampling))
+    })
+    .await;
+    key(handle, cx, "shift-tab");
+    wait_for(handle, cx, executor, "the enlargement again", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session.layout == Layout::Difference && held(v, &session.map.resampling)
+    })
+    .await;
+    crate::memory::signal_pressure();
+    executor.timer(Duration::from_millis(100)).await;
+    crate::memory::signal_pressure();
+    wait_for(handle, cx, executor, "dropped resampling", |v| {
+        v.pressure_level >= 2
+            && v.compare
+                .as_ref()
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.resampling.ready_images().next().is_none())
+            && v.compare
+                .as_ref()
+                .unwrap()
+                .map
+                .resampling
+                .ready_images()
+                .next()
+                .is_none()
+    })
+    .await;
+    // F5は組を読み直し、表示方法と調整値を引き継ぐ。
+    let before = state(cx);
+    let first = |v: &Viewer| v.compare.as_ref().unwrap().members[0].image.id;
+    let old = handle.read_with(cx, |v, _| first(v)).unwrap();
+    key(handle, cx, "f5");
+    wait_for(handle, cx, executor, "the reloaded set", |v| {
+        first(v) != old
+    })
+    .await;
+    assert_eq!(state(cx), before);
+    // 読み直した組の不一致度から、差分マップを作り直す。
+    wait_for(handle, cx, executor, "the reloaded difference map", |v| {
+        v.compare.as_ref().unwrap().map.image().is_some()
+    })
+    .await;
+    // 読み直しを待つ間は、Tabや→を押しても「読み込み中」の通知を残す。比較中の設定の保存
+    // （ここでは並べ替えの反転）は、読み直しを取り消さず、通常側の画像を読まない。
+    let old = handle.read_with(cx, |v, _| first(v)).unwrap();
+    key(handle, cx, "f5");
+    key(handle, cx, "tab");
+    key(handle, cx, "right");
+    handle
+        .update(cx, |v, window, cx| {
+            assert!(v.compare_pending());
+            assert_eq!(v.notice, Some(tr!("compare-loading")));
+            let mut settings = original.clone();
+            settings.reverse = !settings.reverse;
+            v.settings_draft = Some(settings);
+            v.command(Command::SaveSettings, window, cx);
+            assert_eq!(v.notice, Some(tr!("compare-loading")));
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the reload while saving the settings",
+        |v| v.compare.as_ref().is_some_and(|_| first(v) != old) && !v.loading,
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_ne!(v.settings.reverse, original.reverse);
+            assert!(v.image.is_none() && v.player.is_none() && !v.compare_pending());
+            assert!(
+                v.notice.is_none() && v.error.is_none() && v.settings_error.is_none(),
+                "{:?} {:?} {:?}",
+                v.notice,
+                v.error,
+                v.settings_error
+            );
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+        })
+        .unwrap();
+    // 後のシナリオも同じ設定ファイルを使うので、元の設定を保存し直す。
+    handle
+        .update(cx, |v, window, cx| {
+            v.settings_draft = Some(original.clone());
+            v.command(Command::SaveSettings, window, cx);
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the restored settings", |v| {
+        !v.loading && v.settings.reverse == original.reverse
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| assert!(v.compare.is_some() && v.image.is_none()))
+        .unwrap();
+    eprintln!("PASS: comparison resampling, memory pressure, reload and saving the settings");
+    // 表示方法と調整値を続けて変えても、退役した画像の解放で落ちない。
+    for _ in 0..200 {
+        key(handle, cx, "tab");
+        key(handle, cx, "right");
+        executor.timer(Duration::from_millis(8)).await;
+    }
+    key(handle, cx, "escape");
+    wait_for(handle, cx, executor, "the normal view", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+            assert!(v.error.is_none(), "{:?}", v.error);
+        })
+        .unwrap();
+    // 比較中に別の画像へ移る操作は、比較を出てから働く。
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison again", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    key(handle, cx, "ctrl-home");
+    wait_for(handle, cx, executor, "the first image", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading && v.album.index == 0
+    })
+    .await;
+    eprintln!("PASS: 200 layout and adjustment changes, leaving by Escape and by navigation");
+    // 通常の表示で組の読み込みを待つ間に別の画像へ移る・Escを押すと、読み込みを中止し（比較の
+    // 世代が進む）、比較に入らない。読み込みを始めた直後に、結果を受け取る前にキーを送る。
+    let pair = crate::compare::detect(&path, &crate::compare::files).unwrap();
+    for (what, cancel) in [("moving to the next image", "right"), ("Escape", "escape")] {
+        let started = handle
+            .update(cx, |v, _, cx| {
+                v.start_compare(pair.clone(), cx);
+                assert!(v.compare_pending(), "{what}");
+                v.compare_generation.load(Ordering::Relaxed)
+            })
+            .unwrap();
+        key(handle, cx, cancel);
+        handle
+            .read_with(cx, |v, _| {
+                assert!(!v.compare_pending(), "{what}");
+                assert!(
+                    v.compare_generation.load(Ordering::Relaxed) > started,
+                    "{what}"
+                );
+            })
+            .unwrap();
+        wait_for(handle, cx, executor, what, |v| {
+            v.image.is_some() && !v.loading
+        })
+        .await;
+        executor.timer(Duration::from_millis(400)).await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.compare.is_none(), "{what} entered the comparison");
+                assert!(
+                    v.notice.is_none() && v.error.is_none(),
+                    "{what}: {:?} {:?}",
+                    v.notice,
+                    v.error
+                );
+                assert_eq!(v.album.current_path(), Some(path.as_path()), "{what}");
+            })
+            .unwrap();
+    }
+    // 読み込み中のCは比較を始めず、読み込みの後に見える通知を出す。
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::Next, window, cx);
+            assert!(v.loading);
+            v.command(Command::Compare, window, cx);
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image after C while loading",
+        |v| v.image.is_some() && !v.loading,
+    )
+    .await;
+    executor.timer(Duration::from_millis(400)).await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.compare.is_none());
+            assert_eq!(v.notice, Some(tr!("compare-busy")));
+            assert_eq!(v.album.index, index + 1);
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: moving or Escape cancels a pending comparison and C while loading shows a notice"
+    );
+}
+
+/// 比較バー（`NAGAME_UI_COMPARE_BAR`）。合成した組の現在を開いた状態から、比較バーの有無と画像
+/// 領域の寸法、日本語・英語で各表示方法のバーが収まること、表示方法・表示する画像・操作ボタン、
+/// スライダーの押下とドラッグ、バーを押した後のキー操作を確かめる。
+///
+/// GPUI 0.2.2はアプリ内でマウスの入力を発行する手段を公開していない（`Window::dispatch_event` の
+/// 戻り値の型がクレートの外から使えない）。そこで、直前のフレームで部品を描いた位置
+/// （`Viewer::probe`）がバーの中に収まり、画像領域と重ならないことを確かめ、ボタンはクリックと同じ
+/// `Viewer::command`、スライダーはマウスのリスナーと同じ `Viewer::slider_down` 等を、描いた帯の
+/// 位置と帯やバーの外の位置で呼ぶ。実マウスでの操作は手動で確かめる。
+async fn compare_bar_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::compare::{Layout, slider_fraction};
+    use crate::compare_ui::BAR_HEIGHT;
+    use crate::menu_ui::HEIGHT as MENU;
+    let snapshot = async |name: &str| {
+        if std::env::var_os("NAGAME_UI_COMPARE_SNAPSHOT").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            eprintln!("SNAPSHOT: {name}");
+            executor.timer(Duration::from_secs(3)).await;
+        }
+    };
+    // 次のフレームを描かせてから、部品の位置を読む。
+    let probe = async |cx: &mut AsyncApp, name: &str| {
+        executor.timer(Duration::from_millis(100)).await;
+        handle
+            .read_with(cx, |v, _| v.probes.borrow().get(name).copied())
+            .unwrap()
+    };
+    // 描いた位置は物理画素へ丸めるので、1論理ピクセル未満の差は同じとみなす。
+    let near = |drawn: Pixels, expected: f32| (f32::from(drawn) - expected).abs() < 1.;
+    let inside = |outer: Bounds<Pixels>, inner: Bounds<Pixels>| {
+        outer.left() <= inner.left()
+            && inner.right() <= outer.right()
+            && outer.top() <= inner.top()
+            && inner.bottom() <= outer.bottom()
+    };
+    // 今の表示方法でバーに出る操作のボタン。
+    let buttons = |cx: &mut AsyncApp| {
+        handle
+            .read_with(cx, |v, _| {
+                let session = v.compare.as_ref().unwrap();
+                let mut commands: Vec<_> = Layout::ALL
+                    .iter()
+                    .map(|layout| Command::CompareLayout(*layout))
+                    .collect();
+                if session.layout == Layout::Toggle {
+                    commands.extend((0..session.members.len()).map(Command::CompareShow));
+                }
+                commands.extend([Command::CompareSwap, Command::Reload, Command::Compare]);
+                commands
+            })
+            .unwrap()
+    };
+    // ボタンを押す。描いた位置がバーの中に収まり、ほかのボタンと重ならないことを確かめてから、
+    // クリックと同じ処理を呼ぶ。
+    let press = async |cx: &mut AsyncApp, command: Command| {
+        let all = buttons(cx);
+        executor.timer(Duration::from_millis(100)).await;
+        let (bar, button, others) = handle
+            .read_with(cx, |v, _| {
+                let probes = v.probes.borrow();
+                let bounds = |command: &Command| probes.get(&format!("{command:?}")).copied();
+                (
+                    probes["compare-bar"],
+                    bounds(&command).unwrap_or_else(|| panic!("{command:?} is not drawn")),
+                    all.iter()
+                        .filter(|other| **other != command)
+                        .map(|other| bounds(other).unwrap_or_else(|| panic!("{other:?}")))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap();
+        assert!(
+            inside(bar, button),
+            "{command:?} {button:?} is cut off from {bar:?}"
+        );
+        assert!(
+            others.iter().all(|other| !other.intersects(&button)),
+            "{command:?} overlaps another button"
+        );
+        handle
+            .update(cx, |v, window, cx| v.command(command, window, cx))
+            .unwrap();
+    };
+    let session = |cx: &mut AsyncApp| {
+        handle
+            .read_with(cx, |v, _| {
+                let session = v.compare.as_ref().expect("comparing");
+                (session.layout, session.shown, session.slider())
+            })
+            .unwrap()
+    };
+    // 画像領域（`Viewer::area`）、描いた画像領域、ウィンドウの高さ。フォーカスも確かめる。
+    let area = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |v, window, _| {
+                (
+                    v.area(window),
+                    v.probes.borrow().get("viewport").copied().unwrap(),
+                    f32::from(window.viewport_size().height),
+                )
+            })
+            .unwrap()
+    };
+    wait_for(handle, cx, executor, "the current image", |v| {
+        v.image.is_some() && !v.loading
+    })
+    .await;
+    // 通常の表示には比較バーが無く、画像領域はメニューバーとステータスバーを除いた高さのまま。
+    assert!(probe(cx, "compare-bar").await.is_none());
+    let (normal, viewport, height) = area(cx);
+    assert_eq!(normal[1], height - MENU - crate::FOOTER);
+    assert!(
+        near(viewport.top(), MENU) && near(viewport.size.height, normal[1]),
+        "{viewport:?}"
+    );
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    // 比較中はメニューバーの直下に比較バーがあり、画像領域はその分だけ低い（バーと重ならない）。
+    // 表示方法のペインと倍率・パンの計算（`active_view`）も、低くなった領域を使う。バーの位置は
+    // 下端の線を除いた内側。
+    let bar = probe(cx, "compare-bar").await.expect("the comparison bar");
+    assert!(near(bar.top(), MENU), "{bar:?}");
+    let (compared, viewport, _) = area(cx);
+    assert_eq!(compared, [normal[0], normal[1] - BAR_HEIGHT]);
+    assert!(
+        near(viewport.top(), MENU + BAR_HEIGHT) && near(viewport.size.height, compared[1]),
+        "{viewport:?}"
+    );
+    assert!(bar.bottom() <= viewport.top());
+    handle
+        .update(cx, |v, window, _| {
+            let (_, _, pane) = v.active_view(window);
+            assert_eq!(pane, [compared[0] / 3., compared[1]]);
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: the comparison bar appears only in comparison mode and the image area shrinks by its height"
+    );
+    // 日本語と英語のどちらでも、どの表示方法でも、札・表示方法・操作ボタンがバーに収まり、
+    // スライダーは縮んでも操作できる幅を残す。
+    let width = handle
+        .update(cx, |_, window, _| f32::from(window.viewport_size().width))
+        .unwrap();
+    let language = handle.read_with(cx, |v, _| v.settings.language).unwrap();
+    for shown in [Language::Japanese, Language::English] {
+        crate::i18n::activate(shown);
+        for layout in Layout::ALL {
+            press(cx, Command::CompareLayout(*layout)).await;
+            for command in buttons(cx) {
+                let button = probe(cx, &format!("{command:?}")).await.unwrap();
+                assert!(
+                    inside(bar, button),
+                    "{shown:?} {layout:?}: {command:?} is cut off"
+                );
+            }
+            let chip = probe(cx, "compare-mode").await.unwrap();
+            assert!(inside(bar, chip), "{shown:?}: the mode tag is cut off");
+            if let Some(track) = probe(cx, "compare-slider").await {
+                assert!(layout_has_slider(*layout), "{layout:?}");
+                assert!(
+                    inside(bar, track),
+                    "{shown:?} {layout:?}: the slider is cut off"
+                );
+                assert!(
+                    f32::from(track.size.width) >= 60.,
+                    "{shown:?} {layout:?}: the slider shrank to {track:?} in a {width} px window"
+                );
+            } else {
+                assert!(!layout_has_slider(*layout), "{layout:?}");
+            }
+            snapshot(&format!("bar {shown:?} {layout:?}")).await;
+        }
+    }
+    crate::i18n::activate(language);
+    eprintln!("PASS: the comparison bar fits in Japanese and English for every layout");
+    // 表示方法のボタンで表示方法を選ぶ。押した後もTab・→のキー操作が効く。
+    for layout in Layout::ALL.iter().rev() {
+        press(cx, Command::CompareLayout(*layout)).await;
+        assert_eq!(session(cx).0, *layout);
+        let _ = area(cx);
+    }
+    key(handle, cx, "tab");
+    assert_eq!(session(cx).0, Layout::ALL[1]);
+    // 切り替えでは、表示する画像を直接選ぶ。
+    press(cx, Command::CompareLayout(Layout::Toggle)).await;
+    for index in [2, 0, 1] {
+        press(cx, Command::CompareShow(index)).await;
+        assert_eq!(session(cx), (Layout::Toggle, index, None));
+    }
+    key(handle, cx, "right");
+    assert_eq!(session(cx).1, 2);
+    eprintln!(
+        "PASS: comparison bar buttons choose the layout and the shown image, and keys still work after pressing them"
+    );
+    // スライダーは、帯を押した位置へ動き、押したままなら帯やバーの外（画像領域、帯の両端の外）
+    // まで横の位置を追う。離すと終わり、ボタンを押さずに動かしても変わらない。スワイプの境界線の
+    // ドラッグとパンには触れない。しきい値の段は1/255。
+    // 枠（200×120）を8倍にして、パンできる（パンが0に制限されない）状態にする。
+    handle
+        .update(cx, |v, _, cx| {
+            let session = v.compare.as_mut().unwrap();
+            session.view.fit = false;
+            session.view.zoom = 8.;
+            cx.notify();
+        })
+        .unwrap();
+    for layout in [Layout::Swipe, Layout::Overlay, Layout::Difference] {
+        press(cx, Command::CompareLayout(layout)).await;
+        let track = probe(cx, "compare-slider").await.expect("the slider");
+        assert!(inside(bar, track));
+        let (left, width) = (f32::from(track.left()), f32::from(track.size.width));
+        let x = |fraction: f32| px(left + width * fraction);
+        let y = track.center().y;
+        let below = viewport.center().y;
+        let expect = |cx: &mut AsyncApp, position: Pixels, what: &str| {
+            let fraction = slider_fraction(f32::from(position) - left, width);
+            let (shown, _, value) = session(cx);
+            assert_eq!(shown, layout);
+            let value = value.unwrap();
+            assert!(
+                (value - fraction).abs() <= 0.5 / 255. + f32::EPSILON,
+                "{layout:?} {what}: {value} for {fraction}"
+            );
+            value
+        };
+        if layout == Layout::Difference {
+            wait_for(handle, cx, executor, "the difference map", |v| {
+                v.compare.as_ref().unwrap().map.image().is_some()
+            })
+            .await;
+        }
+        let (pan, old_map) = handle
+            .update(cx, |v, window, _| {
+                let map = v
+                    .compare
+                    .as_ref()
+                    .unwrap()
+                    .map
+                    .image()
+                    .map(|image| image.id);
+                (v.active_view(window).0.pan, map)
+            })
+            .unwrap();
+        // 実際の配送の順に呼ぶ。押下と解放はウィンドウ全体のリスナー（`mouse_tracker`）が先に受け、
+        // 移動は、カーソルが画像領域の上なら画像領域のリスナー、次にスライダーのリスナーが受ける。
+        let mouse = |cx: &mut AsyncApp, event: &str, position: Point<Pixels>| {
+            handle
+                .update(cx, |v, window, cx| {
+                    let dragging = event == "drag";
+                    if matches!(event, "drag" | "hover") && viewport.contains(&position) {
+                        v.viewport_mouse_move(
+                            &MouseMoveEvent {
+                                position,
+                                pressed_button: dragging.then_some(MouseButton::Left),
+                                modifiers: Modifiers::default(),
+                            },
+                            window,
+                        );
+                    }
+                    match event {
+                        "down" => {
+                            v.mouse_pressed();
+                            v.slider_down(position, track, window, cx)
+                        }
+                        "drag" | "hover" => assert_eq!(
+                            v.slider_move(position, dragging, track, window, cx),
+                            dragging
+                        ),
+                        _ => {
+                            v.mouse_released();
+                            v.slider_up()
+                        }
+                    }
+                })
+                .unwrap();
+        };
+        mouse(cx, "down", point(x(0.25), y));
+        mouse(cx, "up", point(x(0.25), y));
+        expect(cx, x(0.25), "click");
+        // 画像領域で始めたパンの解放が届かず、古いドラッグが残った状態でスライダーを押す。押下で
+        // 古いドラッグを終えるので、スライダーを画像領域までドラッグしても画像は動かない。
+        handle
+            .update(cx, |v, window, _| {
+                v.mouse_pressed();
+                v.viewport_mouse_down(
+                    &left_press(point(viewport.left() + px(20.), below), 1),
+                    window,
+                );
+                assert!(v.drag.is_some(), "{layout:?}: the pan did not start");
+            })
+            .unwrap();
+        mouse(cx, "down", point(x(0.25), y));
+        for (position, what) in [
+            (point(x(0.75), below), "drag into the image area"),
+            (point(x(1.) + px(300.), below), "drag past the right end"),
+            (point(x(0.) - px(100.), y), "drag past the left end"),
+            (point(x(0.6), y + px(200.)), "drag below the bar"),
+        ] {
+            mouse(cx, "drag", position);
+            expect(cx, position.x, what);
+        }
+        mouse(cx, "up", point(x(0.6), below));
+        mouse(cx, "hover", point(x(0.1), y));
+        let released = expect(cx, x(0.6), "released");
+        handle
+            .update(cx, |v, window, _| {
+                let session = v.compare.as_ref().unwrap();
+                assert!(!session.slider_drag && !session.split_drag && v.drag.is_none());
+                assert_eq!(v.active_view(window).0.pan, pan, "{layout:?} panned");
+            })
+            .unwrap();
+        // 押した後も→で調整できる。
+        key(handle, cx, "right");
+        assert!(session(cx).2.unwrap() > released, "{layout:?}");
+        if layout == Layout::Difference {
+            // しきい値を変えると、差分マップを作り直す（待ち時間と世代の仕組みは同じ）。
+            mouse(cx, "down", point(x(0.1), y));
+            mouse(cx, "up", point(x(0.1), y));
+            let threshold = expect(cx, x(0.1), "click");
+            wait_for(handle, cx, executor, "the redrawn difference map", |v| {
+                let session = v.compare.as_ref().unwrap();
+                session.map.image().map(|image| image.id) != old_map
+                    && session.map.regions().is_some()
+                    && session.threshold == (threshold * 255.).round() as u8
+            })
+            .await;
+        }
+        let _ = area(cx);
+        snapshot(&format!("bar {layout:?} slider")).await;
+    }
+    eprintln!(
+        "PASS: comparison bar sliders follow presses and drags beyond the bar, end a stale pan, and the threshold redraws the difference map"
+    );
+    // 画像領域のダブルクリックで全画面にするのは、1回目の押下も画像領域だったときだけ。1回目が
+    // 比較バーの「終了」などで、2回目がバーの消えた後の画像領域に届いても切り替えない。画像領域の
+    // 外で離しても、パンのドラッグは終わる。
+    let spot = point(viewport.left() + px(20.), viewport.center().y);
+    handle
+        .update(cx, |v, window, _| {
+            v.mouse_pressed();
+            v.mouse_released();
+            v.mouse_pressed();
+            assert!(!v.viewport_mouse_down(&left_press(spot, 2), window));
+            v.mouse_released();
+            assert!(
+                v.drag.is_none(),
+                "releasing outside the image area kept the pan"
+            );
+            v.mouse_pressed();
+            assert!(!v.viewport_mouse_down(&left_press(spot, 1), window));
+            v.mouse_released();
+            v.mouse_pressed();
+            assert!(v.viewport_mouse_down(&left_press(spot, 2), window));
+            v.mouse_released();
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: only a double-click whose first press was in the image area toggles fullscreen"
+    );
+    // 操作ボタン。入れ替えると基準と現在が入れ替わり、読み直すと組を読み直す（表示方法は保つ）。
+    let name = |v: &Viewer| {
+        let session = v.compare.as_ref().unwrap();
+        session.members[0].path.file_name().unwrap().to_owned()
+    };
+    press(cx, Command::CompareSwap).await;
+    wait_for(handle, cx, executor, "the swapped pair", |v| {
+        v.compare.is_some() && name(v) == "shot-actual.png"
+    })
+    .await;
+    let first = |v: &Viewer| v.compare.as_ref().unwrap().members[0].image.id;
+    let old = handle.read_with(cx, |v, _| first(v)).unwrap();
+    press(cx, Command::Reload).await;
+    wait_for(handle, cx, executor, "the reloaded pair", |v| {
+        v.compare.is_some() && first(v) != old
+    })
+    .await;
+    assert_eq!(session(cx).0, Layout::Difference);
+    // バーのボタンを押した後もEscで比較モードを出る。
+    press(cx, Command::CompareLayout(Layout::Overlay)).await;
+    key(handle, cx, "escape");
+    wait_for(handle, cx, executor, "the normal view after Escape", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading
+    })
+    .await;
+    // 終了ボタンで出ると、比較バーが消えて画像領域が元の高さに戻る。
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison again", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    press(cx, Command::Compare).await;
+    wait_for(handle, cx, executor, "the normal view", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading
+    })
+    .await;
+    assert!(probe(cx, "compare-bar").await.is_none());
+    let (restored, viewport, _) = area(cx);
+    assert_eq!(restored, normal);
+    assert!(near(viewport.size.height, normal[1]), "{viewport:?}");
+    eprintln!("PASS: comparison bar swaps, reloads and exits, and leaving restores the image area");
+}
+
+/// positionを左ボタンでclicks回目のクリックとして押す入力。
+fn left_press(position: Point<Pixels>, clicks: usize) -> MouseDownEvent {
+    MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: clicks,
+        first_mouse: false,
+    }
+}
+
+/// 比較バーにスライダーを出す表示方法。
+fn layout_has_slider(layout: crate::compare::Layout) -> bool {
+    use crate::compare::Layout;
+    matches!(layout, Layout::Swipe | Layout::Overlay | Layout::Difference)
+}
+
+/// 比較モードの起動経路。合成した組を、現在・基準・差分画像の順に相対パスの起動引数で渡して
+/// 始める（作業ディレクトリーは組のフォルダ）。引数・Esc・右クリックメニュー・入れ替えと、
+/// 設定 `compare_on_open` が開く操作でだけ働くこと（前後移動・F5では比較に入らない）を確かめる。
+/// 引数の組は相対パス、検出した組と一覧は正規化したパスになるので、ファイル名で比べる。
+async fn compare_launch_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::compare::Layout;
+    use std::path::{Path, PathBuf};
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    // 組の基準・現在・差分画像のファイル名と、差分画素数。
+    let pair_of = |v: &Viewer| {
+        let session = v.compare.as_ref().expect("comparing");
+        (
+            name(&session.pair.baseline),
+            name(&session.pair.current),
+            session.pair.diff.as_deref().map(name),
+            session.field.differing(0),
+        )
+    };
+    let album_file = |v: &Viewer| v.album.current_path().map(name);
+    // 比較に入らないことを確かめる（入るなら、組の小さな画像はこの間に読み終わる）。
+    let stays_normal = async |cx: &mut AsyncApp, what: &str, file: &str| {
+        wait_for(handle, cx, executor, what, |v| {
+            v.image.is_some() && !v.loading
+        })
+        .await;
+        executor.timer(Duration::from_millis(400)).await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.compare.is_none(), "{what} entered the comparison");
+                assert!(
+                    v.notice.is_none() && v.error.is_none(),
+                    "{what}: {:?} {:?}",
+                    v.notice,
+                    v.error
+                );
+                assert_eq!(album_file(v).as_deref(), Some(file), "{what}");
+            })
+            .unwrap();
+    };
+    let leaves = async |cx: &mut AsyncApp, what: &str, file: &str| {
+        wait_for(handle, cx, executor, what, |v| {
+            v.compare.is_none() && v.image.is_some() && !v.loading
+        })
+        .await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.error.is_none(), "{what}: {:?}", v.error);
+                assert_eq!(album_file(v).as_deref(), Some(file), "{what}");
+            })
+            .unwrap();
+    };
+    let names = |baseline: &str, current: &str, diff: Option<&str>| {
+        (
+            baseline.to_owned(),
+            current.to_owned(),
+            diff.map(str::to_owned),
+            61,
+        )
+    };
+    // 3つの引数で比較に入る。役割は名前から決まり、一覧は基準のフォルダで基準を選ぶ。
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the comparison from the arguments",
+        |v| v.compare.is_some(),
+    )
+    .await;
+    let actual = handle
+        .read_with(cx, |v, _| {
+            assert!(v.image.is_none() && v.player.is_none() && !v.loading && v.error.is_none());
+            assert!(!v.settings.compare_on_open);
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-expected.png",
+                    "shot-actual.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert_eq!(album_file(v).as_deref(), Some("shot-expected.png"));
+            // 引数のとおりの相対パス。
+            let current = &v.compare.as_ref().unwrap().pair.current;
+            assert!(current.is_relative(), "{current:?}");
+            current.clone()
+        })
+        .unwrap();
+    // Escで比較を出ると、基準の通常表示になる。
+    key(handle, cx, "escape");
+    leaves(cx, "the baseline", "shot-expected.png").await;
+    eprintln!("PASS: three launch arguments compare by their names and Escape shows the baseline");
+    // 右クリックメニューは、比較中は表示方法で始まり「比較モードを終了」で終わる。
+    key(handle, cx, "c");
+    wait_for(handle, cx, executor, "the comparison again", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    let context_menu = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |v, _, cx| {
+                v.open_context_menu([200., 200.]);
+                cx.notify();
+            })
+            .unwrap();
+    };
+    context_menu(cx);
+    key(handle, cx, "enter");
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.active_menu.is_none());
+            assert_eq!(v.compare.as_ref().unwrap().layout, Layout::Toggle);
+        })
+        .unwrap();
+    // 入れ替えると、基準と現在のパスが入れ替わり、差分画素数・表示方法は変わらない。
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::CompareSwap, window, cx)
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the swapped pair", |v| {
+        v.compare.is_some() && pair_of(v).0 == "shot-actual.png"
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-actual.png",
+                    "shot-expected.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert_eq!(name(&session.members[0].path), "shot-actual.png");
+            assert_eq!(session.layout, Layout::Toggle);
+        })
+        .unwrap();
+    context_menu(cx);
+    key(handle, cx, "up");
+    key(handle, cx, "enter");
+    leaves(cx, "the normal view from the menu", "shot-expected.png").await;
+    eprintln!("PASS: comparison context menu and swapping the baseline and the current image");
+    // 設定が無効（既定）なら、1件を開いても比較に入らない。
+    let open = |cx: &mut AsyncApp, path: PathBuf| {
+        handle
+            .update(cx, |v, _, cx| v.open_paths(&[path], cx))
+            .unwrap();
+    };
+    open(cx, actual.clone());
+    stays_normal(cx, "opening with the setting off", "shot-actual.png").await;
+    // 有効なら、組になる画像がある画像を開くと比較に入る（相対パスで開いても探せる）。
+    handle
+        .update(cx, |v, _, _| v.settings.compare_on_open = true)
+        .unwrap();
+    open(cx, actual.clone());
+    wait_for(handle, cx, executor, "the comparison on open", |v| {
+        v.compare.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(
+                pair_of(v),
+                names(
+                    "shot-expected.png",
+                    "shot-actual.png",
+                    Some("shot-diff.png")
+                )
+            );
+            assert!(v.image.is_none());
+        })
+        .unwrap();
+    key(handle, cx, "escape");
+    leaves(cx, "the opened image", "shot-actual.png").await;
+    // 前後移動とF5では、組になる画像があっても比較に入らない。
+    key(handle, cx, "right");
+    stays_normal(cx, "the next image", "shot-diff.png").await;
+    key(handle, cx, "f5");
+    stays_normal(cx, "reloading", "shot-diff.png").await;
+    // 組になる画像が無ければ、何も出さずに通常どおり表示する。
+    open(cx, actual.with_file_name("first.png"));
+    stays_normal(cx, "opening an image without a partner", "first.png").await;
+    eprintln!(
+        "PASS: comparing on open follows the setting and never starts from navigation or reload"
+    );
+    // 兄弟フォルダの無いフォルダの組（../lonely/only）で、比較中に前隣のフォルダへ移ると、比較を
+    // 出てから移動に失敗し、元の画像（基準）の通常表示に戻る。
+    let lonely = Path::new("../lonely/only");
+    handle
+        .update(cx, |v, _, cx| {
+            v.open_paths(&[lonely.join("old.png"), lonely.join("new.png")], cx)
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the comparison without siblings",
+        |v| v.compare.is_some(),
+    )
+    .await;
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::PreviousSibling, window, cx)
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the failed folder move", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading && v.error.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(v.error, Some(tr!("destination-missing")));
+            assert_eq!(album_file(v).as_deref(), Some("old.png"));
+        })
+        .unwrap();
+    eprintln!("PASS: a failed folder move after the comparison shows the baseline again");
+}
+
 /// 合成したPDFで、開いた直後の状態、拡大時の描き直し、連続のページ送り、見開き、
 /// メモリー逼迫で補助プロセスを止めた後の回復、最終ページから次の文書への移動を確かめる。
 async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &BackgroundExecutor) {
@@ -593,6 +1640,27 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
 pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
+        if std::env::var_os("NAGAME_UI_COMPARE_LAUNCH").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            compare_launch_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
+        if std::env::var_os("NAGAME_UI_COMPARE_BAR").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            compare_bar_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
+        if std::env::var_os("NAGAME_UI_COMPARE").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            compare_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
         if std::env::var_os("NAGAME_UI_PDF").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             pdf_check(handle, cx, &executor).await;

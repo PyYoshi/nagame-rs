@@ -40,6 +40,7 @@ pub enum Field {
     ShrinkAlgorithm,
     EnlargeAlgorithm,
     Memory,
+    CompareOnOpen,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -127,7 +128,7 @@ impl Tab {
                 EnlargeAlgorithm,
                 Language,
             ],
-            Self::Slideshow => &[Interval, Prefetch, Memory, Wheel],
+            Self::Slideshow => &[Interval, Prefetch, Memory, Wheel, CompareOnOpen],
             Self::Keyboard => &[],
         }
     }
@@ -158,6 +159,7 @@ impl Field {
             ShrinkAlgorithm => tr!("field-shrink"),
             EnlargeAlgorithm => tr!("field-enlarge"),
             Memory => tr!("field-memory"),
+            CompareOnOpen => tr!("field-compare-on-open"),
         }
     }
     fn choices(self, s: &Settings) -> Vec<Choice> {
@@ -238,6 +240,7 @@ impl Field {
             ReverseControls => s.manga_reverse_controls,
             Prefetch => s.prefetch,
             Wheel => s.wheel_zoom,
+            CompareOnOpen => s.compare_on_open,
             _ => return None,
         })
     }
@@ -339,6 +342,7 @@ impl Field {
                     ReverseControls => &mut s.manga_reverse_controls,
                     Prefetch => &mut s.prefetch,
                     Wheel => &mut s.wheel_zoom,
+                    CompareOnOpen => &mut s.compare_on_open,
                     _ => unreachable!(),
                 };
                 *value = !*value;
@@ -925,5 +929,15 @@ mod tests {
         Field::Memory.adjust(&mut settings, 1);
         assert_eq!(settings.memory_limit_mib, 4096);
         assert!(Tab::Slideshow.fields().contains(&Field::Memory));
+    }
+
+    #[test]
+    fn compare_on_open_is_the_last_checkbox_on_the_loading_tab() {
+        let mut settings = Settings::default();
+        assert!(Tab::Slideshow.fields().last() == Some(&Field::CompareOnOpen));
+        assert_eq!(Field::CompareOnOpen.checked(&settings), Some(false));
+        Field::CompareOnOpen.adjust(&mut settings, 1);
+        assert!(settings.compare_on_open);
+        assert_eq!(Field::CompareOnOpen.value(&settings), tr!("enabled"));
     }
 }
