@@ -283,7 +283,13 @@ impl Viewer {
             })
             .child(label)
             .children(self.probe(|| format!("{command:?}")))
-            .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // 2回目以降のクリック（ダブルクリック）は無視する。「入れ替え」などが、読み込みの
+                // 速さによって1回にも2回にもならないようにする。
+                if event.click_count() < 2 {
+                    this.command(command, window, cx)
+                }
+            }))
     }
 
     /// 比較バーの操作ボタン。keyはラベルの右に添える、その操作のキー。
@@ -310,7 +316,13 @@ impl Viewer {
             .child(label)
             .children(key.map(dim))
             .children(self.probe(|| format!("{command:?}")))
-            .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // 2回目以降のクリック（ダブルクリック）は無視する。「入れ替え」などが、読み込みの
+                // 速さによって1回にも2回にもならないようにする。
+                if event.click_count() < 2 {
+                    this.command(command, window, cx)
+                }
+            }))
     }
 
     /// 比較中だけメニューバーの下に出す比較バー。左から、モードの札、表示方法、表示方法ごとの
@@ -513,7 +525,7 @@ impl Viewer {
     }
 
     /// 比較バーのスライダーの帯（track）の上で左ボタンを押した。押した位置へ動かし、ドラッグを
-    /// 始める。
+    /// 始める。パンとスワイプの境界線のドラッグは終える（画像領域の外で離すと残ることがあるため）。
     pub(super) fn slider_down(
         &mut self,
         position: Point<Pixels>,
@@ -521,19 +533,17 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drag = None;
         if let Some(session) = &mut self.compare {
+            session.split_drag = false;
             session.slider_drag = true;
         }
-        let fraction = compare::slider_fraction(
-            f32::from(position.x - track.left()),
-            f32::from(track.size.width),
-        );
-        self.command(Command::CompareSlide(fraction), window, cx);
+        self.slide_to(position, track, window, cx);
     }
 
     /// ウィンドウの上でマウスを動かした。スライダーのドラッグ中なら、カーソルが帯やバーの外に
-    /// あっても横の位置を追う。ボタンを離していれば（draggingがfalse）ドラッグを終える。
-    /// 追ったらtrue（ほかの要素へ渡さない）。
+    /// あっても横の位置を追う。ボタンを離していれば（draggingがfalse）、または設定画面・情報画面・
+    /// メニューが開いていれば、ドラッグを終える。追ったらtrue（ほかの要素へ渡さない）。
     pub(super) fn slider_move(
         &mut self,
         position: Point<Pixels>,
@@ -549,12 +559,29 @@ impl Viewer {
         {
             return false;
         }
-        if !dragging {
+        let covered =
+            self.settings_draft.is_some() || self.info_visible || self.active_menu.is_some();
+        if !dragging || covered {
             self.slider_up();
             return false;
         }
-        self.slider_down(position, track, window, cx);
+        self.slide_to(position, track, window, cx);
         true
+    }
+
+    /// スライダーを、帯（track）の上の横の位置に当たる値にする。
+    fn slide_to(
+        &mut self,
+        position: Point<Pixels>,
+        track: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fraction = compare::slider_fraction(
+            f32::from(position.x - track.left()),
+            f32::from(track.size.width),
+        );
+        self.command(Command::CompareSlide(fraction), window, cx);
     }
 
     /// ボタンを離したら、スライダーのドラッグを終える。

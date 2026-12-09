@@ -821,6 +821,9 @@ impl Session {
     /// 比較バーのスライダーを割合（0〜1）の位置へ動かす。刻みは付けない（キーの刻みは `adjust`）。
     /// 境界と不透明度は0〜1、しきい値は0〜255にする。
     pub fn slide(&mut self, fraction: f32) {
+        if !fraction.is_finite() {
+            return;
+        }
         let fraction = fraction.clamp(0., 1.);
         match self.layout {
             Layout::Toggle | Layout::SideBySide => {}
@@ -1423,6 +1426,11 @@ mod tests {
         }
         session.slide(0.6);
         assert_eq!(session.slider(), Some(153. / 255.));
+        // 有限でない値では動かさない。
+        for value in [f32::NAN, f32::INFINITY] {
+            session.slide(value);
+            assert_eq!(session.threshold, 153);
+        }
         assert_eq!((session.split, session.opacity), (0.333, 1.));
         // キーの刻みはスライダーで動かした値からも1%単位に揃う。
         session.layout = Layout::Swipe;

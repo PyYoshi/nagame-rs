@@ -171,6 +171,10 @@ struct Viewer {
     compare_layout: compare::Layout,
     /// 比較を出た後、通常側の画像をまだ読み直していない。
     compare_left: bool,
+    /// 最後の左ボタンの押下が画像領域だった。pressed_viewport_beforeは、今の押下の前の押下。
+    /// 画像領域のダブルクリックで全画面にするのは、1回目も画像領域だったときだけ。
+    pressed_viewport: bool,
+    pressed_viewport_before: bool,
     /// 実ウィンドウのテストが押す部品の、直前のフレームでの位置（`probe`）。
     #[cfg(feature = "ui-smoke")]
     probes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
@@ -253,6 +257,8 @@ impl Viewer {
             pending_compare: None,
             compare_layout: compare::Layout::default(),
             compare_left: false,
+            pressed_viewport: false,
+            pressed_viewport_before: false,
             #[cfg(feature = "ui-smoke")]
             probes: Default::default(),
         };
@@ -1442,6 +1448,76 @@ impl Viewer {
             .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
     }
 
+    /// ウィンドウのどこかで左ボタンを押した（`mouse_tracker` が、画像領域の処理より前に呼ぶ）。
+    fn mouse_pressed(&mut self) {
+        self.pressed_viewport_before = std::mem::take(&mut self.pressed_viewport);
+    }
+
+    /// ウィンドウのどこかで左ボタンを離した。パンと境界のドラッグは、画像領域の外で離しても終える
+    /// （画像領域の要素は、カーソルがその上にあるときだけ解放と移動を受け取る）。
+    fn mouse_released(&mut self) {
+        self.drag = None;
+        self.compare_mouse_up();
+    }
+
+    /// 画像領域で左ボタンを押した。スワイプの境界をつかむか、パンを始める。全画面を切り替える
+    /// ダブルクリックならtrue。1回目の押下も画像領域だったときに限る（比較バーの「終了」や
+    /// メニューの項目を続けて2回押すと、2回目はバーやメニューが消えた後の画像領域に届く）。
+    fn viewport_mouse_down(&mut self, event: &MouseDownEvent, window: &Window) -> bool {
+        let double = event.click_count == 2 && self.pressed_viewport_before;
+        self.pressed_viewport = true;
+        if self.compare_mouse_down(event, window) {
+            return false;
+        }
+        let pan = self.active_view(window).0.pan;
+        self.drag = Some((event.position, pan));
+        double
+    }
+
+    /// 画像領域の上でマウスを動かした。境界のドラッグかパンをしたらtrue。
+    fn viewport_mouse_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.mouse_released();
+            return false;
+        }
+        if self.compare_mouse_move(event, window) {
+            return true;
+        }
+        let Some((origin, pan)) = self.drag else {
+            return false;
+        };
+        let (view, dimensions, area) = self.active_view(window);
+        view.pan = [
+            pan[0] + f32::from(event.position.x - origin.x),
+            pan[1] + f32::from(event.position.y - origin.y),
+        ];
+        view.clamp(dimensions, area);
+        true
+    }
+
+    /// ウィンドウ全体の左ボタンの押下と解放を、カーソルの位置によらず受ける要素。
+    fn mouse_tracker(cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let pressed = entity.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        pressed.update(cx, |viewer, _| viewer.mouse_pressed());
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        entity.update(cx, |viewer, _| viewer.mouse_released());
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
     /// 実ウィンドウのテスト（`ui-smoke`）が部品の位置を名前で知るための、親と同じ大きさの透明な
     /// 要素。描画もヒットテストもしない。
     #[cfg(feature = "ui-smoke")]
@@ -1717,6 +1793,7 @@ impl Render for Viewer {
                 }
                 this.open_paths(paths.paths(), cx);
             }))
+            .child(Self::mouse_tracker(cx))
             .child(self.menu_bar(window, cx))
             // 比較中だけ、メニューバーの下に比較バーを出す。画像領域はその分だけ低い（`area`）。
             .children(self.compare_bar(cx))
@@ -1732,12 +1809,7 @@ impl Render for Viewer {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, _| {
                             window.focus(&this.focus);
-                            if this.compare_mouse_down(event, window) {
-                                return;
-                            }
-                            let pan = this.active_view(window).0.pan;
-                            this.drag = Some((event.position, pan));
-                            if event.click_count == 2 {
+                            if this.viewport_mouse_down(event, window) {
                                 window.toggle_fullscreen();
                             }
                         }),
@@ -1754,30 +1826,8 @@ impl Render for Viewer {
                             }
                         }),
                     )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
-                            this.drag = None;
-                            this.compare_mouse_up();
-                        }),
-                    )
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                        if event.pressed_button != Some(MouseButton::Left) {
-                            this.drag = None;
-                            this.compare_mouse_up();
-                            return;
-                        }
-                        if this.compare_mouse_move(event, window) {
-                            cx.notify();
-                            return;
-                        }
-                        if let Some((origin, pan)) = this.drag {
-                            let (view, dimensions, area) = this.active_view(window);
-                            view.pan = [
-                                pan[0] + f32::from(event.position.x - origin.x),
-                                pan[1] + f32::from(event.position.y - origin.y),
-                            ];
-                            view.clamp(dimensions, area);
+                        if this.viewport_mouse_move(event, window) {
                             cx.notify();
                         }
                     }))
