@@ -112,7 +112,12 @@ def main():
         png(shots / 'shot-diff.png', 200, 120, white, [(*mark[:4], (255, 0, 0, 255)) for mark in marks])
         run(shots / 'shot-actual.png', {'NAGAME_UI_COMPARE': '1'})
         # 起動引数の組。役割は名前から決まることを確かめるため、現在を先に渡す。端末での使い方に
-        # 合わせ、組のフォルダで相対パスを渡す。
+        # 合わせ、組のフォルダで相対パスを渡す。兄弟フォルダの無いフォルダの組（フォルダ移動の
+        # 失敗から比較の前の画像へ戻ること）も使う。
+        lonely = root / 'lonely' / 'only'
+        lonely.mkdir(parents=True)
+        png(lonely / 'old.png', 32, 32, white)
+        png(lonely / 'new.png', 32, 32, white, [(4, 4, 2, 2, changed)])
         run(['shot-actual.png', 'shot-expected.png', 'shot-diff.png'], {'NAGAME_UI_COMPARE_LAUNCH': '1'}, cwd=shots)
         pages = root / 'pages'
         pages.mkdir()

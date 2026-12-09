@@ -58,7 +58,8 @@ pub fn magnitude(a: [u8; 4], b: [u8; 4]) -> u8 {
     colour.max(a[3].abs_diff(b[3]))
 }
 
-/// 基準と現在の不一致度を求める。寸法が違う場合、片方にしか無い範囲は最大値にする。
+/// 基準と現在の不一致度を求める。寸法が違う場合、どちらかの画像に無い範囲（枠のうち片方に
+/// しか無い範囲と、どちらにも無い隅）は最大値にする。
 /// 中止された場合と、画素列の長さが寸法と合わない場合はNone。
 pub fn compare(
     base: Pixels<'_>,
@@ -356,7 +357,7 @@ mod tests {
 
     #[test]
     fn compare_aligns_top_left_and_marks_uncovered_areas() {
-        // 基準は2×2、現在は3×1。枠は3×2。
+        // 基準は2×2、現在は3×1。枠は3×2で、右下(2, 1)はどちらの画像にも無い。
         let base = [BLACK, WHITE, BLACK, BLACK].concat();
         let current = [BLACK, BLACK, WHITE].concat();
         let field = compare(
@@ -421,7 +422,15 @@ mod tests {
     #[test]
     fn render_keeps_a_single_differing_pixel_at_any_reduction() {
         let field = field(100, 80, &[(37, 61, 200)]);
-        for target in [[100, 80], [50, 79], [10, 10], [7, 3], [1, 1]] {
+        // 縮小先と、(37, 61) が入る出力画素（手計算。例えば50×79では 37×50/100 = 18.5、
+        // 61×79/80 ≒ 60.2 の切り捨て）。
+        for (target, (x, y)) in [
+            ([100, 80], (37, 61)),
+            ([50, 79], (18, 60)),
+            ([10, 10], (3, 7)),
+            ([7, 3], (2, 2)),
+            ([1, 1], (0, 0)),
+        ] {
             let (pixels, size) = render(&field, target, 0, || false).unwrap();
             assert_eq!(size, target);
             let opaque: Vec<usize> = pixels
@@ -432,8 +441,7 @@ mod tests {
                 .filter(|(_, p)| p[3] == 255)
                 .map(|(index, _)| index)
                 .collect();
-            let expected = (61 * target[1] / 80) * target[0] + 37 * target[0] / 100;
-            assert_eq!(opaque, [expected as usize], "{target:?}");
+            assert_eq!(opaque, [(y * target[0] + x) as usize], "{target:?}");
         }
         // 枠より大きい寸法は枠に丸める（拡大は表示側の補間が担う）。
         let (_, size) = render(&field, [400, 400], 0, || false).unwrap();
@@ -472,5 +480,31 @@ mod tests {
         );
         // 中止されたらNone（上限を超えた場合と区別する）。
         assert_eq!(regions(&field_, 3, 8, || true), None);
+    }
+
+    #[test]
+    fn regions_give_up_before_merging_too_many_clusters() {
+        // 16画素おきの1画素は升目が隣り合わず、それぞれが1つのまとまりになる。間隔が16画素
+        // なので、まとめると全体を囲む1つの矩形になる。
+        let grid = |count: u32| {
+            let points: Vec<_> = (0..count).map(|i| (i % 32 * 16, i / 32 * 16, 9)).collect();
+            field(512, 528, &points)
+        };
+        // まとまりが1024（32×32）までなら、まとめて1つの矩形を返す。
+        assert_eq!(
+            regions(&grid(1024), 0, 64, || false),
+            Some(Some(vec![[0, 0, 497, 497]]))
+        );
+        // 1024を超える（1025）と、まとめれば1つになる場合も、まとめずに枠を出さない。
+        assert_eq!(regions(&grid(1025), 0, 64, || false), Some(None));
+        // まとめた後の矩形がlimitを超える場合も枠を出さない。
+        let scattered = field(200, 100, &[(0, 0, 9), (100, 0, 9), (0, 90, 9)]);
+        assert_eq!(regions(&scattered, 0, 2, || false), Some(None));
+        assert_eq!(
+            regions(&scattered, 0, 3, || false)
+                .flatten()
+                .map(|r| r.len()),
+            Some(3)
+        );
     }
 }

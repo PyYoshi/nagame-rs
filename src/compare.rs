@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(loaded.field.differing(0), 2);
         assert_eq!(loaded.field.magnitude[4 * 40 + 3], loaded.field.max());
 
-        // 寸法が違う組は左上で揃え、片方にしか無い範囲を差分にする。
+        // 寸法が違う組は左上で揃え、どちらかの画像に無い範囲を差分にする。
         let taller = load(&pair("tall-actual.png", None), budget, || false)
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(taller.members.len(), 2);

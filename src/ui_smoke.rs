@@ -386,8 +386,6 @@ async fn memory_profile(
     }
 }
 
-/// 合成したPDFで、開いた直後の状態、拡大時の描き直し、連続のページ送り、見開き、
-/// メモリー逼迫で補助プロセスを止めた後の回復、最終ページから次の文書への移動を確かめる。
 /// 比較モード。合成した組（基準・現在・差分画像）のうち現在を開いた状態から始める。
 async fn compare_check(
     handle: WindowHandle<Viewer>,
@@ -395,6 +393,7 @@ async fn compare_check(
     executor: &BackgroundExecutor,
 ) {
     use crate::compare::Layout;
+    use std::sync::atomic::Ordering;
     // 目視用の停止点。NAGAME_UI_COMPARE_SNAPSHOTがあれば、名前を出して数秒止まる。
     let snapshot = async |name: &str| {
         if std::env::var_os("NAGAME_UI_COMPARE_SNAPSHOT").is_some() {
@@ -422,9 +421,13 @@ async fn compare_check(
         v.image.is_some() && !v.loading
     })
     .await;
-    let (path, index) = handle
+    let (path, index, original) = handle
         .read_with(cx, |v, _| {
-            (v.album.current_path().unwrap().to_path_buf(), v.album.index)
+            (
+                v.album.current_path().unwrap().to_path_buf(),
+                v.album.index,
+                v.settings.clone(),
+            )
         })
         .unwrap();
     assert!(path.ends_with("shot-actual.png") && index > 0, "{path:?}");
@@ -483,55 +486,43 @@ async fn compare_check(
         snapshot(&format!("compare {layout:?}")).await;
     }
     eprintln!("PASS: comparison entry, layout cycling and per-layout adjustment");
-    // 差分マップ（しきい値5）を縮小表示する。表示解像度で作った画像にも、矩形と離れた
-    // 1画素の差が不透明な画素として残り、枠はその2つを別々に囲む。
+    // 差分マップ（しきい値5）を、枠（200×120）の半分の物理画素（100×60）で表示する。表示解像度で
+    // 作った画像にも、矩形と離れた1画素の差が不透明な画素として残り、枠はその2つを別々に囲む。
     assert_eq!(state(cx).0, Layout::Difference);
     assert_eq!(state(cx).5, 5);
-    // 枠（200×120）の表示幅（物理画素）。表示の倍率によらず、枠より小さくなるまで縮小する。
-    let shown_width = |v: &Viewer, window: &Window| {
+    key(handle, cx, "-");
+    handle
+        .update(cx, |v, window, cx| {
+            let session = v.compare.as_mut().unwrap();
+            assert!(!session.view.fit, "zooming out acts on the shared view");
+            session.view.zoom = 0.5 / window.scale_factor();
+            cx.notify();
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the reduced difference map", |v| {
         let session = v.compare.as_ref().unwrap();
-        let scale = session
-            .view
-            .scale(session.frame(), session.pane(Viewer::area(window)));
-        (200. * scale * window.scale_factor()).round() as u32
-    };
-    for _ in 0..10 {
-        let reduced = handle
-            .update(cx, |v, window, _| shown_width(v, window) < 150)
-            .unwrap();
-        if reduced {
-            break;
-        }
-        key(handle, cx, "-");
-    }
-    wait_for_window_state(handle, cx, executor, |v, window| {
-        let session = v.compare.as_ref().unwrap();
-        let width = shown_width(v, window);
-        width < 150
-            && session
-                .map
-                .image()
-                .is_some_and(|image| u32::from(image.size(0).width) == width)
-            && session.map.regions().is_some()
+        session.map.image().is_some_and(|image| {
+            [image.size(0).width, image.size(0).height].map(u32::from) == [100, 60]
+        }) && session.map.regions().is_some()
     })
     .await;
     handle
         .update(cx, |v, window, _| {
             let session = v.compare.as_ref().unwrap();
-            let image = session.map.image().unwrap();
-            let [width, height] = [image.size(0).width, image.size(0).height].map(u32::from);
-            let pixels = image.as_bytes(0).unwrap();
-            // diff::renderの割り当てと同じ式で、元の画素が入る出力画素を求める。
-            let alpha = |x: u32, y: u32| {
-                pixels[((y * height / 120 * width + x * width / 200) * 4 + 3) as usize]
-            };
+            let pixels = session.map.image().unwrap().as_bytes(0).unwrap();
+            // 100×60の画像の画素の不透明度。元の画素(x, y)は(x/2, y/2)に入る。
+            let alpha = |x: usize, y: usize| pixels[(y * 100 + x) * 4 + 3];
             assert_eq!(
-                alpha(150, 90),
+                alpha(75, 45),
                 255,
-                "the isolated pixel survives the reduction"
+                "the isolated pixel (150, 90) survives the reduction"
             );
-            assert_eq!(alpha(25, 33), 255, "the rectangle survives the reduction");
-            assert_eq!(alpha(100, 60), 0, "matching pixels stay transparent");
+            assert_eq!(
+                alpha(12, 16),
+                255,
+                "the rectangle (20〜29, 30〜35) survives the reduction"
+            );
+            assert_eq!(alpha(50, 30), 0, "matching pixels stay transparent");
             assert_eq!(
                 session.map.regions(),
                 Some(Some(&[[20, 30, 10, 6], [150, 90, 1, 1]][..]))
@@ -573,6 +564,31 @@ async fn compare_check(
     })
     .await;
     snapshot("compare zoomed").await;
+    // 差分マップの拡大は、ほかの表示方法へ移ると手放し（台帳からも外す）、戻ると作り直す。
+    let enlarged = handle
+        .read_with(cx, |v, _| {
+            let session = v.compare.as_ref().unwrap();
+            session.map.resampling.ready_images().next().unwrap().id
+        })
+        .unwrap();
+    key(handle, cx, "tab");
+    wait_for(handle, cx, executor, "the released enlargement", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session.layout != Layout::Difference
+            && session.map.resampling.ready_images().next().is_none()
+            && !v.ledger.holds(crate::memory::Holder::Viewer, enlarged)
+            && session
+                .members
+                .iter()
+                .all(|member| held(v, &member.resampling))
+    })
+    .await;
+    key(handle, cx, "shift-tab");
+    wait_for(handle, cx, executor, "the enlargement again", |v| {
+        let session = v.compare.as_ref().unwrap();
+        session.layout == Layout::Difference && held(v, &session.map.resampling)
+    })
+    .await;
     crate::memory::signal_pressure();
     executor.timer(Duration::from_millis(100)).await;
     crate::memory::signal_pressure();
@@ -609,7 +625,60 @@ async fn compare_check(
         v.compare.as_ref().unwrap().map.image().is_some()
     })
     .await;
-    eprintln!("PASS: comparison resampling, memory pressure and reload");
+    // 読み直しを待つ間は、Tabや→を押しても「読み込み中」の通知を残す。比較中の設定の保存
+    // （ここでは並べ替えの反転）は、読み直しを取り消さず、通常側の画像を読まない。
+    let old = handle.read_with(cx, |v, _| first(v)).unwrap();
+    key(handle, cx, "f5");
+    key(handle, cx, "tab");
+    key(handle, cx, "right");
+    handle
+        .update(cx, |v, window, cx| {
+            assert!(v.compare_pending());
+            assert_eq!(v.notice, Some(tr!("compare-loading")));
+            let mut settings = original.clone();
+            settings.reverse = !settings.reverse;
+            v.settings_draft = Some(settings);
+            v.command(Command::SaveSettings, window, cx);
+            assert_eq!(v.notice, Some(tr!("compare-loading")));
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the reload while saving the settings",
+        |v| v.compare.as_ref().is_some_and(|_| first(v) != old) && !v.loading,
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_ne!(v.settings.reverse, original.reverse);
+            assert!(v.image.is_none() && v.player.is_none() && !v.compare_pending());
+            assert!(
+                v.notice.is_none() && v.error.is_none() && v.settings_error.is_none(),
+                "{:?} {:?} {:?}",
+                v.notice,
+                v.error,
+                v.settings_error
+            );
+            assert_eq!(v.album.current_path(), Some(path.as_path()));
+        })
+        .unwrap();
+    // 後のシナリオも同じ設定ファイルを使うので、元の設定を保存し直す。
+    handle
+        .update(cx, |v, window, cx| {
+            v.settings_draft = Some(original.clone());
+            v.command(Command::SaveSettings, window, cx);
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the restored settings", |v| {
+        !v.loading && v.settings.reverse == original.reverse
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| assert!(v.compare.is_some() && v.image.is_none()))
+        .unwrap();
+    eprintln!("PASS: comparison resampling, memory pressure, reload and saving the settings");
     // 表示方法と調整値を続けて変えても、退役した画像の解放で落ちない。
     for _ in 0..200 {
         key(handle, cx, "tab");
@@ -639,6 +708,72 @@ async fn compare_check(
     })
     .await;
     eprintln!("PASS: 200 layout and adjustment changes, leaving by Escape and by navigation");
+    // 通常の表示で組の読み込みを待つ間に別の画像へ移る・Escを押すと、読み込みを中止し（比較の
+    // 世代が進む）、比較に入らない。読み込みを始めた直後に、結果を受け取る前にキーを送る。
+    let pair = crate::compare::detect(&path, &crate::compare::files).unwrap();
+    for (what, cancel) in [("moving to the next image", "right"), ("Escape", "escape")] {
+        let started = handle
+            .update(cx, |v, _, cx| {
+                v.start_compare(pair.clone(), cx);
+                assert!(v.compare_pending(), "{what}");
+                v.compare_generation.load(Ordering::Relaxed)
+            })
+            .unwrap();
+        key(handle, cx, cancel);
+        handle
+            .read_with(cx, |v, _| {
+                assert!(!v.compare_pending(), "{what}");
+                assert!(
+                    v.compare_generation.load(Ordering::Relaxed) > started,
+                    "{what}"
+                );
+            })
+            .unwrap();
+        wait_for(handle, cx, executor, what, |v| {
+            v.image.is_some() && !v.loading
+        })
+        .await;
+        executor.timer(Duration::from_millis(400)).await;
+        handle
+            .read_with(cx, |v, _| {
+                assert!(v.compare.is_none(), "{what} entered the comparison");
+                assert!(
+                    v.notice.is_none() && v.error.is_none(),
+                    "{what}: {:?} {:?}",
+                    v.notice,
+                    v.error
+                );
+                assert_eq!(v.album.current_path(), Some(path.as_path()), "{what}");
+            })
+            .unwrap();
+    }
+    // 読み込み中のCは比較を始めず、読み込みの後に見える通知を出す。
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::Next, window, cx);
+            assert!(v.loading);
+            v.command(Command::Compare, window, cx);
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image after C while loading",
+        |v| v.image.is_some() && !v.loading,
+    )
+    .await;
+    executor.timer(Duration::from_millis(400)).await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.compare.is_none());
+            assert_eq!(v.notice, Some(tr!("compare-busy")));
+            assert_eq!(v.album.index, index + 1);
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: moving or Escape cancels a pending comparison and C while loading shows a notice"
+    );
 }
 
 /// 比較モードの起動経路。合成した組を、現在・基準・差分画像の順に相対パスの起動引数で渡して
@@ -831,8 +966,42 @@ async fn compare_launch_check(
     eprintln!(
         "PASS: comparing on open follows the setting and never starts from navigation or reload"
     );
+    // 兄弟フォルダの無いフォルダの組（../lonely/only）で、比較中に前隣のフォルダへ移ると、比較を
+    // 出てから移動に失敗し、元の画像（基準）の通常表示に戻る。
+    let lonely = Path::new("../lonely/only");
+    handle
+        .update(cx, |v, _, cx| {
+            v.open_paths(&[lonely.join("old.png"), lonely.join("new.png")], cx)
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the comparison without siblings",
+        |v| v.compare.is_some(),
+    )
+    .await;
+    handle
+        .update(cx, |v, window, cx| {
+            v.command(Command::PreviousSibling, window, cx)
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the failed folder move", |v| {
+        v.compare.is_none() && v.image.is_some() && !v.loading && v.error.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(v.error, Some(tr!("destination-missing")));
+            assert_eq!(album_file(v).as_deref(), Some("old.png"));
+        })
+        .unwrap();
+    eprintln!("PASS: a failed folder move after the comparison shows the baseline again");
 }
 
+/// 合成したPDFで、開いた直後の状態、拡大時の描き直し、連続のページ送り、見開き、
+/// メモリー逼迫で補助プロセスを止めた後の回復、最終ページから次の文書への移動を確かめる。
 async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &BackgroundExecutor) {
     use crate::pdf::synthetic::{Item, Page, pdf};
     let root = std::env::temp_dir().join(format!("nagame-ui-pdf-{}", std::process::id()));
