@@ -203,13 +203,22 @@ pub fn render(
 
 /// しきい値を超える画素のまとまりごとの外接矩形（[x, y, 幅, 高さ]、枠の画素）。上から順。
 /// 隣り合う升目（斜めを含む）と、間隔が `MERGE` 以下の矩形を1つにまとめる。
-/// まとまりがlimitを超える場合はNone（差分が全体に散っていて、枠では場所を示せない）。
-pub fn regions(field: &Field, threshold: u8, limit: usize) -> Option<Vec<[u32; 4]>> {
+/// まとまりがlimitを超える場合はSome(None)（差分が全体に散っていて、枠では場所を示せない）。
+/// 中止された場合はNone。中止は升目の行ごとと、矩形をまとめる1巡ごとに確かめる。
+pub fn regions(
+    field: &Field,
+    threshold: u8,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<Option<Vec<[u32; 4]>>> {
     let columns = field.width.div_ceil(TILE) as usize;
     let rows = field.height.div_ceil(TILE) as usize;
     // 升目ごとの、差分画素の外接矩形（左・上・右・下、両端を含む）。
     let mut tiles: Vec<Option<[u32; 4]>> = vec![None; columns * rows];
     for y in 0..field.height {
+        if y % TILE == 0 && cancelled() {
+            return None;
+        }
         let row = &field.magnitude[y as usize * field.width as usize..][..field.width as usize];
         if row.iter().all(|&m| m <= threshold) {
             continue;
@@ -226,11 +235,14 @@ pub fn regions(field: &Field, threshold: u8, limit: usize) -> Option<Vec<[u32; 4
     let mut boxes: Vec<[u32; 4]> = Vec::new();
     let mut stack = Vec::new();
     for start in 0..tiles.len() {
+        if start % columns == 0 && cancelled() {
+            return None;
+        }
         let Some(mut bounds) = tiles[start].take() else {
             continue;
         };
         if boxes.len() == COMPONENT_LIMIT {
-            return None;
+            return Some(None);
         }
         stack.push(start);
         while let Some(index) = stack.pop() {
@@ -257,6 +269,9 @@ pub fn regions(field: &Field, threshold: u8, limit: usize) -> Option<Vec<[u32; 4
     };
     let mut merged = true;
     while merged {
+        if cancelled() {
+            return None;
+        }
         merged = false;
         let mut index = 0;
         while index < boxes.len() {
@@ -280,15 +295,15 @@ pub fn regions(field: &Field, threshold: u8, limit: usize) -> Option<Vec<[u32; 4
         }
     }
     if boxes.len() > limit {
-        return None;
+        return Some(None);
     }
     boxes.sort_by_key(|b| (b[1], b[0]));
-    Some(
+    Some(Some(
         boxes
             .into_iter()
             .map(|[l, t, r, b]| [l, t, r - l + 1, b - t + 1])
             .collect(),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -433,24 +448,29 @@ mod tests {
             100,
             &[(7, 7, 9), (8, 8, 9), (9, 8, 9), (150, 90, 9), (60, 40, 3)],
         );
+        let found = |field: &Field, threshold, limit| regions(field, threshold, limit, || false);
         assert_eq!(
-            regions(&field_, 3, 8),
-            Some(vec![[7, 7, 3, 2], [150, 90, 1, 1]])
+            found(&field_, 3, 8),
+            Some(Some(vec![[7, 7, 3, 2], [150, 90, 1, 1]]))
         );
-        assert_eq!(regions(&field_, 0, 8).map(|r| r.len()), Some(3));
-        assert_eq!(regions(&field_, 9, 8), Some(vec![]));
+        assert_eq!(found(&field_, 0, 8).flatten().map(|r| r.len()), Some(3));
+        assert_eq!(found(&field_, 9, 8), Some(Some(vec![])));
         // 升目は隣り合わないが、間隔が16画素以下の矩形はまとめる。17画素なら分ける。
         let near = field(200, 100, &[(10, 10, 9), (26, 10, 9), (43, 10, 9)]);
         assert_eq!(
-            regions(&near, 0, 8),
-            Some(vec![[10, 10, 17, 1], [43, 10, 1, 1]])
+            found(&near, 0, 8),
+            Some(Some(vec![[10, 10, 17, 1], [43, 10, 1, 1]]))
         );
         // 上限を超えるまとまりは返さない。
         let scattered: Vec<_> = (0..5).map(|i| (i * 40, 50, 9)).collect();
-        assert_eq!(regions(&field(200, 100, &scattered), 0, 4), None);
+        assert_eq!(found(&field(200, 100, &scattered), 0, 4), Some(None));
         assert_eq!(
-            regions(&field(200, 100, &scattered), 0, 5).map(|r| r.len()),
+            found(&field(200, 100, &scattered), 0, 5)
+                .flatten()
+                .map(|r| r.len()),
             Some(5)
         );
+        // 中止されたらNone（上限を超えた場合と区別する）。
+        assert_eq!(regions(&field_, 3, 8, || true), None);
     }
 }

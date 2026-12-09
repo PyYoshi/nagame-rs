@@ -223,6 +223,12 @@ impl Viewer {
                     .h(px(target[1] as f32 / device_scale)),
             );
         }
+        // 差分マップの拡大は差分マップの表示でだけ使う。ほかの表示方法では手放す。
+        if session.layout != compare::Layout::Difference {
+            let held = session.map.resampling.ready_images().next().is_some();
+            session.map.resampling.disable(false, &mut self.retired);
+            self.live_dirty |= held;
+        }
         let content = div()
             .absolute()
             .left_0()
@@ -412,8 +418,10 @@ impl Viewer {
         })
     }
 
-    /// 差分マップの作り直しが必要なら、背景で作る。結果は比較の世代と、どの組の不一致度から
-    /// 作ったかを照合してから反映する（キーの照合は `DiffMap::accept`）。
+    /// 差分マップの作り直しが必要なら、背景で作る。作成は比較の世代が進むか、差分マップの新しい
+    /// 要求に置き換えると中止する。結果は、今のセッションの不一致度から作ったもので、キーが今の
+    /// 表示に合うときだけ反映する（`DiffMap::accept`）。比較の世代は中止にだけ使い、読み直しを
+    /// 始めた後に作り終えた同じ組の結果も反映する。
     pub(super) fn request_diff_map(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &mut self.compare else {
             return;
@@ -421,7 +429,7 @@ impl Viewer {
         let Some(request) = session.map.due(&session.field) else {
             return;
         };
-        let (field, key) = (request.field.clone(), request.key);
+        let (field, map_generation) = (request.field.clone(), request.generation);
         let generation = self.compare_generation.load(Ordering::Relaxed);
         let active = self.compare_generation.clone();
         let task = cx.background_executor().spawn(async move {
@@ -430,7 +438,6 @@ impl Viewer {
         cx.spawn(async move |viewer, cx| {
             let drawn = task.await;
             let _ = viewer.update(cx, |this, cx| {
-                let current = this.compare_generation.load(Ordering::Relaxed) == generation;
                 let Some(session) = this
                     .compare
                     .as_mut()
@@ -439,7 +446,7 @@ impl Viewer {
                     return;
                 };
                 match drawn {
-                    Some(drawn) if current => {
+                    Some(drawn) => {
                         let threshold = session.threshold;
                         if session
                             .map
@@ -449,9 +456,9 @@ impl Viewer {
                             cx.notify();
                         }
                     }
-                    // 読み直しを始めて世代が進んだが、まだ同じ組を表示している（読み直しの
-                    // 失敗を含む）。中止した作成を送り直す。
-                    _ => session.map.retry(key),
+                    // 中止された。読み直しを始めて比較の世代が進んだが、まだ同じ組を表示している
+                    // （読み直しの失敗を含む）なら送り直す。新しい要求に置き換えた場合は何もしない。
+                    None => session.map.retry(map_generation),
                 }
             });
         })

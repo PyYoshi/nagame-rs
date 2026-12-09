@@ -8,6 +8,7 @@ use crate::{decoder, diff, memory, pdf, resample};
 use gpui::{ImageId, RenderImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 組の中での画像の役割。
@@ -473,6 +474,16 @@ pub struct MapRequest {
     pub key: MapKey,
     /// 枠も求める（しきい値が変わった）。
     pub regions: bool,
+    /// この要求の世代。latestは送った要求の最新の世代（`DiffMap` と共有）。
+    pub generation: u64,
+    latest: Arc<AtomicU64>,
+}
+
+impl MapRequest {
+    /// 作り直しで新しい要求に置き換えられた（または差分マップを手放した）。
+    fn superseded(&self) -> bool {
+        self.latest.load(Ordering::Relaxed) != self.generation
+    }
 }
 
 /// 背景で作った差分マップの画像と枠。どの不一致度から作ったかを持ち、反映時に照合する。
@@ -483,17 +494,26 @@ pub struct DrawnMap {
     regions: Option<Option<Vec<[u32; 4]>>>,
 }
 
-/// 差分マップの画像（BGRA）と、求めるなら枠を作る。中止されたらNone。
+/// 差分マップの画像（BGRA）と、求めるなら枠を作る。cancelledが真になるか、新しい要求に
+/// 置き換えられたら中止してNone。
 pub fn draw_map(request: MapRequest, cancelled: impl Fn() -> bool) -> Option<DrawnMap> {
+    let stop = || request.superseded() || cancelled();
     let (pixels, [width, height]) = diff::render(
         &request.field,
         request.key.size,
         request.key.threshold,
-        &cancelled,
+        stop,
     )?;
-    let regions = request
-        .regions
-        .then(|| diff::regions(&request.field, request.key.threshold, REGION_LIMIT));
+    let regions = if request.regions {
+        Some(diff::regions(
+            &request.field,
+            request.key.threshold,
+            REGION_LIMIT,
+            stop,
+        )?)
+    } else {
+        None
+    };
     let frame = image::RgbaImage::from_raw(width, height, pixels)?;
     Some(DrawnMap {
         field: request.field,
@@ -515,6 +535,8 @@ pub struct DiffMap {
     sent: bool,
     /// 枠と、それを求めたしきい値。枠がNoneならまとまりが上限を超えた。
     regions: Option<(u8, Option<Vec<[u32; 4]>>)>,
+    /// 背景へ送った要求の世代。送るたびと手放すときに進め、置き換えた要求の作成を中止する。
+    generation: Arc<AtomicU64>,
     /// Fieldより大きく表示するときの拡大（常に最近傍）。
     pub resampling: resample::State,
 }
@@ -527,6 +549,7 @@ impl Default for DiffMap {
             since: Instant::now(),
             sent: false,
             regions: None,
+            generation: Arc::default(),
             resampling: resample::State::default(),
         }
     }
@@ -553,6 +576,7 @@ impl DiffMap {
     }
 
     /// 作り直す時期になっていれば、背景へ送る要求を返す。画像がまだ無ければ待たない。
+    /// 前に送った要求は、作り終えていなければ中止される。
     pub fn due(&mut self, field: &Arc<diff::Field>) -> Option<MapRequest> {
         let key = self.wanted?;
         if self.sent || (self.image.is_some() && self.since.elapsed() < MAP_DELAY) {
@@ -567,11 +591,14 @@ impl DiffMap {
             field: field.clone(),
             key,
             regions,
+            generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
+            latest: self.generation.clone(),
         })
     }
 
     /// 背景で作った結果を反映する。別の不一致度（読み直す前の組）から作った結果と、
     /// キーが今の表示と違う結果は捨てる（画像がまだ無ければ、届くまでの代わりに使う）。
+    /// 比較の世代は見ない（読み直しを始めても、同じ不一致度から作り終えた結果は使える）。
     /// 置き換えた画像は解放待ちへ移す。反映したらtrue。
     pub fn accept(
         &mut self,
@@ -599,15 +626,18 @@ impl DiffMap {
         changed
     }
 
-    /// keyの作成が中止された（比較の世代が進んだ）。まだ必要なら、次のdueで送り直す。
-    pub fn retry(&mut self, key: MapKey) {
-        if self.wanted == Some(key) {
+    /// generationの要求の作成が中止された。その後に要求を送っていなければ（比較の世代が
+    /// 進んだが、同じ不一致度を表示している）、次のdueで送り直す。新しい要求に置き換えて
+    /// 中止した場合は、新しい要求が作る。
+    pub fn retry(&mut self, generation: u64) {
+        if self.generation.load(Ordering::Relaxed) == generation {
             self.sent = false;
         }
     }
 
-    /// 画像と拡大結果を解放待ちへ移す。
+    /// 画像と拡大結果を解放待ちへ移し、背景で作っている要求を中止する。
     fn retire(mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.resampling.clear(retired);
         retired.extend(self.image.take().map(|(_, image)| image));
     }
@@ -1330,6 +1360,17 @@ mod tests {
         }
     }
 
+    /// 置き換えられることのない、単独の差分マップの要求。
+    fn request(field: &Arc<diff::Field>, key: MapKey, regions: bool) -> MapRequest {
+        MapRequest {
+            field: field.clone(),
+            key,
+            regions,
+            generation: 0,
+            latest: Arc::default(),
+        }
+    }
+
     fn opaque(image: &RenderImage) -> usize {
         let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
         pixels.iter().filter(|p| p[3] == 255).count()
@@ -1372,15 +1413,11 @@ mod tests {
         session.layout = Layout::Difference;
         let mut seen: Vec<(u8, u64, usize, usize)> = Vec::new();
         while seen.last().is_none_or(|(threshold, ..)| *threshold < 255) {
-            let request = MapRequest {
-                field: session.field.clone(),
-                key: MapKey {
-                    size: [64, 32],
-                    threshold: session.threshold,
-                },
-                regions: true,
+            let key = MapKey {
+                size: [64, 32],
+                threshold: session.threshold,
             };
-            let drawn = draw_map(request, || false).unwrap();
+            let drawn = draw_map(request(&session.field, key, true), || false).unwrap();
             let outlines = drawn.regions.clone().flatten().map_or(0, |r| r.len());
             seen.push((
                 session.threshold,
@@ -1442,33 +1479,14 @@ mod tests {
         map.want(key([32, 16], 0));
         assert!(!map.accept(smaller, &field, 0, &mut retired));
         let other = Arc::new(graded_field());
-        let foreign = MapRequest {
-            field: other.clone(),
-            key: key([32, 16], 0),
-            regions: true,
-        };
-        let foreign = draw_map(foreign, || false).unwrap();
+        let foreign = draw_map(request(&other, key([32, 16], 0), true), || false).unwrap();
         assert!(!map.accept(foreign, &field, 0, &mut retired));
         assert_eq!(map.image().unwrap().id, image.id);
         assert!(retired.is_empty());
-        // 中止された作成は、まだ必要なら送り直す。
+        // 置き換えた画像は解放待ちへ移す。
         map.since = Instant::now() - MAP_DELAY;
         let wanted = map.due(&field).unwrap();
-        assert!(map.due(&field).is_none());
-        map.retry(key([1, 1], 0));
-        assert!(
-            map.due(&field).is_none(),
-            "a key no longer wanted is not retried"
-        );
-        map.retry(wanted.key);
-        let wanted = map.due(&field).unwrap();
-        assert!(draw_map(wanted, || true).is_none());
-        // 置き換えた画像は解放待ちへ移す。
-        let wanted = MapRequest {
-            field: field.clone(),
-            key: key([32, 16], 0),
-            regions: false,
-        };
+        assert_eq!((wanted.key, wanted.regions), (key([32, 16], 0), false));
         assert!(map.accept(draw_map(wanted, || false).unwrap(), &field, 0, &mut retired));
         assert_eq!(retired.iter().map(|i| i.id).collect::<Vec<_>>(), [image.id]);
         assert_eq!(u32::from(map.image().unwrap().size(0).width), 32);
@@ -1483,6 +1501,46 @@ mod tests {
         let raised = draw_map(map.due(&field).unwrap(), || false).unwrap();
         assert!(map.accept(raised, &field, 105, &mut retired));
         assert_eq!(map.regions().flatten().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
+    fn replaced_or_cancelled_map_requests_stop_and_only_the_latest_is_sent_again() {
+        let field = Arc::new(graded_field());
+        let key = |size: [u32; 2]| MapKey { size, threshold: 0 };
+        let mut map = DiffMap::default();
+        let mut retired = Vec::new();
+        map.want(key([64, 32]));
+        let first = map.due(&field).unwrap();
+        // 作り終える前に表示が変わって次の要求を送ると、前の要求は中止される。その中止では
+        // 送り直さない（新しい要求が作る）。
+        map.want(key([32, 16]));
+        map.since = Instant::now() - MAP_DELAY;
+        let second = map.due(&field).unwrap();
+        let replaced = first.generation;
+        assert!(draw_map(first, || false).is_none(), "replaced");
+        map.retry(replaced);
+        assert!(
+            map.due(&field).is_none(),
+            "a replaced request is not sent again"
+        );
+        // 比較の世代が進んで中止された最新の要求は、同じ不一致度を表示している間（読み直しの
+        // 失敗を含む）は送り直す。
+        let cancelled = second.generation;
+        assert!(draw_map(second, || true).is_none());
+        map.retry(cancelled);
+        let again = map.due(&field).unwrap();
+        assert_eq!(again.key, key([32, 16]));
+        // 作り終えた結果は、比較の世代によらず、同じ不一致度とキーなら反映する。
+        let drawn = draw_map(again, || false).unwrap();
+        assert!(map.accept(drawn, &field, 0, &mut retired));
+        assert_eq!(u32::from(map.image().unwrap().size(0).width), 32);
+        // 差分マップを手放すと、背景で作っている要求も中止する。
+        map.want(key([16, 8]));
+        map.since = Instant::now() - MAP_DELAY;
+        let pending = map.due(&field).unwrap();
+        map.retire(&mut retired);
+        assert!(draw_map(pending, || false).is_none());
+        assert_eq!(retired.len(), 1);
     }
 
     #[test]
