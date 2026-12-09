@@ -399,6 +399,7 @@ compare-swap = Swap baseline and current
 compare-leave = Stop comparing
 
 compare-loading = Loading the images to compare…
+compare-busy = Compare after the image finishes loading
 # File chooser shown when no matching image is found. compare-choose is the accept button (the dialog title is fixed).
 compare-choose = Compare
 compare-choose-current = No matching image was found. Choose the image to compare as the current one

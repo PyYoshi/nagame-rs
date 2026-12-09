@@ -161,6 +161,8 @@ struct Viewer {
     compare: Option<compare::Session>,
     /// 比較の組の検出・読み込みの世代。背景の処理も参照し、変わったら中止して結果を捨てる。
     compare_generation: Arc<AtomicU64>,
+    /// 読み込んでいる比較の組の世代（`start_compare`）。比較の世代が進んだら待っていない。
+    pending_compare: Option<u64>,
     /// 最後に使った比較の表示方法。次に比較へ入るときに使う。
     compare_layout: compare::Layout,
     /// 比較を出た後、通常側の画像をまだ読み直していない。
@@ -241,6 +243,7 @@ impl Viewer {
             title_drag: false,
             compare: None,
             compare_generation: Arc::default(),
+            pending_compare: None,
             compare_layout: compare::Layout::default(),
             compare_left: false,
         };
@@ -303,8 +306,13 @@ impl Viewer {
         }
         self.pdf = None;
         self.live_dirty = true;
+        self.release_later(held);
+    }
+
+    /// heldバイトの画像を手放した。32 MiB以上なら、解放したヒープをOSへ返す予定を入れる。
+    /// 退役した画像は2フレーム後に解放されるので、その後で返す。
+    fn release_later(&mut self, held: u64) {
         if held >= 32 * memory::MIB {
-            // 退役した画像は2フレーム後に解放される。その後でヒープをOSへ返す。
             self.release_at = Some(Instant::now() + Duration::from_millis(500));
         }
     }
@@ -472,6 +480,11 @@ impl Viewer {
         work: impl FnOnce() -> Result<(Album, Option<compare::Pair>), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        // 通常の表示では、別の画像へ移るので待っている比較の組の検出・読み込みを中止する。
+        // 比較中は設定の保存もここを通るので、F5・入れ替えの読み直しを取り消さない。
+        if self.compare.is_none() {
+            self.next_compare_generation();
+        }
         self.generation += 1;
         let generation = self.generation;
         self.requests.cancel(generation);
@@ -521,6 +534,8 @@ impl Viewer {
             cx.notify();
             return;
         }
+        // 別の画像を読むので、待っている比較の組の検出・読み込みを中止する。
+        self.next_compare_generation();
         self.compare_left = false;
         let Some(entry) = self.album.current().cloned() else {
             self.clear_image();
@@ -578,6 +593,11 @@ impl Viewer {
         self.compare_generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// 比較の組の読み込み（F5・入れ替えの読み直しを含む）を待っている。
+    fn compare_pending(&self) -> bool {
+        self.pending_compare == Some(self.compare_generation.load(Ordering::Relaxed))
+    }
+
     /// 開いている画像と組になる画像を命名規則から探し、見つかれば比較に入る。見つからなければ、
     /// 比べる画像をダイアログで選ばせる。
     fn detect_compare(&mut self, cx: &mut Context<Self>) {
@@ -585,8 +605,10 @@ impl Viewer {
             self.notice = Some(tr!("compare-pdf"));
             return;
         }
-        // 読み込み中は始めない（ステータスバーは読み込み中の表示を優先する）。
+        // 読み込み中は始めず、読み込みの後でもう一度押すよう通知する。ステータスバーは読み込み中の
+        // 表示を優先するので、通知は画像を表示した後に見える。
         if self.loading {
+            self.notice = Some(tr!("compare-busy"));
             return;
         }
         let Some(path) = self.album.current_path().map(PathBuf::from) else {
@@ -672,6 +694,7 @@ impl Viewer {
         let generation = self.generation;
         let active = self.compare_generation.clone();
         let budget = self.budget;
+        self.pending_compare = Some(compare_generation);
         self.notice = Some(tr!("compare-loading"));
         let task = cx.background_executor().spawn(async move {
             let loaded = compare::load(&pair, budget, || {
@@ -689,6 +712,7 @@ impl Viewer {
                 {
                     return;
                 }
+                this.pending_compare = None;
                 match loaded {
                     Ok(loaded) => this.show_compare(pair, loaded),
                     Err(error) => this.notice = Some(error),
@@ -710,7 +734,7 @@ impl Viewer {
         let mut session = compare::Session::new(pair, loaded, self.compare_layout, view);
         if let Some(previous) = self.compare.take() {
             session.inherit(&previous);
-            previous.retire(&mut self.retired);
+            self.retire_compare(previous);
         } else {
             self.slide = false;
             self.boundary = None;
@@ -741,13 +765,16 @@ impl Viewer {
         let Some(session) = self.compare.take() else {
             return;
         };
+        self.retire_compare(session);
+        self.compare_left = true;
+    }
+
+    /// 比較のセッション（比較を出る・読み直した前の組）を手放す。
+    fn retire_compare(&mut self, session: compare::Session) {
         let held = session.images().map(|(_, bytes)| bytes).sum::<u64>() + session.other_bytes();
         session.retire(&mut self.retired);
-        self.compare_left = true;
         self.live_dirty = true;
-        if held >= 32 * memory::MIB {
-            self.release_at = Some(Instant::now() + Duration::from_millis(500));
-        }
+        self.release_later(held);
     }
 
     /// 比較を終えて、元の画像の通常表示へ戻る。
@@ -1225,6 +1252,11 @@ impl Viewer {
             "escape" => {
                 self.slide = false;
                 self.boundary = None;
+                // 待っている比較の組の読み込みを取り消す。
+                if self.compare_pending() {
+                    self.next_compare_generation();
+                    self.notice = None;
+                }
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 }

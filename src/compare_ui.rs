@@ -40,8 +40,10 @@ impl Viewer {
         if self.compare.is_none() {
             return false;
         }
-        // 通知とエラーは画像の読み込みでしか消えないので、次の操作で消す。
-        if self.notice.take().is_some() | self.error.take().is_some() {
+        // 通知とエラーは画像の読み込みでしか消えないので、次の操作で消す。組の読み直し（F5・
+        // 入れ替え）を待つ間は「読み込み中」の通知を残す（後で画像が黙って切り替わらないように）。
+        let pending = self.compare_pending();
+        if (!pending && self.notice.take().is_some()) | self.error.take().is_some() {
             cx.notify();
         }
         let mods = &event.keystroke.modifiers;
@@ -89,11 +91,17 @@ impl Viewer {
 
     /// 比較中のコマンドを振り分ける。trueなら処理済みで、通常の処理へ進まない。
     pub(super) fn compare_command(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        if self.compare.is_none() {
+            return false;
+        }
+        // 組の読み直しを待つ間は「読み込み中」の通知を残す（`compare_key` と同じ）。
+        if !self.compare_pending() {
+            self.notice = None;
+        }
+        self.error = None;
         let Some(session) = &mut self.compare else {
             return false;
         };
-        self.notice = None;
-        self.error = None;
         match command {
             // 前へ・次へは、表示方法ごとの調整に読み替える。
             Command::Previous => session.adjust(-1),

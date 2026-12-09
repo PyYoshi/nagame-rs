@@ -394,6 +394,7 @@ compare-swap = 基準と現在を入れ替え
 compare-leave = 比較を終了
 
 compare-loading = 比較する画像を読み込み中…
+compare-busy = 画像の読み込みが終わってから比較してください
 # 相方が見つからないときのファイル選択。compare-choose は決定ボタン（ダイアログの題は固定）。
 compare-choose = 比較する
 compare-choose-current = 組になる画像が見つかりません。現在として比べる画像を選んでください
