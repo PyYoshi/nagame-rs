@@ -46,12 +46,47 @@ async fn wait_for_folder_image(
     panic!("Timed out waiting for {directory:?}, image {index}");
 }
 
+/// 周期の描画が始まったことを、キーを送らずに確かめる（退行の検出）。`on_next_frame` の
+/// コールバックは、GPUI 0.3.0ではプラットフォームのフレームの要求からだけ呼ばれる。X11では
+/// 周期のタイマーとExposeの後の描画（どちらも窓の写像の通知を処理した後）、Waylandでは
+/// configureの後のフレームからで、キーの配送の前の描画では呼ばれない。GPUI 0.2.2では起動の
+/// 約1.7%で、写像の通知が処理されないまま周期の描画が始まらなかった。始まらないと、描画に頼る
+/// 待ちが原因の分からない時間切れになる。
+async fn frame_loop(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = started.clone();
+    handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| flag.set(true))
+        })
+        .unwrap();
+    for _ in 0..400 {
+        if started.get() {
+            return;
+        }
+        executor.timer(Duration::from_millis(10)).await;
+    }
+    let (compositor, frames, state) = handle
+        .update(cx, |v, _, cx| (cx.compositor_name(), v.frames, describe(v)))
+        .unwrap();
+    panic!(
+        "The frame loop did not start within 4 s on {compositor}: the window is not visible, or GPUI has not processed its map events (frames={frames}, {state})"
+    );
+}
+
 /// アプリ内でキー入力を発行する。デスクトップ全体には入力を送らない。
 fn key(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, value: &str) {
     let handle: AnyWindowHandle = handle.into();
     handle
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(Keystroke::parse(value).unwrap(), cx);
+            window.dispatch_keystroke(
+                Keystroke::parse_with_os(value, crate::bindings::KEY_OS).unwrap(),
+                cx,
+            );
         })
         .unwrap();
 }
@@ -834,8 +869,8 @@ async fn compare_check(
 /// 領域の寸法、日本語・英語で各表示方法のバーが収まること、表示方法・表示する画像・操作ボタン、
 /// スライダーの押下とドラッグ、バーを押した後のキー操作を確かめる。
 ///
-/// GPUI 0.2.2はアプリ内でマウスの入力を発行する手段を公開していない（`Window::dispatch_event` の
-/// 戻り値の型がクレートの外から使えない）。そこで、直前のフレームで部品を描いた位置
+/// GPUI 0.2.2はアプリ内でマウスの入力を発行する手段を公開していなかった（`Window::dispatch_event`
+/// の戻り値の型がクレートの外から使えない。0.3.0では公開されたが、この方式は変えていない）。そこで、直前のフレームで部品を描いた位置
 /// （`Viewer::probe`）がバーの中に収まり、画像領域と重ならないことを確かめ、ボタンはクリックと同じ
 /// `Viewer::command`、スライダーはマウスのリスナーと同じ `Viewer::slider_down` 等を、描いた帯の
 /// 位置と帯やバーの外の位置で呼ぶ。実マウスでの操作は手動で確かめる。
@@ -1687,6 +1722,7 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
 pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
+        frame_loop(handle, cx, &executor).await;
         if std::env::var_os("NAGAME_UI_COMPARE_LAUNCH").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             compare_launch_check(handle, cx, &executor).await;
@@ -2037,7 +2073,7 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
         next_frame(handle, cx, &executor).await;
         handle
             .read_with(cx, |v, _| {
-                assert!(f32::from(v.settings_scroll.max_offset().height) > 0.);
+                assert!(f32::from(v.settings_scroll.max_offset().y) > 0.);
                 assert!(f32::from(v.settings_scroll.offset().y) < 0.);
             })
             .unwrap();

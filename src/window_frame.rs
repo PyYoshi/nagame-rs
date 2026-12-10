@@ -23,8 +23,9 @@ enum Control {
 }
 
 /// 開くウィンドウに要求する装飾。GPUI 0.2.2は未指定ならサーバー側装飾を要求し、コンポジターが
-/// xdg-decorationを提供しなくても `Decorations::Server` を返し続ける（タイトルバーは誰も描かない）。
-/// Waylandで装飾マネージャーが見つからない場合だけ、クライアント側装飾を要求する。
+/// xdg-decorationを提供しなくても `Decorations::Server` を返し続けた（タイトルバーは誰も描かない）。
+/// Waylandで装飾マネージャーが見つからない場合だけ、クライアント側装飾を要求する。GPUI 0.3.0は
+/// 装飾マネージャーが無ければ自分でクライアント側装飾に戻るが、この確認は残している。
 pub fn requested_decorations(cx: &App) -> Option<WindowDecorations> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if cx.compositor_name() == "Wayland" && matches!(server_decorations(), Ok(false)) {

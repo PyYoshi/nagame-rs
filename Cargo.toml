@@ -11,7 +11,8 @@ license = "GPL-3.0-or-later"
 ui-smoke = []
 
 [dependencies]
-gpui = "=0.2.2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
 libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 # ICNSが含むJPEG 2000の画像を復号する（src/icon.rs）。純Rustで、システムライブラリは要らない。
@@ -34,17 +35,18 @@ serde_json = "1"
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-# GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
+# GPUI 0.3.0（gpui_platform_linux）と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
 x11rb = { version = "0.13", default-features = false }
 # Waylandのコンポジターがサーバー側装飾（xdg-decoration）を提供するかを起動時に調べる
-# （src/window_frame.rs）。GPUI 0.2.2と同じ0.31系。
+# （src/window_frame.rs）。GPUI 0.3.0（gpui_platform_linux）と同じ0.31系。
 wayland-client = "0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # src/memory.rsのメモリー逼迫の監視（PSIのpoll）と、glibcのアロケーター設定に使う。
 libc = "0.2"
 # PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
-# GPUIのフォント処理が既に同じ版をリンクしている。
+# GPUI 0.3.0のフォント処理（zed-font-kit）が同じ版をdlopenなしで使い、libfontconfigを
+# ビルド時にリンクする。featureを足さず、GPUIと同じ1つの版・同じリンクのしかたに揃える。
 yeslogic-fontconfig-sys = "6"
 
 [profile.dev]
@@ -56,11 +58,6 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
-
-[patch.crates-io]
-# GPUI → gpui_http_client → zed-async-tar → xattr 0.2.3 が、Linuxでは削除済みのlibcの別名を使う。
-xattr = { path = "vendor/xattr" }
-
 
 [[bin]]
 name = "decode-bench"

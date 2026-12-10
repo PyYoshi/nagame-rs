@@ -103,7 +103,7 @@ just install-desktop /path/to/Nagame-0.1.0-x86_64.AppImage
 
 Nagame独自のコード・素材は [GPL-3.0-or-later](../LICENSE)。第三者のコードをこのライセンスへ変更するものではない。Rust依存のライセンス本文はcargo-about、同梱ネイティブライブラリは実際のファイルとdpkg所有パッケージを照合して収集する。ライセンスが解決できない、元パッケージや対応するソースを取得できない場合は生成を失敗させる。
 
-ソースアーカイブには `cargo vendor --locked` で集めたRust依存と相対パスのCargo設定を含む。Ubuntuのネイティブライブラリは同じ版の `.dsc`・元ソース・Debianパッチを `apt-get source --download-only` で収集する。`vendor/xattr` の修正とMIT/Apacheライセンスも保持する。
+ソースアーカイブには `cargo vendor --locked` で集めたRust依存と相対パスのCargo設定を含む。Ubuntuのネイティブライブラリは同じ版の `.dsc`・元ソース・Debianパッチを `apt-get source --download-only` で収集する。
 
 PDFiumはBSD-3-Clause／Apache-2.0で、ソースの提供義務はない。Ubuntuのソースパッケージの収集（dpkgの所有パッケージの照合）からは除き、版とSHA256を `build-info.json` に、差し替え方法を `SOURCE.md` に記録する。
 

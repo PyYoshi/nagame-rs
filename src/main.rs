@@ -201,7 +201,7 @@ impl Viewer {
         memory::set_limit_mib(settings.memory_limit_mib);
         memory::start_monitor();
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let ledger = Arc::new(memory::Ledger::default());
         let (requests, responses) = pipeline::worker(ledger.clone());
         let mut viewer = Self {
@@ -951,7 +951,7 @@ impl Viewer {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if !matches!(command, Command::Menu(_)) {
             self.active_menu = None;
         }
@@ -1241,7 +1241,7 @@ impl Viewer {
         if let Some(action) = self
             .settings
             .shortcuts
-            .get(&event.keystroke.unparse())
+            .get(&event.keystroke.unparse(crate::bindings::KEY_OS))
             .copied()
         {
             self.command(self.shortcut_command(action), window, cx);
@@ -1641,9 +1641,9 @@ impl Render for Viewer {
         }
         // フレームを決めてから退役させる。prepare・disableも画像を退役させることがある。
         if !self.retired.is_empty() {
-            // GPUIはアトラスへの転送を送る前に、描画を何度か実行することがある。ここで
-            // テクスチャを消すと、待機中の転送が無効になる。表示とその次の1フレームまで
-            // 保ち、Bladeが前回のGPU送信と同期してから解放する。
+            // 表示とその次の1フレームまで保ってから解放する。GPUI 0.2.2（Blade）で、待機中の
+            // アトラスへの転送と前回のGPU送信の同期を通すために入れた。0.3.0では
+            // drop_imageが自分で遅らせる（docs/architecture.mdの「テクスチャの退役」）。
             let retired = std::mem::take(&mut self.retired);
             let viewer = cx.weak_entity();
             window.on_next_frame(move |window, _| {
@@ -1741,7 +1741,14 @@ impl Render for Viewer {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let _ = window.paint_image(bounds, Corners::default(), image, frame, false);
+                        let _ = window.paint_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            image,
+                            frame,
+                            false,
+                        );
                     },
                 )
                 .absolute()
@@ -1817,8 +1824,8 @@ impl Render for Viewer {
                     .children(self.probe(|| "viewport".into()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, _| {
-                            window.focus(&this.focus);
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus, cx);
                             if this.viewport_mouse_down(event, window) {
                                 window.toggle_fullscreen();
                             }
@@ -1841,7 +1848,7 @@ impl Render for Viewer {
                             cx.notify();
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                         if this.settings_draft.is_some() {
                             cx.stop_propagation();
                             return;
@@ -1952,26 +1959,46 @@ fn main() {
     }
     memory::tune_allocator();
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // ヘルプと、ウィンドウを開く前のエラーにも保存した言語の指定を使う（Viewer::newでも設定を
+    // 読み直して適用する）。
+    let language = Settings::path()
+        .and_then(|path| Settings::read(&path))
+        .map(|settings| settings.language)
+        .unwrap_or_default();
+    i18n::activate(language);
     if paths
         .first()
         .is_some_and(|p| p == std::path::Path::new("--help") || p == std::path::Path::new("-h"))
     {
-        let language = Settings::path()
-            .and_then(|path| Settings::read(&path))
-            .map(|settings| settings.language)
-            .unwrap_or_default();
-        i18n::activate(language);
         println!("{}", tr!("cli-help"));
         return;
     }
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    // ウィンドウを開けなかった。イベントループを終えた後、0以外の終了コードで終える。
+    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let failed_in_app = failed.clone();
+    gpui_platform::application().run(move |cx: &mut App| {
+        // GPUI 0.3.0は表示サーバーが無いとヘッドレスで起動し、描かないウィンドウを開けてしまう。
+        // ウィンドウを開けないエラーとして終える。終了はイベントループの中で頼む（ループの
+        // 開始前のquitは、calloopが開始時に取り消す。0.2.2はエラーを出したまま残っていた）。
+        if cx.compositor_name() == "headless" {
+            // GPUI_HEADLESSでも、表示サーバーがあってもヘッドレスになる。
+            let reason = if std::env::var_os("GPUI_HEADLESS").is_some() {
+                tr!("window-open-headless-requested")
+            } else {
+                tr!("window-open-no-display")
+            };
+            eprintln!("{}", i18n::window_open_error(&reason));
+            failed_in_app.set(true);
+            cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+            return;
+        }
+        cx.on_window_closed(|cx, _| {
             // X11はイベントループの状態を借用したままこのフックを呼ぶ。
             // 借用が外れた後の周回で終了する。
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
                 executor.timer(Duration::from_millis(1)).await;
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if cx.windows().is_empty() {
                         cx.quit();
                     }
@@ -2004,7 +2031,7 @@ fn main() {
         if position_supported {
             window_state.position = Some([bounds.origin.x.into(), bounds.origin.y.into()]);
         }
-        let result = cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 app_id: Some("nagame".into()),
                 window_decorations: window_frame::requested_decorations(cx),
@@ -2019,43 +2046,58 @@ fn main() {
                 )),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Viewer::new(paths, window_state, window, cx)),
+            move |window, cx| cx.new(|cx| Viewer::new(paths, window_state, window, cx)),
         );
-        match result {
-            Ok(_handle) => {
-                if restore_position || window_state.maximized {
-                    let executor = cx.background_executor().clone();
-                    cx.spawn(async move |cx| {
-                        executor.timer(Duration::from_millis(100)).await;
-                        let _ = _handle.update(cx, |_, window, _| {
-                            if restore_position
-                                && !window.is_maximized()
-                                && !window.is_fullscreen()
-                                && let Err(error) =
-                                    window_state::restore_position(window, bounds.origin)
-                            {
-                                eprintln!("{}", tr!("window-state-restore-error", error = error));
-                            }
-                            if window_state.maximized
-                                && !window.is_maximized()
-                                && !window.is_fullscreen()
-                            {
-                                window.zoom_window();
-                            }
-                        });
-                    })
-                    .detach();
+        // GPUI 0.3.0はウィンドウを次の周回で開く。結果を受け取ってから、0.2.2と同じく
+        // 位置の復元・ui-smokeの開始・activateの順に進める。
+        cx.spawn(async move |cx| {
+            let result = opening.await;
+            cx.update(|cx| {
+                match result {
+                    Ok(_handle) => {
+                        if restore_position || window_state.maximized {
+                            let executor = cx.background_executor().clone();
+                            cx.spawn(async move |cx| {
+                                executor.timer(Duration::from_millis(100)).await;
+                                let _ = _handle.update(cx, |_, window, _| {
+                                    if restore_position
+                                        && !window.is_maximized()
+                                        && !window.is_fullscreen()
+                                        && let Err(error) =
+                                            window_state::restore_position(window, bounds.origin)
+                                    {
+                                        eprintln!(
+                                            "{}",
+                                            tr!("window-state-restore-error", error = error)
+                                        );
+                                    }
+                                    if window_state.maximized
+                                        && !window.is_maximized()
+                                        && !window.is_fullscreen()
+                                    {
+                                        window.zoom_window();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        #[cfg(feature = "ui-smoke")]
+                        if std::env::var_os("NAGAME_UI_SMOKE").is_some() {
+                            ui_smoke::start(_handle, cx);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("{}", i18n::window_open_error(&error.to_string()));
+                        failed_in_app.set(true);
+                        cx.quit();
+                    }
                 }
-                #[cfg(feature = "ui-smoke")]
-                if std::env::var_os("NAGAME_UI_SMOKE").is_some() {
-                    ui_smoke::start(_handle, cx);
-                }
-            }
-            Err(error) => {
-                eprintln!("{}", i18n::window_open_error(&error.to_string()));
-                cx.quit();
-            }
-        }
-        cx.activate(true);
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
+    if failed.get() {
+        std::process::exit(1);
+    }
 }

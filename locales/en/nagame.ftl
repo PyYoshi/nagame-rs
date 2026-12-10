@@ -320,6 +320,8 @@ settings-error-status = Settings: { $error }
 resampling-error = { "    " }Filter: { $error }
 
 window-open-error = Cannot open window: { $error }
+window-open-no-display = no display server (WAYLAND_DISPLAY and DISPLAY are unset or empty)
+window-open-headless-requested = GPUI_HEADLESS is set, so no display server is used
 
 window-state-save-error = Cannot save window state: { $error }
 

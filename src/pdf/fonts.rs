@@ -330,26 +330,24 @@ fn choose(candidates: Vec<Found>) -> Option<Found> {
     candidates.into_iter().nth(position)
 }
 
-/// fontconfigの設定。補助プロセスの終了まで使う。GPUIと同じく `libfontconfig.so.1` を
-/// 実行時に読み込む（読み込めなければPDFium既定の探索を使う）。
+/// fontconfigの設定。補助プロセスの終了まで使う。`libfontconfig.so.1` はGPUIと同じく
+/// ビルド時にリンクする（設定を読み込めなければPDFium既定の探索を使う）。
 struct Fontconfig {
-    lib: &'static fc::Fc,
     config: *mut fc::FcConfig,
 }
 
 impl Fontconfig {
     fn load() -> Option<Self> {
-        let lib = fc::statics::LIB_RESULT.as_ref().ok()?;
         // SAFETY: 設定とフォントの一覧を読み込むだけ。失敗するとnullを返す。
-        let config = unsafe { (lib.FcInitLoadConfigAndFonts)() };
+        let config = unsafe { fc::FcInitLoadConfigAndFonts() };
         if config.is_null() {
             return None;
         }
         // 置換（FcDefaultSubstitute等）が内部で使う「現在の設定」にもする。しないと、権限を
         // 絞った後に既定の設定を読み直そうとして失敗し、そのたびに時間がかかる。
         // SAFETY: configは読み込み済みの設定。
-        unsafe { (lib.FcConfigSetCurrent)(config) };
-        Some(Self { lib, config })
+        unsafe { fc::FcConfigSetCurrent(config) };
+        Some(Self { config })
     }
 
     /// 問い合わせに合う、言語に対応したスケーラブルなフォント。fontconfigの優先順位で選ぶ。
@@ -360,35 +358,31 @@ impl Fontconfig {
         // SAFETY: 作った問い合わせと結果の集合は、この関数の中で破棄する。fontconfigが返す
         // 文字列は集合が生きている間だけ読み、所有する値へ写す。
         unsafe {
-            let pattern = (self.lib.FcPatternCreate)();
+            let pattern = fc::FcPatternCreate();
             if pattern.is_null() {
                 return None;
             }
             if let Some(family) = &family {
-                (self.lib.FcPatternAddString)(
+                fc::FcPatternAddString(
                     pattern,
                     fc::constants::FC_FAMILY.as_ptr(),
                     family.as_ptr().cast(),
                 );
             }
-            (self.lib.FcPatternAddString)(
+            fc::FcPatternAddString(
                 pattern,
                 fc::constants::FC_FAMILY.as_ptr(),
                 generic.as_ptr().cast(),
             );
             if let Some(lang) = &lang {
-                (self.lib.FcPatternAddString)(
+                fc::FcPatternAddString(
                     pattern,
                     fc::constants::FC_LANG.as_ptr(),
                     lang.as_ptr().cast(),
                 );
             }
-            (self.lib.FcPatternAddInteger)(
-                pattern,
-                fc::constants::FC_WEIGHT.as_ptr(),
-                query.weight,
-            );
-            (self.lib.FcPatternAddInteger)(
+            fc::FcPatternAddInteger(pattern, fc::constants::FC_WEIGHT.as_ptr(), query.weight);
+            fc::FcPatternAddInteger(
                 pattern,
                 fc::constants::FC_SLANT.as_ptr(),
                 if query.italic {
@@ -397,12 +391,11 @@ impl Fontconfig {
                     fc::constants::FC_SLANT_ROMAN
                 },
             );
-            (self.lib.FcConfigSubstitute)(self.config, pattern, fc::FcMatchPattern);
-            (self.lib.FcDefaultSubstitute)(pattern);
+            fc::FcConfigSubstitute(self.config, pattern, fc::FcMatchPattern);
+            fc::FcDefaultSubstitute(pattern);
             let mut result = 0;
-            let set =
-                (self.lib.FcFontSort)(self.config, pattern, 0, std::ptr::null_mut(), &mut result);
-            (self.lib.FcPatternDestroy)(pattern);
+            let set = fc::FcFontSort(self.config, pattern, 0, std::ptr::null_mut(), &mut result);
+            fc::FcPatternDestroy(pattern);
             if set.is_null() {
                 return None;
             }
@@ -411,7 +404,7 @@ impl Fontconfig {
                 .iter()
                 .filter_map(|&font| self.accept(font, lang.as_deref()))
                 .collect();
-            (self.lib.FcFontSetDestroy)(set);
+            fc::FcFontSetDestroy(set);
             // 可変フォントの既定のインスタンス（番号0）は可変と報告されない。同じファイルに
             // 可変の項目があれば、そのファイルの項目をすべて可変として扱う。
             let variable: std::collections::HashSet<PathBuf> = candidates
@@ -433,61 +426,45 @@ impl Fontconfig {
         // SAFETY: fontはFcFontSortの集合の要素で、呼び出し元が集合を生かしている。
         unsafe {
             let mut scalable = 0;
-            if (self.lib.FcPatternGetBool)(
-                font,
-                fc::constants::FC_SCALABLE.as_ptr(),
-                0,
-                &mut scalable,
-            ) != fc::FcResultMatch
+            if fc::FcPatternGetBool(font, fc::constants::FC_SCALABLE.as_ptr(), 0, &mut scalable)
+                != fc::FcResultMatch
                 || scalable == 0
             {
                 return None;
             }
             if let Some(lang) = lang {
                 let mut languages = std::ptr::null_mut();
-                if (self.lib.FcPatternGetLangSet)(
-                    font,
-                    fc::constants::FC_LANG.as_ptr(),
-                    0,
-                    &mut languages,
-                ) != fc::FcResultMatch
-                    || (self.lib.FcLangSetHasLang)(languages, lang.as_ptr().cast())
+                if fc::FcPatternGetLangSet(font, fc::constants::FC_LANG.as_ptr(), 0, &mut languages)
+                    != fc::FcResultMatch
+                    || fc::FcLangSetHasLang(languages, lang.as_ptr().cast())
                         == fc::FcLangDifferentLang
                 {
                     return None;
                 }
             }
             let mut file = std::ptr::null_mut();
-            if (self.lib.FcPatternGetString)(font, fc::constants::FC_FILE.as_ptr(), 0, &mut file)
+            if fc::FcPatternGetString(font, fc::constants::FC_FILE.as_ptr(), 0, &mut file)
                 != fc::FcResultMatch
             {
                 return None;
             }
             let mut index = 0;
-            (self.lib.FcPatternGetInteger)(font, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
+            fc::FcPatternGetInteger(font, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
             let mut family = std::ptr::null_mut();
-            let family = if (self.lib.FcPatternGetString)(
-                font,
-                fc::constants::FC_FAMILY.as_ptr(),
-                0,
-                &mut family,
-            ) == fc::FcResultMatch
-            {
-                CStr::from_ptr(family.cast()).to_owned()
-            } else {
-                CString::default()
-            };
+            let family =
+                if fc::FcPatternGetString(font, fc::constants::FC_FAMILY.as_ptr(), 0, &mut family)
+                    == fc::FcResultMatch
+                {
+                    CStr::from_ptr(family.cast()).to_owned()
+                } else {
+                    CString::default()
+                };
             use std::os::unix::ffi::OsStrExt;
             let path = PathBuf::from(std::ffi::OsStr::from_bytes(
                 CStr::from_ptr(file.cast()).to_bytes(),
             ));
             let mut variable = 0;
-            (self.lib.FcPatternGetBool)(
-                font,
-                fc::constants::FC_VARIABLE.as_ptr(),
-                0,
-                &mut variable,
-            );
+            fc::FcPatternGetBool(font, fc::constants::FC_VARIABLE.as_ptr(), 0, &mut variable);
             let index = index.max(0) as u32;
             Some(Found {
                 path,
@@ -503,7 +480,7 @@ impl Fontconfig {
     fn has_fonts(&self) -> bool {
         // SAFETY: 設定が持つ集合を読むだけ（所有権は設定にある）。
         unsafe {
-            let set = (self.lib.FcConfigGetFonts)(self.config, fc::FcSetSystem);
+            let set = fc::FcConfigGetFonts(self.config, fc::FcSetSystem);
             !set.is_null() && (*set).nfont > 0
         }
     }
@@ -513,12 +490,12 @@ impl Fontconfig {
         let mut directories = Vec::new();
         // SAFETY: 一覧はこの関数の中で読み終えて破棄する。
         unsafe {
-            let list = (self.lib.FcConfigGetFontDirs)(self.config);
+            let list = fc::FcConfigGetFontDirs(self.config);
             if list.is_null() {
                 return directories;
             }
             loop {
-                let next = (self.lib.FcStrListNext)(list);
+                let next = fc::FcStrListNext(list);
                 if next.is_null() {
                     break;
                 }
@@ -527,7 +504,7 @@ impl Fontconfig {
                     CStr::from_ptr(next.cast()).to_bytes(),
                 )));
             }
-            (self.lib.FcStrListDone)(list);
+            fc::FcStrListDone(list);
         }
         directories
     }
@@ -724,7 +701,7 @@ unsafe extern "C" fn delete_font(_this: *mut FPDF_SYSFONTINFO, _font: *mut c_voi
 
 unsafe extern "C" fn release(_this: *mut FPDF_SYSFONTINFO) {}
 
-/// fontconfigを読み込めたら、PDFiumのフォント探索をfontconfigによるものへ置き換える。
+/// fontconfigの設定を読み込めたら、PDFiumのフォント探索をfontconfigによるものへ置き換える。
 /// 置き換えたら、fontconfigが探すフォントのディレクトリーを返す。
 pub fn install(pdfium: &Pdfium) -> Option<Vec<PathBuf>> {
     let fontconfig = Fontconfig::load()?;

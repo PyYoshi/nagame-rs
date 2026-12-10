@@ -394,7 +394,7 @@ impl Viewer {
                 .unwrap_or(0),
             position,
         });
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
     fn choose_setting(&mut self, field: Field, choice: Choice, cx: &mut Context<Self>) {
@@ -457,7 +457,7 @@ impl Viewer {
                     .rounded_sm()
                     .shadow_lg()
                     .occlude()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.settings_selector = None;
                         cx.notify();
@@ -523,7 +523,9 @@ impl Viewer {
             {
                 if let Some(draft) = &mut self.settings_draft {
                     draft.shortcuts.retain(|_, value| *value != action);
-                    draft.shortcuts.insert(event.keystroke.unparse(), action);
+                    draft
+                        .shortcuts
+                        .insert(event.keystroke.unparse(crate::bindings::KEY_OS), action);
                 }
                 self.capture_binding = None;
             }
@@ -719,7 +721,7 @@ impl Viewer {
                         row.cursor_pointer()
                             .hover(|style| style.bg(rgb(0x354157)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 this.edit_setting(field, 1, cx);
                             }))
                     })
@@ -787,7 +789,7 @@ impl Viewer {
             .items_center()
             .justify_center()
             .occlude()
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+            .on_scroll(cx.listener(|this, _, _, cx| {
                 if this.settings_selector.take().is_some() {
                     cx.notify();
                 }

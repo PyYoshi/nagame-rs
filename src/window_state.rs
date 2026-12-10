@@ -16,8 +16,9 @@ pub fn restore_position(window: &gpui::Window, origin: gpui::Point<Pixels>) -> R
         let send = || -> Result<(), Box<dyn std::error::Error>> {
             let (connection, screen) = x11rb::connect(None)?;
             let root = connection.setup().roots[screen].root;
-            // GPUI 0.2.2はX11のraw window handleを実装していない。Nagameは1プロセス1ウィンドウ
-            // なので、PIDで自分のクライアントだけを特定する。
+            // GPUI 0.2.2はX11のraw window handleを実装していなかった（0.3.0では実装されたが、
+            // この探索は変えていない）。Nagameは1プロセス1ウィンドウなので、PIDで自分の
+            // クライアントだけを特定する。
             let clients = connection
                 .intern_atom(false, b"_NET_CLIENT_LIST")?
                 .reply()?
