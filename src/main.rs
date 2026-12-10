@@ -1946,8 +1946,8 @@ impl Render for Viewer {
 static HEAP: heap::Capped = heap::Capped;
 
 fn main() {
-    // PDFの補助プロセスとして起動された場合は、GPUIを初期化せずにその処理だけを行う。
-    if let Some(code) = pdf::helper_main() {
+    // 補助プロセスとして起動された場合は、GPUIを初期化せずにその処理だけを行う。
+    if let Some(code) = nagame_codec::helper_main() {
         std::process::exit(code);
     }
     memory::tune_allocator();

@@ -79,7 +79,7 @@ fn full_page(path: &Path, page: u32, turns: u8, limit: u64) -> Result<Arc<Render
         crate::pdf::Class::Open,
         || false,
     )
-    .map_err(crate::pdf::Failure::message)?;
+    .map_err(crate::pdf::message)?;
     let pixels = match turns % 4 {
         1 => image::imageops::rotate90(&rendered.pixels),
         2 => image::imageops::rotate180(&rendered.pixels),

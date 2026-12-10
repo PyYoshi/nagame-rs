@@ -1,10 +1,8 @@
 //! 補助プロセスの処理。PDFiumを読み込み、本体から受け取った記述子のPDFを開いて、
 //! ページをmemfdへBGRAで描く。PDFiumを呼ぶのはこのプロセスの1本のスレッドだけ。
 
-use super::{
-    BASE_DPI, Failure, HELPER_FD, HELPER_LIMIT, Identity, LIBRARY_ENV, MAX_SIDE, Mode, Request,
-    Response, ipc,
-};
+use super::{BASE_DPI, Failure, LIBRARY_ENV, MAX_SIDE, Mode, Request, Response};
+use nagame_helper::{Connection, Ended, Identity, sandbox};
 use pdfium_render::prelude::*;
 use std::{
     collections::VecDeque,
@@ -24,43 +22,12 @@ const MIN_SCALE: f32 = 0.5;
 /// 寸法を読めないページの仮の論理寸法（US Letter）。
 const PLACEHOLDER: [f32; 2] = [612., 792.];
 
-/// 補助プロセスの本体。本体がソケットを閉じたら終了する。
-pub fn run() -> i32 {
-    // 本体が先に終了しても残らないようにする。
-    // SAFETY: prctlは呼び出したプロセス自身の属性だけを変える。
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-    }
-    let Some(fd) = std::env::var(HELPER_FD)
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-    else {
-        return 2;
-    };
-    // SAFETY: 本体がexec前に複製した、このプロセスだけが持つ記述子。
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: 自分の記述子にCLOEXECを付けるだけ。
-    unsafe {
-        libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    if let Some(limit) = std::env::var(HELPER_LIMIT)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        let limit = libc::rlimit {
-            rlim_cur: limit,
-            rlim_max: limit,
-        };
-        // SAFETY: 自分のプロセスのデータ領域の上限を設定する。
-        unsafe {
-            libc::setrlimit(libc::RLIMIT_DATA, &limit);
-        }
-    }
+/// PDFiumとフォントを読み込み、権限を絞る。PDFiumと、読み取りを許したディレクトリー（フォント）、
+/// 掛けた制限を返す。補助プロセスの本体と、テスト用の役割が同じ準備を通る。
+/// PDFiumを読み込めなければNone。
+pub(super) fn prepare() -> Option<(&'static Pdfium, Vec<PathBuf>, sandbox::Report)> {
     let library = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let Some((pdfium, fonts)) = library.as_deref().and_then(load) else {
-        let _ = reply(&socket, &Response::Failed(Failure::Library), None);
-        return 1;
-    };
+    let (pdfium, fonts) = library.as_deref().and_then(load)?;
     // 以後はフォントのディレクトリーを読むだけ。PDFは記述子で受け取る。
     // シンボリックリンクのディレクトリーは、Landlockが実体で判定するため実体も許す。
     let mut fonts = fonts;
@@ -72,22 +39,31 @@ pub fn run() -> i32 {
     fonts.sort();
     fonts.dedup();
     let readable: Vec<&Path> = fonts.iter().map(PathBuf::as_path).collect();
-    let restricted = super::sandbox::restrict(&readable);
+    let restricted = sandbox::restrict(&readable);
     if std::env::var_os("NAGAME_PROFILE").is_some() {
         eprintln!("pdf helper restricted: {restricted:?}");
     }
-    #[cfg(not(test))]
-    let _ = restricted;
-    if reply(&socket, &Response::Ready, None).is_err() {
+    Some((pdfium, fonts, restricted))
+}
+
+/// 補助プロセスの本体。本体がソケットを閉じたら終了する。
+pub fn run() -> i32 {
+    let Some(connection) = Connection::accept() else {
+        return 2;
+    };
+    let Some((pdfium, _, _)) = prepare() else {
+        let _ = connection.reply(&Response::Failed(Failure::Library), &[]);
+        return 1;
+    };
+    if connection.reply(&Response::Ready, &[]).is_err() {
         return 1;
     }
     let mut documents: VecDeque<(Identity, PdfDocument<'static>)> = VecDeque::new();
     loop {
-        let Ok((payload, fds)) = ipc::recv(&socket, None) else {
-            return 0;
-        };
-        let Ok(request) = serde_json::from_slice::<Request>(&payload) else {
-            return 1;
+        let (request, fds) = match connection.recv::<Request>() {
+            Ok(received) => received,
+            Err(Ended::Closed) => return 0,
+            Err(Ended::Invalid) => return 1,
         };
         let file = fds.into_iter().next().map(File::from);
         let (response, memory) = match request {
@@ -108,29 +84,15 @@ pub fn run() -> i32 {
             }
             Request::Trim => {
                 documents.clear();
-                crate::memory::release_free_memory();
+                nagame_helper::release_free_memory();
                 (Response::Trimmed, None)
             }
-            #[cfg(test)]
-            Request::Hang => {
-                std::thread::sleep(std::time::Duration::from_secs(600));
-                (Response::Trimmed, None)
-            }
-            #[cfg(test)]
-            Request::Abort => std::process::abort(),
-            #[cfg(test)]
-            Request::Probe => (Response::Probe(super::sandbox::probe(restricted)), None),
         };
-        if reply(&socket, &response, memory.as_ref()).is_err() {
+        let fds: Vec<&OwnedFd> = memory.iter().collect();
+        if connection.reply(&response, &fds).is_err() {
             return 0;
         }
     }
-}
-
-fn reply(socket: &OwnedFd, response: &Response, memory: Option<&OwnedFd>) -> std::io::Result<()> {
-    let payload = serde_json::to_vec(response).expect("responses serialize");
-    let fds: Vec<_> = memory.iter().map(|fd| fd.as_raw_fd()).collect();
-    ipc::send(socket, &payload, &fds)
 }
 
 /// PDFiumを読み込む。フォントの探索先は既定の代わりに使われるため、既定の4つに

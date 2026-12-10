@@ -143,7 +143,7 @@ PDFiumはLinuxでfontconfigを使わず、フォントのディレクトリー�
 - fontconfigを使えない場合の探索先は、既定の4つに `$XDG_DATA_HOME/fonts`（未設定なら `~/.local/share/fonts`）と `~/.fonts` を加え、存在するものだけを明示する。AppImageでもホストのフォントを使う。
 - 初版はフォントを同梱しない。READMEに日本語フォント（Noto CJK等）が必要なことを書く。同梱する場合は、その版とライセンスも記録する。
 - 段階1の確認（2026-11-07、開発機にNoto Sans JP・Noto Serif CJK JP・M PLUS 1pを導入済み）では、PDFium既定の探索で非埋め込みのMS-Mincho・MS-Gothic（Adobe-Japan1、UniJIS-UCS2-H）を描くと、明朝の指定にも細いゴシック体が選ばれた。
-- 段階2で、fontconfigで選ぶ `FPDF_SYSFONTINFO` を自前で実装した（`src/pdf/fonts.rs`）。`pdfium-render` の `PdfiumCustomFontProvider` は、UTF-8でない書体名（Shift_JISの「ＭＳ 明朝」等）を扱えず、セリフ体の判定のビット演算に誤りがあり、TTCの書体も選べないため使わない。書体名と文字セットから言語（ja・zh-cn・zh-tw・ko等）と明朝系／ゴシック系・太さを推定し、fontconfigの優先順位でその言語に対応するスケーラブルなフォントを選ぶ。TTCはWindowsのGDIのGetFontDataと同じ規約（表0は書体の位置からファイルの終わりまで、`ttcf` 表はTTC全体。短い領域にも先頭を書く）で渡し、PDFiumが長さの差から書体の番号を求める。ファイルの中身はパスごとに共有し、問い合わせの結果は記憶する。記号の文字セットとよく使われる記号フォント（Wingdings等）はPDFium内蔵のフォントを使う。書体名による明朝系／ゴシック系の推定は日中韓の書体だけに使い、欧文はPDFのフラグに従う。権限を絞った後に開けない候補（フォントのディレクトリー外を指すシンボリックリンク等）は選ばない。fontconfigにフォントが1つもなければ導入しない。fontconfig（GPUIが実行時に読み込む `libfontconfig.so.1`）を使えない場合は、PDFium既定の探索に戻る。
+- 段階2で、fontconfigで選ぶ `FPDF_SYSFONTINFO` を自前で実装した（`crates/codec/src/pdf/fonts.rs`）。`pdfium-render` の `PdfiumCustomFontProvider` は、UTF-8でない書体名（Shift_JISの「ＭＳ 明朝」等）を扱えず、セリフ体の判定のビット演算に誤りがあり、TTCの書体も選べないため使わない。書体名と文字セットから言語（ja・zh-cn・zh-tw・ko等）と明朝系／ゴシック系・太さを推定し、fontconfigの優先順位でその言語に対応するスケーラブルなフォントを選ぶ。TTCはWindowsのGDIのGetFontDataと同じ規約（表0は書体の位置からファイルの終わりまで、`ttcf` 表はTTC全体。短い領域にも先頭を書く）で渡し、PDFiumが長さの差から書体の番号を求める。ファイルの中身はパスごとに共有し、問い合わせの結果は記憶する。記号の文字セットとよく使われる記号フォント（Wingdings等）はPDFium内蔵のフォントを使う。書体名による明朝系／ゴシック系の推定は日中韓の書体だけに使い、欧文はPDFのフラグに従う。権限を絞った後に開けない候補（フォントのディレクトリー外を指すシンボリックリンク等）は選ばない。fontconfigにフォントが1つもなければ導入しない。fontconfig（GPUIが実行時に読み込む `libfontconfig.so.1`）を使えない場合は、PDFium既定の探索に戻る。
 - 可変フォントについて：PDFiumは名前付きインスタンスを選べず、既定のインスタンスで描く（Fedoraの `NotoSerifCJK-VF.ttc` はExtraLight、`NotoSansCJK-VF.ttc` はThin）。そこで、先頭の候補が可変フォントなら、同じデザインの静的なフォント（例：Noto Sans CJK JPに対するNoto Sans JP）を優先する。別のデザインには替えない（字形が変わるため。実際にDroid Sans Fallbackへ替えると中国語寄りの字形になった）。
 - 段階2の確認（同じ開発機）：明朝の指定はNoto Serif CJK JP（可変フォントの既定、細め）の明朝体、ゴシックの指定はNoto Sans JP Regularで描かれた。欧文のHelveticaはfontconfigの別名設定によりNimbus Sansになった。選んだフォントは `NAGAME_PROFILE=1` で補助プロセスの標準エラーへ出る。
 
@@ -153,7 +153,7 @@ PDFは攻撃面が広い。PDFiumのメモリー安全性の脆弱性は継続�
 
 - V8・XFAなしのビルドを使い、明示した絶対パスだけからロードする。
 - 初版から補助プロセスで描く（[補助プロセスと中断](#補助プロセスと中断)）。PDFiumの異常終了とハングが本体へ及ばず、停止させれば内部のメモリーも確実に回収できる。C/C++のlibheifはプロセス内のまま。
-- 補助プロセスはPDFiumとフォントの準備の後に権限を絞る（`src/pdf/sandbox.rs`）。Landlockでファイルの読み取りをフォントのディレクトリーだけにし、書き込み・実行・作成、TCPの接続・待ち受け、同じ制限の外へのシグナルと抽象Unixソケットを禁止する。seccompでプロセスの生成・プログラムの実行・pidfd等による他のプロセスの操作（本体の記述子の取り出しを含む）・新しいソケット・名前空間やカーネル管理系の呼び出しをEPERMで拒否する（スレッドの作成は許す）。Landlockの許可にはシンボリックリンクの実体のディレクトリーも含め、規則を1つも登録できなければ制限を掛けない（フォントを読めなくしない）。どちらもカーネルの対応に依存し、使えない環境では制限なしで続ける。開発機（Linux 7.2）ではLandlockのABI 10とseccompが有効だった。外部のクレートは使わず、カーネルのUAPIの定義を自前で持つ。
+- 補助プロセスはPDFiumとフォントの準備の後に権限を絞る（`crates/helper/src/sandbox.rs`）。Landlockでファイルの読み取りをフォントのディレクトリーだけにし、書き込み・実行・作成、TCPの接続・待ち受け、同じ制限の外へのシグナルと抽象Unixソケットを禁止する。seccompでプロセスの生成・プログラムの実行・pidfd等による他のプロセスの操作（本体の記述子の取り出しを含む）・新しいソケット・名前空間やカーネル管理系の呼び出しをEPERMで拒否する（スレッドの作成は許す）。Landlockの許可にはシンボリックリンクの実体のディレクトリーも含め、規則を1つも登録できなければ制限を掛けない（フォントを読めなくしない）。どちらもカーネルの対応に依存し、使えない環境では制限なしで続ける。開発機（Linux 7.2）ではLandlockのABI 10とseccompが有効だった。外部のクレートは使わず、カーネルのUAPIの定義を自前で持つ。
 
 ### 配布と開発環境
 
@@ -166,7 +166,7 @@ PDFium本体・配布物の`LICENSE`だけでなく、`licenses/`の第三者ラ
 開発環境:
 
 - `just pdfium`（[tools/fetch_pdfium.py](../tools/fetch_pdfium.py)）が [pdfium.json](../packaging/linux/pdfium.json) の版を取得してSHA256を照合し、`target/pdfium/` へ展開する。`cargo run`・`cargo test` には [.cargo/config.toml](../.cargo/config.toml) の `[env]` が `NAGAME_PDFIUM_LIBRARY` を渡す。
-- `cargo test --locked` の前提が増えるため、AGENTS.mdと開発文書へ手順を書く。
+- `cargo test --locked --workspace` の前提が増えるため、AGENTS.mdと開発文書へ手順を書く。
 - PDFiumがない場合のPDFのテストは、スキップで成功に見せず失敗させる。
 
 ### テスト

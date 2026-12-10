@@ -145,7 +145,7 @@ impl Album {
 
     /// PDFのページ列。ページ数と寸法は補助プロセスで一度に取得する。
     fn open_document(path: &Path) -> Result<Self, String> {
-        let pages = crate::pdf::open(path).map_err(crate::pdf::Failure::message)?;
+        let pages = crate::pdf::open(path).map_err(crate::pdf::message)?;
         Ok(Self {
             directory: path.to_path_buf(),
             entries: pages

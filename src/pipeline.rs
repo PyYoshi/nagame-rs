@@ -101,8 +101,8 @@ fn render_page(
 ) -> Result<Arc<Loaded>, String> {
     let page = entry.page.ok_or(tr!("pdf-page-error"))?;
     let pressure = memory::under_pressure();
-    let rendered = pdf::render(&entry.path, page.index, mode, class, cancelled)
-        .map_err(pdf::Failure::message)?;
+    let rendered =
+        pdf::render(&entry.path, page.index, mode, class, cancelled).map_err(pdf::message)?;
     let (width, height) = rendered.pixels.dimensions();
     let mut loaded = Loaded::from_decoded(decoder::Decoded {
         frames: vec![image::Frame::new(rendered.pixels)],
@@ -1053,10 +1053,6 @@ mod pdf_tests {
 
     #[test]
     fn pdf_pages_load_at_the_base_resolution_cache_and_align_spread_scales() {
-        // 先読みはPDFの先読みの種類を使い、他のテストの先読みと置き換え合うため順番に動かす。
-        let _serial = pdf::CLASS_TESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let root = std::env::temp_dir().join(format!("nagame-pdf-pipeline-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("book.pdf");

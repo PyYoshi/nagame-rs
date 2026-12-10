@@ -571,7 +571,7 @@ mod tests {
                 include_str!("icon.rs"),
                 include_str!("menu_ui.rs"),
                 include_str!("model.rs"),
-                include_str!("pdf/mod.rs"),
+                include_str!("pdf.rs"),
                 include_str!("pipeline.rs"),
                 include_str!("resample.rs"),
                 include_str!("settings.rs"),

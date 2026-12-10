@@ -13,7 +13,7 @@ cargo build --locked
 cargo run --locked --release -- /path/to/images
 ```
 
-PDFの表示とテストには、固定版のPDFiumが必要。`just pdfium`（`python3 tools/fetch_pdfium.py`）が [pdfium.json](../packaging/linux/pdfium.json) の版を取得し、SHA256を照合して `target/pdfium/` へ展開する。`gh` があれば出所の証明（attestation）も検証する。版を更新するときは `--require-attestation` で証明の検証を必須にする。`cargo run` と `cargo test` には [.cargo/config.toml](../.cargo/config.toml) が `NAGAME_PDFIUM_LIBRARY` を設定する。`./target/debug/nagame` を直接起動してPDFを開く場合は、同じ環境変数に `target/pdfium/chromium-8193/lib/libpdfium.so` の絶対パスを渡す。PDFiumは補助プロセス（`nagame --pdf-helper`）だけがロードする。設計は [PDF対応](pdf-support.md) を参照。
+PDFの表示とテストには、固定版のPDFiumが必要。`just pdfium`（`python3 tools/fetch_pdfium.py`）が [pdfium.json](../packaging/linux/pdfium.json) の版を取得し、SHA256を照合して `target/pdfium/` へ展開する。`gh` があれば出所の証明（attestation）も検証する。版を更新するときは `--require-attestation` で証明の検証を必須にする。`cargo run` と `cargo test` には [.cargo/config.toml](../.cargo/config.toml) が `NAGAME_PDFIUM_LIBRARY` を設定する。`./target/debug/nagame` を直接起動してPDFを開く場合は、同じ環境変数に `target/pdfium/chromium-8193/lib/libpdfium.so` の絶対パスを渡す。PDFiumは補助プロセス（`nagame --helper pdf`）だけがロードする。設計は [PDF対応](pdf-support.md) を参照。
 
 ## 開発ツールと秘密情報の検査
 
@@ -127,12 +127,15 @@ GPUIの `use gpui::*` はテスト用マクロも導入する。通常の `#[tes
 
 ```sh
 cargo fmt --all --check
-cargo test --locked
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo check --locked -p nagame-helper -p nagame-codec --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo build --locked
 ```
 
-`cargo test` のPDFのテストは、合成PDFを補助プロセスで実際に描く。先に `just pdfium` を実行する。PDFiumがない場合はスキップせず失敗する。テストでは、テストバイナリーの `pdf::tests::helper_process` を補助プロセスとして起動し直す。テストは仲介スレッドを共有するため、先読み・表示解像度の種類を使うテストは `pdf::CLASS_TESTS` で順番に動かす（同じ種類の要求は最新の1件に置き換わる）。時間切れのテストは制限時間をテスト用の3秒にして確かめる。
+`cargo test` と `cargo clippy` は、ワークスペースの全クレート（本体・`nagame-codec`・`nagame-helper`）を対象にするため `--workspace` を付ける。付けないと本体だけが対象になり、補助プロセスとPDFのテストが検査から外れる。ワークスペース全体のビルドでは、依存のfeatureがGPUIなどと統合される。`cargo check -p nagame-helper -p nagame-codec` は補助プロセスのクレートを単独で検査し、必要なfeatureの宣言漏れを見つける。
+
+`cargo test` のPDFのテストは、合成PDFを補助プロセスで実際に描く。先に `just pdfium` を実行する。PDFiumがない場合はスキップせず失敗する。補助プロセスを通るテストは、テストバイナリー自身の `helper_process`（本体と `nagame-codec` は `pdf::tests::helper_process`、`nagame-helper` は `tests::helper_process`）を補助プロセスとして起動し直す。起動のしかたは値としてクライアントへ渡すので、`nagame-codec` と `nagame-helper` のテストはテストごとに別の補助プロセスを持ち、順番に動かす必要はない。異常終了・時間切れ・待つ人がいない処理の中断・優先順位と置き換え・権限の制限は、`nagame-helper` のテスト用の役割で確かめる。時間切れのテストは制限時間をテスト用の3秒にする。PDFの役割の制限は、`nagame-codec` のテスト用の役割（`pdf-probe`）が製品と同じ準備（`pdf::helper::prepare`）を通った後に、補助プロセスの中から確かめる（制限を確かめる `sandbox::probe` は `nagame-helper` の `probe` featureで、テストだけが有効にする）。準備完了の時点でスレッドが1本で、そのスレッドに制限が掛かっていることは、製品の実行ファイルを `--helper pdf` で起動する本体の結合テスト（`tests/pdf_helper.rs`）で確かめる（単体テストの補助プロセスはlibtestのスレッドで動くため）。
 
 テストは各モジュール内の `#[cfg(test)] mod tests` にある。実装上の理由と確認対象を対応させ、既存の回帰テストを維持する。
 
@@ -143,7 +146,9 @@ cargo build --locked
 | `compare` | 接尾辞・ディレクトリー名による相方の検出（区切り・大文字小文字・拡張子と語の優先順・4段の上限・接尾辞の優先）、指定したパスの役割（名前で決まる役割を先に埋め、残りを指定の順）と入れ替え、起動引数の振り分け、組の読み込み（BGRA・差分画素数・寸法違い・予算の境界・中止・読めないファイル・PDFの拒否）、表示方法の巡回と調整値の範囲・引き継ぎ、比較バーのスライダーの位置と値（端で止まる・幅0・表示方法ごとの範囲）、スワイプの境界をつかむ範囲、並べる表示のペイン、しきい値と差分・枠の減少、差分マップの作り直しの待ち・古い結果の破棄・退役、置き換えた要求の中止と最新の要求だけの送り直し、対応形式のファイルの一覧 |
 | `menu_ui` | メニューに出すキーの選択（「次（Space）」より「次の画像」、既定の並び、利用者が変えたキー、修飾キーの少なさ）、キーの表示（修飾キー・矢印などの記号）、メニュー見出しと開く位置 |
 | `model` | 数値順、空一覧、選択の維持、フォルダ探索、倍率とパン、PDFのページ列（文書順・並べ替えない）、見開きの先読み、PDFを入れ物とする探索（開けないPDFを飛ばす・隣接移動ではエラー）、PDFだけのフォルダ、対応拡張子とdesktopファイルの `MimeType` の照合 |
-| `pdf` | fontconfigへの問い合わせ（Shift_JISの書体名・言語・明朝／ゴシック・太さ）、可変フォントと静的フォントの選択、TTCの書体と表、補助プロセスの制限（読み取り・プロセス生成・ソケットの拒否）、JPEGのスキャンの解像度、回転とCropBoxを反映した寸法、BGRA・白背景・`/Rotate`、画像主体の判定（不可視テキストを除く）と基準解像度、上限での縮小、指定倍率、暗号化・破損・0ページ・範囲外のページ、PDFiumを読み込めない補助プロセス、異常終了からの再起動と再試行の上限、制限時間と時間切れの記録・F5での消去、待つ人がいない長い描画の中断、メモリー上限、待つのをやめた要求、要求の優先順位と置き換え、フォームXObjectで包んだスキャン |
+| `pdf`（`nagame-codec`） | fontconfigへの問い合わせ（Shift_JISの書体名・言語・明朝／ゴシック・太さ）、可変フォントと静的フォントの選択、TTCの書体と表、JPEGのスキャンの解像度、回転とCropBoxを反映した寸法、BGRA・白背景・`/Rotate`、画像主体の判定（不可視テキストを除く）と基準解像度、上限での縮小、指定倍率、暗号化・破損・0ページ・範囲外のページ、PDFiumが見つからない（補助プロセスを起動しない）・読み込めない補助プロセス、PDFの役割の制限（フォント以外の読み取り・プロセス生成・ソケット・pidfdの拒否）とメモリー上限、待つのをやめた要求、フォームXObjectで包んだスキャン |
+| `nagame-helper` | テスト用の役割の補助プロセスで、制限（許したディレクトリー外の読み取り・プロセス生成・ソケット・pidfdの拒否）、異常終了からの再起動と再試行の上限、ページ（対象の番号）ごとの失敗の記録、制限時間と時間切れの記録・消去、待つ人がいない長い処理の中断、会話の途中の異常終了（送り直さない）、メモリー上限、起動できない補助プロセス、要求の優先順位と置き換え |
+| 結合テスト（`tests/pdf_helper.rs`） | 製品の実行ファイルのPDFの補助プロセスが、準備完了の時点でスレッド1本で、そのスレッドにNo New Privsとseccompのフィルターが掛かっていること |
 | `decoder` | BGRAと回転、JPE、拡張子と中身が違うファイル（WebP・PNG・GIF、別の拡張子のAVIF/HEIC）とftypのブランドの判定、破損ファイル、GIFの時間・回転・遅延0の保持・1フレームの上限・先頭フレームのみ・中止、実AVIF/HEIC、ICNS（PNG・JPEG 2000・旧形式の要素、回転、上限、別の拡張子、画像のないファイルと壊れた画像）、ICO（RGBのPNG、32bitのBMPのアルファ、24bitのBMPのマスク）、JPEG XL（可逆・アルファ・非可逆・向きと回転・先頭フレーム・16bitのグレースケール、別の拡張子、途中で切れたファイル、展開の上限、参照フレームを残すファイルの確保量の上限、1 MiB以上のバッファーを確保する画像が展開上限ちょうどで読めること、デコーダーのパニックと並列実行のスレッドの扱い） |
 | `heap` | 上限を超える新しい大きな確保の失敗、小さい確保・境界の小さい確保・伸ばす確保の通過、解放と伸縮の計算、数える対象のスレッド、入れ子、巻き戻しでの復帰 |
 | `icon` | ICNSの選び方（最も大きい画像、同じ大きさでの優先順、中身から読む寸法、壊れた要素の長さ）、旧形式の展開（繰り返しと並び、終わりを越える分、途中で終わる入力、マスクの有無、非圧縮、128ピクセルの先頭の0、ARGB）、ICOの選び方（imageクレートと同じ要素、読むバイト数）とBMPのアルファを使う条件、幅・高さが0や上限超のPNGを選ばないこと、JPEG 2000で受け付ける構成（ボックスの辿り方、タイルの数、間引き、成分の数、原点、主ヘッダーとタイルパートのヘッダーにあるプリシンクト・コードブロックの大きさ・量子化の段階幅の数・受け付けないマーカー、書かれた長さとデコーダーが読む量の違い、パレットと成分の対応） |

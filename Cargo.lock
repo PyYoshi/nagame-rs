@@ -3624,13 +3624,34 @@ dependencies = [
  "jxl",
  "libc",
  "libheif-rs",
- "pdfium-render",
+ "nagame-codec",
  "rust-embed",
  "serde",
  "serde_json",
  "wayland-client",
  "x11rb",
+]
+
+[[package]]
+name = "nagame-codec"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libc",
+ "nagame-helper",
+ "pdfium-render",
+ "serde",
+ "serde_json",
  "yeslogic-fontconfig-sys",
+]
+
+[[package]]
+name = "nagame-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -144,8 +144,9 @@ GPUIの間接依存 `xattr 0.2.3` は新しいlibcと互換性がなかったた
 
 ```sh
 cargo fmt --all --check
-cargo test --locked
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo check --locked -p nagame-helper -p nagame-codec --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
 ## 開発

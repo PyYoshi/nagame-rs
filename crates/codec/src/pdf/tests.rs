@@ -1,12 +1,135 @@
 use super::synthetic::{Item, Page, pdf};
 use super::*;
+use nagame_helper::{Connection, Ended, sandbox};
+
+/// テスト用の補助プロセスとして起動されたことを示す環境変数（値は役割の名前）。
+const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
+/// 制限を確かめるテスト用の役割の名前。
+const PROBE_ROLE: &str = "pdf-probe";
+/// 補助プロセスのメモリー上限。
+const LIMIT: u64 = 2 << 30;
 
 /// 補助プロセスとして起動されたときだけ処理を行う。通常のテスト実行では何もしない。
 #[test]
 fn helper_process() {
-    if std::env::var_os("NAGAME_TEST_PDF_HELPER").is_some() {
-        std::process::exit(helper::run());
+    if let Some(role) = std::env::var_os(ROLE_ENV) {
+        std::process::exit(if role == PROBE_ROLE {
+            probe_role()
+        } else {
+            crate::run_helper(&role)
+        });
     }
+}
+
+/// 制限を確かめるテスト用の役割の要求と応答。準備はPDFの役割と同じ関数（`helper::prepare`）を通る。
+#[derive(Debug, Serialize, Deserialize)]
+enum ProbeRequest {
+    Probe,
+    Trim,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ProbeResponse {
+    Ready,
+    Failed,
+    Probe {
+        probe: sandbox::Probe,
+        /// 読み取りを許したディレクトリーにフォントのファイルがあった（probe.read_allowedで確かめた）。
+        font: bool,
+        /// RLIMIT_DATAのソフトリミットとハードリミット。
+        data_limit: [u64; 2],
+    },
+    Trimmed,
+}
+
+struct ProbeRole;
+impl Protocol for ProbeRole {
+    type Request = ProbeRequest;
+    type Response = ProbeResponse;
+    fn ready(response: &ProbeResponse) -> bool {
+        matches!(response, ProbeResponse::Ready)
+    }
+    fn trim() -> ProbeRequest {
+        ProbeRequest::Trim
+    }
+    fn trimmed(response: &ProbeResponse) -> bool {
+        matches!(response, ProbeResponse::Trimmed)
+    }
+}
+
+fn probe_role() -> i32 {
+    let Some(connection) = Connection::accept() else {
+        return 2;
+    };
+    let Some((_, readable, report)) = helper::prepare() else {
+        let _ = connection.reply(&ProbeResponse::Failed, &[]);
+        return 1;
+    };
+    if connection.reply(&ProbeResponse::Ready, &[]).is_err() {
+        return 1;
+    }
+    loop {
+        let response = match connection.recv::<ProbeRequest>() {
+            Ok((ProbeRequest::Probe, _)) => {
+                let font = readable.iter().find_map(|directory| file_in(directory, 3));
+                let probe = sandbox::probe(report, font.as_deref().unwrap_or(Path::new("")));
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: getrlimitはlimitへ書くだけ。
+                unsafe {
+                    libc::getrlimit(libc::RLIMIT_DATA, &mut limit);
+                }
+                ProbeResponse::Probe {
+                    probe,
+                    font: font.is_some(),
+                    data_limit: [limit.rlim_cur, limit.rlim_max],
+                }
+            }
+            Ok((ProbeRequest::Trim, _)) => ProbeResponse::Trimmed,
+            Err(Ended::Closed) => return 0,
+            Err(Ended::Invalid) => return 1,
+        };
+        if connection.reply(&response, &[]).is_err() {
+            return 0;
+        }
+    }
+}
+
+/// directoryの下（depth段まで）の最初の通常のファイル。
+fn file_in(directory: &Path, depth: u8) -> Option<PathBuf> {
+    let entries: Vec<_> = std::fs::read_dir(directory).ok()?.flatten().collect();
+    if let Some(file) = entries
+        .iter()
+        .find(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+    {
+        return Some(file.path());
+    }
+    if depth == 0 {
+        return None;
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .find_map(|entry| file_in(&entry.path(), depth - 1))
+}
+
+/// テストバイナリーの `pdf::tests::helper_process` を補助プロセスとして動かす。
+fn launch() -> Launch {
+    Launch::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "pdf::tests::helper_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ROLE_ENV, ROLE)
+}
+
+/// テストごとに別の補助プロセスを使う。
+fn client() -> Client {
+    Client::new(launch(), LIMIT)
 }
 
 fn write(name: &str, bytes: &[u8]) -> PathBuf {
@@ -17,9 +140,8 @@ fn write(name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// テストは並行して動くため、種類ごとの置き換えが起きない開く要求の順番で描く。
-fn draw(path: &Path, page: u32, mode: Mode) -> Result<Rendered, Failure> {
-    render(path, page, mode, Class::Open, || false)
+fn draw(client: &Client, path: &Path, page: u32, mode: Mode) -> Result<Rendered, Failure> {
+    client.render(path, page, mode, Class::Open, || false)
 }
 
 fn pixel(rendered: &Rendered, x: u32, y: u32) -> [u8; 4] {
@@ -34,6 +156,7 @@ const WHITE_BGRA: [u8; 4] = [255, 255, 255, 255];
 
 #[test]
 fn page_sizes_reflect_rotation_and_crop_box() {
+    let client = client();
     let path = write(
         "sizes.pdf",
         &pdf(
@@ -57,13 +180,14 @@ fn page_sizes_reflect_rotation_and_crop_box() {
         ),
     );
     assert_eq!(
-        open(&path).unwrap(),
+        client.open(&path).unwrap(),
         vec![[200., 100.], [100., 200.], [150., 200.]]
     );
 }
 
 #[test]
 fn renders_bgra_on_white_with_page_rotation() {
+    let client = client();
     let half = Item::Rect {
         rgb: RED,
         rect: [0., 0., 50., 50.],
@@ -88,6 +212,7 @@ fn renders_bgra_on_white_with_page_rotation() {
         ),
     );
     let flat = draw(
+        &client,
         &path,
         0,
         Mode::Size {
@@ -102,6 +227,7 @@ fn renders_bgra_on_white_with_page_rotation() {
     assert!(flat.vector);
     // 時計回りに90°回すと、ページの左側が上になる。
     let rotated = draw(
+        &client,
         &path,
         1,
         Mode::Size {
@@ -116,6 +242,7 @@ fn renders_bgra_on_white_with_page_rotation() {
 
 #[test]
 fn image_pages_use_the_embedded_resolution_and_text_pages_use_the_base_dpi() {
+    let client = client();
     // 144×192 pt（2×2.67インチ）に600×800画素の画像を敷く。300 DPIのスキャンに相当する。
     let scan = Item::Image {
         pixels: [600, 800],
@@ -157,27 +284,28 @@ fn image_pages_use_the_embedded_resolution_and_text_pages_use_the_base_dpi() {
     );
     let limit = Mode::Base { limit: 1 << 30 };
     // OCRの不可視テキストだけを重ねたページは画像主体。
-    let scanned = draw(&path, 0, limit).unwrap();
+    let scanned = draw(&client, &path, 0, limit).unwrap();
     assert_eq!(scanned.pixels.dimensions(), (600, 800));
     assert!(!scanned.vector && !scanned.limited);
     assert_eq!(pixel(&scanned, 100, 400), RED_BGRA);
     assert_eq!(pixel(&scanned, 500, 400), [255, 0, 0, 255]);
     // 見える文字を重ねたページは文字・図形を含むページで、画像の解像度も反映する。
-    let annotated = draw(&path, 1, limit).unwrap();
+    let annotated = draw(&client, &path, 1, limit).unwrap();
     assert!(annotated.vector);
     assert_eq!(annotated.pixels.dimensions(), (600, 800));
     // 図形だけのページは150 DPI。
-    let vector = draw(&path, 2, limit).unwrap();
+    let vector = draw(&client, &path, 2, limit).unwrap();
     assert!(vector.vector);
     assert_eq!(vector.pixels.dimensions(), (150, 300));
     // 上限を超えるなら縮め、縮めたことを返す。
-    let small = draw(&path, 0, Mode::Base { limit: 100_000 }).unwrap();
+    let small = draw(&client, &path, 0, Mode::Base { limit: 100_000 }).unwrap();
     assert!(small.limited);
     let (width, height) = small.pixels.dimensions();
     assert!(u64::from(width) * u64::from(height) * 4 <= 100_000);
     assert!((width as f32 / height as f32 - 0.75).abs() < 0.02);
     // 見開きで倍率を揃えるときは指定の倍率で描く。
     let scaled = draw(
+        &client,
         &path,
         2,
         Mode::Scale {
@@ -191,6 +319,7 @@ fn image_pages_use_the_embedded_resolution_and_text_pages_use_the_base_dpi() {
 
 #[test]
 fn scans_wrapped_in_form_xobjects_are_image_pages() {
+    let client = client();
     let path = write(
         "form.pdf",
         &pdf(
@@ -206,7 +335,7 @@ fn scans_wrapped_in_form_xobjects_are_image_pages() {
             false,
         ),
     );
-    let page = draw(&path, 0, Mode::Base { limit: 1 << 30 }).unwrap();
+    let page = draw(&client, &path, 0, Mode::Base { limit: 1 << 30 }).unwrap();
     assert!(!page.vector);
     assert_eq!(page.pixels.dimensions(), (600, 800));
     assert_eq!(pixel(&page, 300, 400), RED_BGRA);
@@ -214,202 +343,107 @@ fn scans_wrapped_in_form_xobjects_are_image_pages() {
 
 #[test]
 fn unreadable_documents_report_the_reason() {
+    let client = client();
     let page = Page {
         size: [100., 100.],
         ..Page::default()
     };
     let encrypted = write("encrypted.pdf", &pdf(std::slice::from_ref(&page), true));
-    assert_eq!(open(&encrypted), Err(Failure::Encrypted));
+    assert_eq!(client.open(&encrypted), Err(Failure::Encrypted));
     let corrupt = write("corrupt.pdf", b"%PDF-1.7\nnot a document");
-    assert_eq!(open(&corrupt), Err(Failure::Corrupt));
+    assert_eq!(client.open(&corrupt), Err(Failure::Corrupt));
     let empty = write("empty.pdf", &pdf(&[], false));
     assert!(matches!(
-        open(&empty),
+        client.open(&empty),
         Err(Failure::Empty | Failure::Corrupt)
     ));
     let valid = write("valid.pdf", &pdf(&[page], false));
     assert_eq!(
-        draw(&valid, 5, Mode::Base { limit: 1 << 30 }).err(),
+        draw(&client, &valid, 5, Mode::Base { limit: 1 << 30 }).err(),
         Some(Failure::Page)
     );
-    assert_eq!(open(Path::new("/nonexistent/nagame.pdf")), Err(Failure::Io));
-}
-
-#[test]
-fn crashes_restart_the_helper_and_stop_retrying_the_same_document() {
-    let page = Page {
-        size: [100., 100.],
-        ..Page::default()
-    };
-    let crashing = write("crashing.pdf", &pdf(std::slice::from_ref(&page), false));
-    for _ in 0..CRASH_LIMIT {
-        assert!(matches!(
-            call(&crashing, Request::Abort, Class::Open, || false),
-            Err(Failure::Crashed)
-        ));
-    }
-    // 同じ文書で上限まで異常終了したら、開く要求も補助プロセスへ送らない。
-    assert_eq!(open(&crashing), Err(Failure::Crashed));
-    // 別の文書は起動し直した補助プロセスで開ける。
-    let other = write("after-crash.pdf", &pdf(&[page], false));
-    assert_eq!(open(&other).unwrap(), vec![[100., 100.]]);
-}
-
-#[test]
-fn hung_requests_time_out_and_the_helper_restarts() {
-    let page = Page {
-        size: [100., 100.],
-        ..Page::default()
-    };
-    let path = write("hang.pdf", &pdf(&[page], false));
-    let start = Instant::now();
-    assert!(matches!(
-        call(&path, Request::Hang, Class::Open, || false),
-        Err(Failure::Timeout)
-    ));
-    assert!(start.elapsed() < REQUEST_TIMEOUT * 3);
-    assert_eq!(open(&path).unwrap(), vec![[100., 100.]]);
+    assert_eq!(
+        client.open(Path::new("/nonexistent/nagame.pdf")),
+        Err(Failure::Io)
+    );
 }
 
 #[test]
 fn callers_can_stop_waiting() {
+    let client = client();
     let page = Page {
         size: [100., 100.],
         ..Page::default()
     };
     let path = write("cancel.pdf", &pdf(&[page], false));
     assert_eq!(
-        render(
-            &path,
-            0,
-            Mode::Base { limit: 1 << 30 },
-            Class::Prefetch,
-            || true
-        )
-        .err(),
+        client
+            .render(
+                &path,
+                0,
+                Mode::Base { limit: 1 << 30 },
+                Class::Prefetch,
+                || true
+            )
+            .err(),
         Some(Failure::Cancelled)
     );
 }
 
 #[test]
-fn queue_keeps_the_latest_request_of_each_class_in_priority_order() {
-    let job = |class| {
-        let (reply, result) = mpsc::channel();
-        (
-            Job {
-                class,
-                request: Request::Trim,
-                file: File::open("/proc/self/exe").unwrap(),
-                reply,
-                abandoned: Arc::new(AtomicBool::new(false)),
-            },
-            result,
-        )
-    };
-    let mut queue = Queue::default();
-    let (prefetch, _) = job(Class::Prefetch);
-    let (display, _) = job(Class::Display);
-    let (old, replaced) = job(Class::Current);
-    let (current, _) = job(Class::Current);
-    let (opening, _) = job(Class::Open);
-    for job in [prefetch, display, old, current, opening] {
-        queue.push(job);
-    }
-    assert!(matches!(replaced.try_recv(), Ok(Err(Failure::Cancelled))));
-    let order: Vec<_> = std::iter::from_fn(|| queue.pop())
-        .map(|job| job.class)
-        .collect();
-    assert_eq!(
-        order,
-        [Class::Open, Class::Current, Class::Display, Class::Prefetch]
-    );
-}
-
-#[test]
-fn helpers_report_a_missing_library_and_run_under_the_memory_limit() {
-    assert_eq!(
-        Helper::start_with(Path::new("/nonexistent/libpdfium.so")).err(),
-        Some(Failure::Library)
-    );
-    let helper = Helper::start().unwrap();
-    let limits = std::fs::read_to_string(format!(
-        "/proc/{}/limits",
-        helper.child.as_ref().unwrap().id()
-    ))
-    .unwrap();
-    let data = limits
-        .lines()
-        .find(|line| line.starts_with("Max data size"))
-        .unwrap();
-    let values: Vec<_> = data.split_whitespace().skip(3).take(2).collect();
-    let limit = helper_limit().to_string();
-    assert_eq!(values, [limit.as_str(), limit.as_str()]);
-}
-
-#[test]
-fn timed_out_documents_are_skipped_for_background_requests_until_forgotten() {
-    let _serial = CLASS_TESTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+fn helpers_report_a_missing_library() {
     let page = Page {
         size: [100., 100.],
         ..Page::default()
     };
-    let path = write("slow.pdf", &pdf(&[page], false));
-    assert!(matches!(
-        call(&path, Request::Hang, Class::Display, || false),
-        Err(Failure::Timeout)
-    ));
-    // 先読み・表示解像度の描き直しでは時間切れになった文書を試さない。利用者が開く要求は試し直す。
-    let start = Instant::now();
-    assert!(matches!(
-        call(&path, Request::Open, Class::Display, || false),
-        Err(Failure::Timeout)
-    ));
-    assert!(start.elapsed() < REQUEST_TIMEOUT);
-    assert_eq!(open(&path).unwrap(), vec![[100., 100.]]);
-    forget(&path);
-    assert!(call(&path, Request::Open, Class::Display, || false).is_ok());
-}
-
-#[test]
-fn abandoned_long_requests_yield_to_waiting_ones_without_a_timeout_strike() {
-    let _serial = CLASS_TESTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let page = Page {
-        size: [100., 100.],
-        ..Page::default()
-    };
-    let abandoned = write("abandoned.pdf", &pdf(std::slice::from_ref(&page), false));
-    let waiting = write("waiting.pdf", &pdf(&[page], false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let hang = {
-        let (path, stop) = (abandoned.clone(), stop.clone());
-        std::thread::spawn(move || {
-            call(&path, Request::Hang, Class::Prefetch, || {
-                stop.load(Ordering::Relaxed)
-            })
-            .err()
-        })
-    };
-    std::thread::sleep(Duration::from_millis(300));
-    stop.store(true, Ordering::Relaxed);
-    assert_eq!(hang.join().unwrap(), Some(Failure::Cancelled));
-    assert_eq!(open(&waiting).unwrap(), vec![[100., 100.]]);
-    // 時間切れではなく中断として扱ったので、先読みでもこの文書を試せる。
-    assert!(call(&abandoned, Request::Open, Class::Prefetch, || false).is_ok());
+    let path = write("library.pdf", &pdf(&[page], false));
+    // 見つからなければ、補助プロセスを起動せずにLibraryにする。
+    let missing = Client::with_locator(launch(), LIMIT, || None);
+    assert_eq!(missing.open(&path), Err(Failure::Library));
+    assert!(missing.lane.get().is_none());
+    // 補助プロセスがPDFiumを読み込めなければ、準備完了の代わりにLibraryを返す。
+    let broken = Client::with_locator(launch(), LIMIT, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    assert_eq!(broken.open(&path), Err(Failure::Library));
 }
 
 #[test]
 fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
+    let launch = Launch::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "pdf::tests::helper_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ROLE_ENV, PROBE_ROLE)
+        .env(LIBRARY_ENV, library().expect("PDFium (just pdfium)"));
+    let lane = Lane::<ProbeRole>::new("pdf-probe", launch, settings(LIMIT));
     let page = Page {
         size: [100., 100.],
         ..Page::default()
     };
     let path = write("probe.pdf", &pdf(&[page], false));
-    let Ok(Reply::Probe(probe)) = call(&path, Request::Probe, Class::Open, || false) else {
-        panic!("no probe reply");
+    let reply = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| exchange.call(&ProbeRequest::Probe, &[], REQUEST_TIMEOUT),
+            || false,
+        )
+        .unwrap();
+    let Ok((
+        ProbeResponse::Probe {
+            probe,
+            font,
+            data_limit,
+        },
+        _,
+    )) = reply
+    else {
+        panic!("no probe reply: {reply:?}");
     };
     assert!(probe.report.seccomp, "{probe:?}");
     assert!(
@@ -420,12 +454,15 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
     if probe.report.landlock.is_some() {
         assert!(probe.read_denied, "{probe:?}");
     }
-    // 制限の後も描ける。
-    assert!(draw(&path, 0, Mode::Base { limit: 1 << 30 }).is_ok());
+    if font {
+        assert!(probe.read_allowed, "{probe:?}");
+    }
+    assert_eq!(data_limit, [LIMIT, LIMIT]);
 }
 
 #[test]
 fn jpeg_scans_render_at_their_embedded_resolution() {
+    let client = client();
     let pixels = image::RgbImage::from_fn(300, 400, |x, _| {
         if x < 150 {
             image::Rgb([255, 0, 0])
@@ -453,7 +490,7 @@ fn jpeg_scans_render_at_their_embedded_resolution() {
             false,
         ),
     );
-    let page = draw(&path, 0, Mode::Base { limit: 1 << 30 }).unwrap();
+    let page = draw(&client, &path, 0, Mode::Base { limit: 1 << 30 }).unwrap();
     assert!(!page.vector);
     assert_eq!(page.pixels.dimensions(), (300, 400));
     // JPEGの誤差を許して、左が赤・右が青（BGRA）。

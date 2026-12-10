@@ -1,0 +1,36 @@
+[package]
+name = "nagame-codec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Untrusted-input decoding of Nagame in helper processes, and the client the viewer uses"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+# テスト用の合成PDF（pdf::synthetic）。本体のテストとui-smokeが使う。
+synthetic = []
+
+[dependencies]
+nagame-helper = { path = "../helper" }
+image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
+# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8193とは
+# Cの公開ヘッダーが同一。0.9.7はthread_safeなしではPDFiumを初期化しないため使わない
+# （docs/pdf-support.md）。
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
+# libfontconfig.so.1を実行時に読み込む（dlopen）。リンクはしないので、使えない環境ではPDFium既定の
+# 探索に戻る。GPUIのフォント処理も同じ版を同じ形で使う。
+yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+
+[dev-dependencies]
+# テストで、PDFの役割の補助プロセスの中から制限を確かめる（sandbox::probe）。
+nagame-helper = { path = "../helper", features = ["probe"] }
+# テストでJPEGのスキャンを合成する。
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

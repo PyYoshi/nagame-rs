@@ -1,8 +1,8 @@
-//! 補助プロセスの権限を絞る。PDFiumとフォントの準備（ライブラリーと設定の読み込み）の後に呼ぶ。
+//! 補助プロセスの権限を絞る。役割の準備（ライブラリーと設定の読み込み）の後に呼ぶ。
 //!
-//! - Landlock: ファイルの読み取りをフォントのディレクトリーだけにし、書き込み・実行・作成と
-//!   TCPの接続・待ち受け、外部へのシグナルを禁止する。PDFは本体が開いた記述子で受け取るため、
-//!   パスで開く必要がない。
+//! - Landlock: ファイルの読み取りを指定のディレクトリー（PDFではフォント）だけにし、
+//!   書き込み・実行・作成とTCPの接続・待ち受け、外部へのシグナルを禁止する。入力は本体が
+//!   開いた記述子で受け取るため、パスで開く必要がない。
 //! - seccomp: プロセスの生成・プログラムの実行・新しいソケット・カーネル管理系の呼び出しを、
 //!   エラー（EPERM）で拒否する。スレッドの作成は許す。
 //!
@@ -110,7 +110,8 @@ fn landlock(readable: &[&Path]) -> Option<u32> {
         };
         allowed += usize::from(result == 0);
     }
-    // フォントを1つも読めなくなる制限は掛けない（埋め込みのない文字が描けなくなる）。
+    // 読み取りを許すディレクトリーを1つも登録できなければ、制限は掛けない（PDFではフォントを
+    // 1つも読めなくなり、埋め込みのない文字が描けなくなる）。
     if allowed == 0 && !readable.is_empty() {
         return None;
     }
@@ -262,21 +263,25 @@ fn seccomp() -> bool {
 }
 
 /// テストで、制限が効いているかを補助プロセスの中で確かめる。
-#[cfg(test)]
+#[cfg(any(test, feature = "probe"))]
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Probe {
     pub report: Report,
-    /// フォントのディレクトリー外のファイルを読めない。
+    /// 読み取りを許したディレクトリーの外のファイルを読めない。
     pub read_denied: bool,
+    /// 読み取りを許したディレクトリーの中のファイルは読める。
+    pub read_allowed: bool,
     pub fork_denied: bool,
     pub socket_denied: bool,
     /// 本体のpidfdを開けない（本体の記述子を取り出せない）。
     pub pidfd_denied: bool,
 }
 
-#[cfg(test)]
-pub fn probe(report: Report) -> Probe {
+/// allowedは、読み取りを許したディレクトリーの中のファイル。
+#[cfg(any(test, feature = "probe"))]
+pub fn probe(report: Report, allowed: &Path) -> Probe {
     let read_denied = std::fs::read("/proc/self/status").is_err();
+    let read_allowed = std::fs::File::open(allowed).is_ok();
     // SAFETY: 拒否されなければ子は直ちに終了する。
     let fork_denied = unsafe {
         let pid = libc::fork();
@@ -307,6 +312,7 @@ pub fn probe(report: Report) -> Probe {
     Probe {
         report,
         read_denied,
+        read_allowed,
         fork_denied,
         socket_denied,
         pidfd_denied,

@@ -105,7 +105,7 @@ fn redraw(
             &cancelled,
         )
         .map(|rendered| rendered.pixels)
-        .map_err(pdf::Failure::message)
+        .map_err(pdf::message)
     };
     let pixels = match vector.spread {
         None => draw(vector.page, width, height)?,
@@ -457,9 +457,6 @@ mod tests {
     #[test]
     fn pdf_spreads_are_redrawn_side_by_side_at_one_scale() {
         use crate::pdf::synthetic::{Item, Page};
-        let _serial = pdf::CLASS_TESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let page = |size: [f32; 2], rgb| Page {
             size,
             items: vec![Item::Rect {

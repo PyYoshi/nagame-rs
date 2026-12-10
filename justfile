@@ -37,7 +37,7 @@ dist-build:
 dist-test: pdfium
     CARGO_TARGET_DIR=target/dist-linux-x86_64 \
         RUSTFLAGS="-C target-cpu=x86-64 --remap-path-prefix={{ justfile_directory() }}=." \
-        aqua -c aqua.yaml exec -- cross +1.100.1 test --locked --target x86_64-unknown-linux-gnu
+        aqua -c aqua.yaml exec -- cross +1.100.1 test --locked --workspace --target x86_64-unknown-linux-gnu
 
 # AppImage・ソース・ライセンス・チェックサムを生成
 dist-appimage: dist-build secrets
@@ -72,11 +72,15 @@ fmt-check:
 
 # 単体テスト
 test:
-    cargo test --locked
+    cargo test --locked --workspace
+
+# 補助プロセスのクレートを単独で検査（本体の依存によるfeatureの統合に頼っていないこと）
+check-crates:
+    cargo check --locked -p nagame-helper -p nagame-codec --all-targets
 
 # 全ターゲット・全featureのClippy検査
 clippy:
-    cargo clippy --locked --all-targets --all-features -- -D warnings
+    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 # betterleaksで現在のファイルを検査（検出値はマスク）
 secrets:
@@ -87,4 +91,4 @@ optimize-png:
     aqua -c aqua.yaml exec -- oxipng -o 4 --strip safe assets/branding/*.png
 
 # 基本チェックを順に実行（失敗した時点で停止）
-check: fmt-check test clippy secrets build
+check: fmt-check check-crates test clippy secrets build

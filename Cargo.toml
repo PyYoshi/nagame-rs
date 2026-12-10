@@ -7,8 +7,11 @@ rust-version = "1.100"
 description = "A fast single-window image viewer built with Rust and GPUI"
 license = "GPL-3.0-or-later"
 
+[workspace]
+members = ["crates/helper", "crates/codec"]
+
 [features]
-ui-smoke = []
+ui-smoke = ["nagame-codec/synthetic"]
 
 [dependencies]
 gpui = "=0.2.2"
@@ -27,11 +30,8 @@ i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
-# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8193とは
-# Cの公開ヘッダーが同一。0.9.7はthread_safeなしではPDFiumを初期化しないため使わない
-# （docs/pdf-support.md）。
-pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
+# PDFの補助プロセスと、本体が使うクライアント（crates/codec）。
+nagame-codec = { path = "crates/codec" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
@@ -43,9 +43,6 @@ wayland-client = "0.31"
 [target.'cfg(target_os = "linux")'.dependencies]
 # src/memory.rsのメモリー逼迫の監視（PSIのpoll）と、glibcのアロケーター設定に使う。
 libc = "0.2"
-# PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
-# GPUIのフォント処理が既に同じ版をリンクしている。
-yeslogic-fontconfig-sys = "6"
 
 [profile.dev]
 debug = 0
@@ -68,5 +65,7 @@ path = "src/bin/decode-bench.rs"
 test = false
 
 [dev-dependencies]
+# テストは合成PDF（pdf::synthetic）を使う。
+nagame-codec = { path = "crates/codec", features = ["synthetic"] }
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"
