@@ -1,5 +1,10 @@
-//! 本体と補助プロセスの間の通信。Unixドメインソケット（ストリーム）で、長さ付きの
-//! メッセージとファイル記述子（SCM_RIGHTS）を送る。要求と応答は1件ずつ交互に流れる。
+//! 本体と補助プロセスの間の通信。Unixドメインソケット（ストリーム）で、封筒に入れたメッセージと
+//! ファイル記述子（SCM_RIGHTS）を送る。要求と応答は1件ずつ交互に流れる。
+//!
+//! 封筒は、本文の長さ（u32）・番号（u64。どちらもリトルエンディアン）・本文（JSON）の順。番号は、
+//! 補助プロセスごとに本体が要求へ1から順に付け、補助プロセスは応える要求の番号を応答に付ける。
+//! 準備の結果（握手）は0。本体は応答の番号を照合し、違えば補助プロセスを止める（頼んでいない応答を
+//! 前の要求の応答と取り違えないため）。
 
 use std::{
     io,
@@ -7,15 +12,21 @@ use std::{
     time::Instant,
 };
 
-/// 1件のメッセージの上限。ページ寸法の一覧も収まる大きさで、壊れた長さで大量に確保しない。
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// 1件のメッセージの上限。本体が受け取る応答は、要求ごとにこれより小さい上限を決める。
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// 1件に付けるファイル記述子の上限。
-const MAX_FDS: usize = 2;
+pub const MAX_FDS: usize = 2;
 
 #[derive(Debug)]
 pub enum RecvError {
     /// 期限までに届かなかった。
     Timeout,
+    /// 待つのをやめた（interruptがtrueを返した）。
+    Interrupted,
+    /// 上限より長い。
+    TooLong,
+    /// 待っていた番号と違う（頼んでいない応答）。
+    Unexpected,
     /// 相手が閉じた（補助プロセスの終了を含む）。
     Closed,
     Io(io::Error),
@@ -49,16 +60,21 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
 #[repr(C, align(8))]
 struct Control([u8; 64]);
 
-/// payloadを送る。fdsは最初の断片に付ける（受信側は同じメッセージの一部として受け取る）。
-pub fn send(socket: &OwnedFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+/// 封筒の見出し（本文の長さと番号）の大きさ。
+pub const HEADER: usize = 12;
+
+/// 番号sequenceを付けてpayloadを送る。fdsは最初の断片に付ける（受信側は同じメッセージの一部として
+/// 受け取る）。
+pub fn send(socket: &OwnedFd, sequence: u64, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     if payload.len() > MAX_MESSAGE || fds.len() > MAX_FDS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "message too large",
         ));
     }
-    let mut data = Vec::with_capacity(4 + payload.len());
+    let mut data = Vec::with_capacity(HEADER + payload.len());
     data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    data.extend_from_slice(&sequence.to_le_bytes());
     data.extend_from_slice(payload);
     let mut sent = 0;
     while sent < data.len() {
@@ -102,35 +118,61 @@ pub fn send(socket: &OwnedFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
-/// 1件を受け取る。deadlineがあれば、それまでに揃わなければTimeout。
+/// 待ち方。pollごとにinterruptを呼び、trueなら待つのをやめる。
+pub type Interrupt<'a> = (&'a mut dyn FnMut() -> bool, std::time::Duration);
+
+/// 1件を受け取り、番号・本文・付いていた記述子を返す。expectedがあり、番号が違えばUnexpected
+/// （本文は読まない）。limitより長ければTooLong。deadlineがあれば、それまでに揃わなければTimeout。
+/// interruptがあれば、途中で止まった送り手も待つのをやめられる。
 pub fn recv(
     socket: &OwnedFd,
+    expected: Option<u64>,
+    limit: usize,
     deadline: Option<Instant>,
-) -> Result<(Vec<u8>, Vec<OwnedFd>), RecvError> {
+    mut interrupt: Option<Interrupt<'_>>,
+) -> Result<(u64, Vec<u8>, Vec<OwnedFd>), RecvError> {
     let mut fds = Vec::new();
-    let mut header = [0u8; 4];
-    read_exact(socket, &mut header, deadline, &mut fds)?;
-    let length = u32::from_le_bytes(header) as usize;
-    if length > MAX_MESSAGE {
-        return Err(RecvError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message too large",
-        )));
+    let mut header = [0u8; HEADER];
+    read_exact(socket, &mut header, deadline, &mut interrupt, &mut fds)?;
+    let (length, sequence) = header.split_at(4);
+    let length = u32::from_le_bytes(length.try_into().expect("4 bytes")) as usize;
+    let sequence = u64::from_le_bytes(sequence.try_into().expect("8 bytes"));
+    if expected.is_some_and(|expected| expected != sequence) {
+        return Err(RecvError::Unexpected);
+    }
+    if length > limit.min(MAX_MESSAGE) {
+        return Err(RecvError::TooLong);
     }
     let mut payload = vec![0; length];
-    read_exact(socket, &mut payload, deadline, &mut fds)?;
-    Ok((payload, fds))
+    read_exact(socket, &mut payload, deadline, &mut interrupt, &mut fds)?;
+    Ok((sequence, payload, fds))
+}
+
+/// 読んでいないデータが届いている（要求を送る前なら、頼んでいない応答）。
+pub fn unread(socket: &OwnedFd) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: 1バイトの領域へ、取り出さずに覗くだけ。
+    let peeked = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    peeked > 0
 }
 
 fn read_exact(
     socket: &OwnedFd,
     buffer: &mut [u8],
     deadline: Option<Instant>,
+    interrupt: &mut Option<Interrupt<'_>>,
     fds: &mut Vec<OwnedFd>,
 ) -> Result<(), RecvError> {
     let mut filled = 0;
     while filled < buffer.len() {
-        wait_readable(socket, deadline)?;
+        wait_readable(socket, deadline, interrupt)?;
         let mut iov = libc::iovec {
             iov_base: buffer[filled..].as_mut_ptr().cast(),
             iov_len: buffer.len() - filled,
@@ -182,44 +224,29 @@ fn read_exact(
     Ok(())
 }
 
-/// timeoutまでに読めるデータか終了（POLLHUP）が届けばtrue。
-pub fn readable(socket: &OwnedFd, timeout: std::time::Duration) -> io::Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: pollは1要素のpollfdだけを読み書きする。
-    let ready = unsafe {
-        libc::poll(
-            &mut poll,
-            1,
-            timeout.as_millis().min(i32::MAX as u128) as i32,
-        )
-    };
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::Interrupted {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
-    Ok(ready > 0)
-}
-
-fn wait_readable(socket: &OwnedFd, deadline: Option<Instant>) -> Result<(), RecvError> {
+/// 読めるデータか終了（POLLHUP）が届くまで待つ。interruptがあれば、その間隔ごとに確かめる。
+fn wait_readable(
+    socket: &OwnedFd,
+    deadline: Option<Instant>,
+    interrupt: &mut Option<Interrupt<'_>>,
+) -> Result<(), RecvError> {
     loop {
-        let timeout = match deadline {
-            None => -1,
+        let mut wait = match deadline {
+            None => None,
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(RecvError::Timeout);
                 }
-                left.as_millis().clamp(1, i32::MAX as u128) as i32
+                Some(left)
             }
         };
+        if let Some((_, poll)) = interrupt {
+            wait = Some(wait.map_or(*poll, |left| left.min(*poll)));
+        }
+        let timeout = wait.map_or(-1, |wait| {
+            wait.as_millis().clamp(1, i32::MAX as u128) as i32
+        });
         let mut poll = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLIN,
@@ -237,6 +264,11 @@ fn wait_readable(socket: &OwnedFd, deadline: Option<Instant>) -> Result<(), Recv
         if ready > 0 {
             // POLLHUPでも未読のデータは読める。読めなければrecvmsgが0を返す。
             return Ok(());
+        }
+        if let Some((interrupt, _)) = interrupt
+            && interrupt()
+        {
+            return Err(RecvError::Interrupted);
         }
     }
 }

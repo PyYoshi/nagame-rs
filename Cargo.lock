@@ -3625,6 +3625,7 @@ dependencies = [
  "libc",
  "libheif-rs",
  "nagame-codec",
+ "nagame-helper",
  "rust-embed",
  "serde",
  "serde_json",

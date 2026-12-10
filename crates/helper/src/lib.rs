@@ -3,24 +3,40 @@
 //!
 //! - 本体側: [`Lane`] が1本の仲介スレッドと最大1つの補助プロセスを持ち、要求を種類
 //!   （[`Class`]）の順に1件ずつ補助プロセスへ送る。起動のしかたは [`Launch`] で値として受け取る。
+//!   補助プロセスへ渡すファイルは [`open_input`] で開く。
 //! - 補助プロセス側: [`Connection::accept`] で本体とつながり、役割の準備の後に
-//!   [`sandbox::restrict`] で権限を絞ってから要求を待つ。
+//!   [`Connection::restrict`] で権限を絞ってから、[`Connection::ready`] で準備完了を返す。
 //!
 //! 設計はdocs/decode-isolation.mdを参照。
 
 mod child;
+mod files;
 mod ipc;
 mod lane;
 mod launch;
+#[cfg(any(test, feature = "probe"))]
+pub mod probe;
 pub mod sandbox;
 
 pub use child::{Connection, Ended, release_free_memory};
+pub use files::{open_input, shared_memory};
 pub use lane::{Class, Error, Exchange, Identity, Lane, Protocol, Settings};
 pub use launch::{Launch, requested_role};
 
-/// 補助プロセスへ渡すソケットの記述子番号と、メモリー上限（バイト）の環境変数。
-const FD_ENV: &str = "NAGAME_HELPER_FD";
+/// 補助プロセスへ渡すソケットの記述子番号。
+const SOCKET: i32 = 3;
+/// 本体のプロセスIDと、メモリー上限（バイト）の環境変数。
+const PARENT_ENV: &str = "NAGAME_HELPER_PARENT";
 const LIMIT_ENV: &str = "NAGAME_HELPER_LIMIT";
+
+/// 補助プロセスが最初に送る、準備の結果（役割によらない握手）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum Start {
+    /// 準備ができ、掛けた制限はこの通り。
+    Ready(sandbox::Report),
+    /// 役割の準備ができなかった（PDFiumがない等）。
+    Unavailable,
+}
 
 #[cfg(test)]
 mod tests;

@@ -370,6 +370,7 @@ window-state-x11-not-found = Nagame X11 window was not found
 window-state-directory-missing = Window state directory is missing
 
 pdf-library-missing = PDFium, which is needed to display PDF files, was not found
+pdf-helper-start-failed = The helper process could not be started
 pdf-encrypted = Password-protected PDF files cannot be opened
 pdf-corrupt = The file could not be read as a PDF
 pdf-empty = The PDF has no pages

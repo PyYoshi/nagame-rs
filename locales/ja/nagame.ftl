@@ -365,6 +365,7 @@ window-state-x11-not-found = NagameのX11ウィンドウが見つかりません
 window-state-directory-missing = ウィンドウ状態の保存先ディレクトリがありません
 
 pdf-library-missing = PDFを表示するためのPDFiumが見つかりません
+pdf-helper-start-failed = 補助プロセスを起動できません
 pdf-encrypted = パスワードで保護されたPDFは開けません
 pdf-corrupt = PDFとして読み込めません
 pdf-empty = PDFにページがありません

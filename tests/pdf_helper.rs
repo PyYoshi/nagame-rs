@@ -1,6 +1,7 @@
 //! 製品の実行ファイルを本体と同じ形（`nagame --helper pdf`、記述子3のソケット）でPDFの補助
 //! プロセスとして起動し、準備完了の時点で、スレッドが1本で、そのスレッドに制限（No New Privsと
-//! seccompのフィルター）が掛かっていることを確かめる。制限はそれを掛けたスレッドにだけ効くので、
+//! seccompのフィルター）が掛かっていることを確かめる。製品の入口は、スレッドが1本でなければ
+//! 準備完了を返さない。制限はそれを掛けたスレッドにだけ効くので、
 //! 準備の途中にスレッドが残ると、そのスレッドは制限の外になる。単体テストの補助プロセスは
 //! libtestのスレッドで動くため、この形はここでしか確かめられない。制限の中身（読み取り・
 //! プロセス生成・ソケットの拒否）は `nagame-codec` のテストが確かめる。
@@ -34,7 +35,7 @@ fn pdf_helper_is_restricted_on_its_only_thread_when_ready() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nagame"));
     command
         .args(["--helper", "pdf"])
-        .env("NAGAME_HELPER_FD", "3")
+        .env("NAGAME_HELPER_PARENT", std::process::id().to_string())
         .env("NAGAME_HELPER_LIMIT", (2u64 << 30).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
@@ -54,21 +55,20 @@ fn pdf_helper_is_restricted_on_its_only_thread_when_ready() {
     }
     let mut child = command.spawn().unwrap();
     drop(remote);
-    // 準備完了の応答（4バイトの長さとJSON）を待つ。PDFiumは.cargo/config.tomlの環境変数で渡る。
+    // 準備完了の応答（封筒: 4バイトの長さ、8バイトの番号（握手は0）、JSON）を待つ。PDFiumは
+    // .cargo/config.tomlの環境変数で渡る。
     let mut socket = UnixStream::from(local);
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut header = [0; 4];
+    let mut header = [0; 12];
     socket.read_exact(&mut header).unwrap();
-    let mut payload = vec![0; u32::from_le_bytes(header) as usize];
+    assert_eq!(header[4..], [0; 8]);
+    let mut payload = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
     socket.read_exact(&mut payload).unwrap();
-    assert_eq!(
-        payload,
-        b"\"Ready\"",
-        "{}",
-        String::from_utf8_lossy(&payload)
-    );
+    // 準備完了と、掛けた制限（Landlockはカーネルの対応に依存する）。
+    let start: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(start["Ready"]["seccomp"], true, "{start}");
     let tasks: Vec<String> = std::fs::read_dir(format!("/proc/{}/task", child.id()))
         .unwrap()
         .map(|task| std::fs::read_to_string(task.unwrap().path().join("status")).unwrap())

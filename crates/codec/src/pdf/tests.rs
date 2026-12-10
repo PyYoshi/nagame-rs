@@ -1,6 +1,7 @@
 use super::synthetic::{Item, Page, pdf};
 use super::*;
-use nagame_helper::{Connection, Ended, sandbox};
+use nagame_helper::{Connection, Ended, probe, sandbox};
+use std::{fs::File, os::fd::AsFd};
 
 /// テスト用の補助プロセスとして起動されたことを示す環境変数（値は役割の名前）。
 const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
@@ -13,6 +14,9 @@ const LIMIT: u64 = 2 << 30;
 #[test]
 fn helper_process() {
     if let Some(role) = std::env::var_os(ROLE_ENV) {
+        // libtestのメインスレッドが残るので、スレッドが1本であることの確認だけを緩める
+        // （seccompはTSYNCで全スレッドへ掛かる。製品の入口は結合テストで確かめる）。
+        sandbox::allow_threads();
         std::process::exit(if role == PROBE_ROLE {
             probe_role()
         } else {
@@ -30,14 +34,10 @@ enum ProbeRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum ProbeResponse {
-    Ready,
-    Failed,
     Probe {
-        probe: sandbox::Probe,
+        probe: Box<probe::Probe>,
         /// 読み取りを許したディレクトリーにフォントのファイルがあった（probe.read_allowedで確かめた）。
         font: bool,
-        /// RLIMIT_DATAのソフトリミットとハードリミット。
-        data_limit: [u64; 2],
     },
     Trimmed,
 }
@@ -46,9 +46,6 @@ struct ProbeRole;
 impl Protocol for ProbeRole {
     type Request = ProbeRequest;
     type Response = ProbeResponse;
-    fn ready(response: &ProbeResponse) -> bool {
-        matches!(response, ProbeResponse::Ready)
-    }
     fn trim() -> ProbeRequest {
         ProbeRequest::Trim
     }
@@ -61,30 +58,20 @@ fn probe_role() -> i32 {
     let Some(connection) = Connection::accept() else {
         return 2;
     };
-    let Some((_, readable, report)) = helper::prepare() else {
-        let _ = connection.reply(&ProbeResponse::Failed, &[]);
+    let Some((_, readable, report)) = helper::prepare(&connection) else {
         return 1;
     };
-    if connection.reply(&ProbeResponse::Ready, &[]).is_err() {
-        return 1;
-    }
     loop {
         let response = match connection.recv::<ProbeRequest>() {
-            Ok((ProbeRequest::Probe, _)) => {
-                let font = readable.iter().find_map(|directory| file_in(directory, 3));
-                let probe = sandbox::probe(report, font.as_deref().unwrap_or(Path::new("")));
-                let mut limit = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
+            Ok((ProbeRequest::Probe, fds)) => {
+                let Some(received) = fds.first() else {
+                    return 1;
                 };
-                // SAFETY: getrlimitはlimitへ書くだけ。
-                unsafe {
-                    libc::getrlimit(libc::RLIMIT_DATA, &mut limit);
-                }
+                let font = readable.iter().find_map(|directory| file_in(directory, 3));
+                let allowed = font.clone().unwrap_or_default();
                 ProbeResponse::Probe {
-                    probe,
+                    probe: Box::new(probe::probe(report, &allowed, received.as_fd())),
                     font: font.is_some(),
-                    data_limit: [limit.rlim_cur, limit.rlim_max],
                 }
             }
             Ok((ProbeRequest::Trim, _)) => ProbeResponse::Trimmed,
@@ -406,6 +393,140 @@ fn helpers_report_a_missing_library() {
         Some(PathBuf::from("/nonexistent/libpdfium.so"))
     });
     assert_eq!(broken.open(&path), Err(Failure::Library));
+    // 補助プロセスを起動できなければ、PDFiumがないこととは分けて返す。
+    let unstartable = Client::with_locator(Launch::new("/nonexistent/nagame"), LIMIT, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    assert_eq!(unstartable.open(&path), Err(Failure::Startup));
+}
+
+#[test]
+fn clients_remember_that_the_helper_could_not_start_until_forgotten() {
+    let page = Page {
+        size: [100., 100.],
+        ..Page::default()
+    };
+    let path = write("unstartable.pdf", &pdf(&[page], false));
+    // 起動のたびに1行を書いて、握手の前に終わる補助プロセス。
+    let attempts = write("attempts.txt", b"");
+    let launch =
+        Launch::new("/bin/sh").args(["-c".into(), format!("echo >> '{}'", attempts.display())]);
+    let client = Client::with_locator(launch, LIMIT, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    let tried = || std::fs::read_to_string(&attempts).unwrap().lines().count();
+    assert_eq!(client.open(&path), Err(Failure::Startup));
+    assert_eq!(tried(), 1);
+    // 以後の要求は起動を試みない。
+    assert_eq!(client.open(&path), Err(Failure::Startup));
+    assert_eq!(
+        draw(&client, &path, 0, Mode::Base { limit: 1 << 20 }).err(),
+        Some(Failure::Startup)
+    );
+    assert_eq!(tried(), 1);
+    // F5で消えて、次の要求でもう一度試す。
+    client.forget(&path);
+    assert_eq!(client.open(&path), Err(Failure::Startup));
+    assert_eq!(tried(), 2);
+}
+
+#[test]
+fn the_pdf_role_refuses_threads_on_top_of_the_base_rules() {
+    sandbox::verify_rules(&helper::rules());
+}
+
+#[test]
+fn font_directories_exclude_the_root_home_and_its_ancestors() {
+    let base = std::env::temp_dir().join(format!("nagame-fonts-test-{}", std::process::id()));
+    let home = base.join("home");
+    let other = base.join("other-home");
+    let fonts = home.join(".local/share/fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    std::fs::create_dir_all(home.join(".fonts")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    // fontconfigの設定の<dir>~</dir>と同じディレクトリーを、別の経路で指すシンボリックリンク。
+    let link = base.join("linked-home");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    let home = home.canonicalize().unwrap();
+    let fonts = fonts.canonicalize().unwrap();
+    let candidates = vec![
+        PathBuf::from("/"),
+        home.clone(),
+        // 文字列では違うが、同じディレクトリー。
+        home.join(".fonts/.."),
+        link,
+        home.parent().unwrap().to_path_buf(),
+        PathBuf::from("/tmp/.."),
+        base.join("missing"),
+        fonts.clone(),
+        home.join(".fonts"),
+        other.clone(),
+    ];
+    let other = other.canonicalize().unwrap();
+    assert_eq!(
+        helper::readable_directories(candidates.clone(), std::slice::from_ref(&home)),
+        vec![home.join(".fonts"), fonts.clone(), other.clone()]
+    );
+    // $HOMEとパスワードデータベースが違えば、両方を基準にする。
+    assert_eq!(
+        helper::readable_directories(candidates.clone(), &[home.clone(), other.clone()]),
+        vec![home.join(".fonts"), fonts.clone()]
+    );
+    // ホームディレクトリーが分からなければ、/だけを除く。
+    let without = helper::readable_directories(candidates, &[]);
+    assert!(!without.contains(&PathBuf::from("/")), "{without:?}");
+    assert!(!without.contains(&PathBuf::from("/tmp/..")), "{without:?}");
+    assert!(without.contains(&home), "{without:?}");
+    // 本体が求めるホームディレクトリーの候補は絶対パス。
+    assert!(
+        homes().iter().all(|home| home.is_absolute()),
+        "{:?}",
+        homes()
+    );
+}
+
+#[test]
+fn clients_pass_the_home_candidates_to_the_helper() {
+    let page = Page {
+        size: [100., 100.],
+        ..Page::default()
+    };
+    let path = write("homes.pdf", &pdf(&[page], false));
+    let received = write("homes.txt", b"");
+    let launch = Launch::new("/bin/sh").args([
+        "-c".into(),
+        format!("printf %s \"${HOMES_ENV}\" > '{}'", received.display()),
+    ]);
+    let client = Client::with_locator(launch, LIMIT, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    assert_eq!(client.open(&path), Err(Failure::Startup));
+    let text = std::fs::read_to_string(&received).unwrap();
+    assert_eq!(decode_paths(&text), Some(homes()));
+}
+
+#[test]
+fn home_candidates_pass_through_the_environment_intact() {
+    use std::os::unix::ffi::OsStringExt;
+    let paths = vec![
+        PathBuf::from("/home/a,b:c"),
+        PathBuf::from("/home/line\nbreak\n"),
+        PathBuf::from(std::ffi::OsString::from_vec(b"/home/\xff\x01=".to_vec())),
+        PathBuf::from("/"),
+    ];
+    let text = encode_paths(&paths);
+    assert!(
+        text.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b','),
+        "{text}"
+    );
+    assert_eq!(decode_paths(&text), Some(paths));
+    assert_eq!(decode_paths(""), Some(Vec::new()));
+    assert_eq!(encode_paths(&[]), "");
+    for bad in ["2", "2f,", "zz", ",2f", "2f\n"] {
+        assert_eq!(decode_paths(bad), None, "{bad:?}");
+    }
 }
 
 #[test]
@@ -430,19 +551,18 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
             File::open(&path).unwrap(),
             None,
             Class::Open,
-            |exchange| exchange.call(&ProbeRequest::Probe, &[], REQUEST_TIMEOUT),
+            |exchange| {
+                exchange.call(
+                    &ProbeRequest::Probe,
+                    &[],
+                    REQUEST_TIMEOUT,
+                    SMALL_MESSAGE * 4,
+                )
+            },
             || false,
         )
         .unwrap();
-    let Ok((
-        ProbeResponse::Probe {
-            probe,
-            font,
-            data_limit,
-        },
-        _,
-    )) = reply
-    else {
+    let Ok((ProbeResponse::Probe { probe, font }, _)) = reply else {
         panic!("no probe reply: {reply:?}");
     };
     assert!(probe.report.seccomp, "{probe:?}");
@@ -457,7 +577,100 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
     if font {
         assert!(probe.read_allowed, "{probe:?}");
     }
-    assert_eq!(data_limit, [LIMIT, LIMIT]);
+    // 製品と同じ準備を通った後の、PDFの役割の制限（項目の意味は基盤のテストを参照）。
+    assert_eq!(probe.descriptors[..4], [0, 1, 2, 3], "{probe:?}");
+    assert_eq!(probe.descriptors.len(), 5, "{probe:?}");
+    assert!(probe.session_leader && probe.self_allowed, "{probe:?}");
+    assert_eq!(probe.parent_denied, [true; 4], "{probe:?}");
+    assert_eq!(probe.attributes_denied, [true; 4], "{probe:?}");
+    assert!(
+        probe.write_open_denied && probe.read_open_allowed,
+        "{probe:?}"
+    );
+    assert_eq!(probe.terminal_denied, [true; 2], "{probe:?}");
+    assert!(probe.pdeathsig_kept, "{probe:?}");
+    assert_eq!(probe.shared_denied, [true; 2], "{probe:?}");
+    assert_eq!(probe.kernel_denied, [true; 4], "{probe:?}");
+    // PDFの役割はスレッドを作れない。
+    assert!(probe.thread_denied, "{probe:?}");
+    assert_eq!(probe.limits[0], [LIMIT, LIMIT], "{probe:?}");
+    assert_eq!(probe.limits[1..4], [[0, 0]; 3], "{probe:?}");
+}
+
+#[test]
+fn helpers_cannot_claim_failures_that_only_the_host_decides() {
+    for claim in ["Cancelled", "Crashed", "Timeout", "Library"] {
+        let json = format!(r#"{{"Failed":"{claim}"}}"#);
+        assert!(serde_json::from_str::<Response>(&json).is_err(), "{claim}");
+    }
+    let page = serde_json::from_str::<Response>(r#"{"Failed":"Page"}"#).unwrap();
+    assert_eq!(
+        decode(page, vec![], &Request::Open).err(),
+        Some(Failure::Page)
+    );
+}
+
+#[test]
+fn responses_with_bad_sizes_or_descriptors_are_refused() {
+    let open = |pages: Vec<[f32; 2]>| decode(Response::Opened { pages }, vec![], &Request::Open);
+    assert!(open(vec![[612., 792.]]).is_ok());
+    for bad in [
+        [f32::MAX, 792.],
+        [1e-30, 792.],
+        [612., f32::NAN],
+        [-1., 792.],
+    ] {
+        assert_eq!(open(vec![bad]).err(), Some(Failure::Corrupt), "{bad:?}");
+    }
+    // 開く応答に記述子が付いていたら断る。
+    let extra: OwnedFd = File::open("/proc/self/exe").unwrap().into();
+    assert_eq!(
+        decode(
+            Response::Opened {
+                pages: vec![[612., 792.]]
+            },
+            vec![extra],
+            &Request::Open
+        )
+        .err(),
+        Some(Failure::Corrupt)
+    );
+    // 描いたページの記述子は、memfdでなければ読まない（tmpfsにないファイルで確かめる）。
+    let rendered = || Response::Rendered {
+        width: 1,
+        height: 1,
+        scale: 1.,
+        vector: true,
+        limited: false,
+    };
+    let request = Request::Render {
+        page: 0,
+        mode: Mode::Size {
+            width: 1,
+            height: 1,
+        },
+    };
+    let file: OwnedFd = File::open("/proc/self/exe").unwrap().into();
+    assert_eq!(
+        decode(rendered(), vec![file], &request).err(),
+        Some(Failure::Page)
+    );
+    assert_eq!(
+        decode(rendered(), vec![], &request).err(),
+        Some(Failure::Corrupt)
+    );
+}
+
+#[test]
+fn fifos_are_not_opened_as_documents() {
+    let fifo = std::env::temp_dir().join(format!("nagame-pdf-fifo-{}.pdf", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    let name = std::ffi::CString::new(fifo.clone().into_os_string().into_encoded_bytes()).unwrap();
+    // SAFETY: 名前はNUL終端の文字列。
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    // 書き手を待って止まらず、読めないファイルとして断る。
+    assert_eq!(client().open(&fifo), Err(Failure::Io));
+    let _ = std::fs::remove_file(&fifo);
 }
 
 #[test]

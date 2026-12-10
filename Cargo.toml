@@ -67,5 +67,8 @@ test = false
 [dev-dependencies]
 # テストは合成PDF（pdf::synthetic）を使う。
 nagame-codec = { path = "crates/codec", features = ["synthetic"] }
+# テストバイナリーを補助プロセスとして起動し直すとlibtestのスレッドが残るので、テストの入口だけが
+# スレッドが1本であることの確認を緩める（sandbox::allow_threads）。
+nagame-helper = { path = "crates/helper", features = ["probe"] }
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"

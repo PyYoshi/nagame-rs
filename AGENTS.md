@@ -25,7 +25,7 @@
 - 画素データの上限は固定値を増やさず `memory::Budget` から取る。保持する画像が変わったら台帳（`memory::Ledger`）を更新する。理由と導出は [メモリー予算](docs/architecture.md#メモリー予算) を参照する。
 - GIFはチャンク（数フレームの `RenderImage`）単位で保持・退役し、`Player` が選んだフレームを `canvas` で描く。複数フレームの画像をGPUIの `img` に渡さない（自前でコマ送りし続けるため）。
 - JPEG XLの復号は `decoder::with_jxl`（`heap::Meter`）の中で行い、並列実行のスレッドも同じ `Meter` に入れる。`heap::Capped` が失敗させる確保の条件は、jxlクレートの確保のしかたに合わせてある。理由と、jxlクレートを更新するときの確認は [復号1回の確保量の上限](docs/architecture.md#復号1回の確保量の上限) を参照する。
-- PDFiumは補助プロセス（`crates/codec/src/pdf/helper.rs`）だけが呼ぶ。本体へPDFiumのハンドルや `pdfium-render` の型を持ち込まず、補助プロセスの応答は寸法・大きさを検査してから使う。PDFのページは基準解像度で描いた画像を通常の画像として扱い、表示解像度の描き直しを保存・コピーに使わない。理由と未決事項は [PDF対応](docs/pdf-support.md) を参照する。
+- PDFiumは補助プロセス（`crates/codec/src/pdf/helper.rs`）だけが呼ぶ。本体へPDFiumのハンドルや `pdfium-render` の型を持ち込まず、補助プロセスへ渡すファイルは `nagame_helper::open_input` で開き、補助プロセスの応答は仲介スレッドで長さ・失敗の種類・寸法・記述子・大きさを検査してから使う。補助プロセスの準備の順序と権限の制限（`nagame_helper::Connection`・`sandbox`）を崩さない。seccompを掛けられない補助プロセスは使わず（起動の失敗。PDFium不在とは分ける）、応答は封筒の番号を照合する。PDFの役割はスレッドを作れず、フォントのディレクトリーから `/`・ホームディレクトリー・その祖先を `(st_dev, st_ino)` で比べて除く（ホームディレクトリーの候補は本体が求めて渡し、補助プロセスの中でNSSを呼ばない）。seccompの項目を足したら `sandbox::verify_rules` の検査に乗せ、拒否を監査ログへ記録させて（`SECCOMP_FILTER_FLAG_LOG`）実経路で0件であることを確かめる。PDFのページは基準解像度で描いた画像を通常の画像として扱い、表示解像度の描き直しを保存・コピーに使わない。理由と未決事項は [PDF対応](docs/pdf-support.md) を参照する。
 - 比較モードのセッション（`compare::Session`）は `Session::retire` でだけ手放し、全画像（メンバー・補間結果・差分マップとその拡大）を `Viewer::live_images` に含める。組は読み終えてから切り替え、比較中は `load()` で通常側を読まない。読み込み結果は `compare_generation`、差分マップは `Field` の同一性とキーで照合する（世代は中止に使う）。理由と未決事項は [画像比較モード](docs/compare.md) を参照する。
 - `vendor/xattr` はGPUIの間接依存に対する互換性パッチ。現在の依存構成ではパッチと同梱ライセンスを保持する。理由・他プロジェクトの実例・削除条件は [開発・検証](docs/development.md#xattrの互換性パッチ) を参照する。
 - システム依存ライブラリが必要になったら、理由と導入コマンドを利用者へ提案する。利用者がインストールする方針。

@@ -14,6 +14,7 @@ pub use nagame_codec::pdf::{Class, Failure, MAX_SIDE, Mode, Rendered, is_pdf};
 pub fn message(failure: Failure) -> String {
     match failure {
         Failure::Library => tr!("pdf-library-missing"),
+        Failure::Startup => tr!("pdf-helper-start-failed"),
         Failure::Encrypted => tr!("pdf-encrypted"),
         Failure::Corrupt => tr!("pdf-corrupt"),
         Failure::Empty => tr!("pdf-empty"),
@@ -102,6 +103,8 @@ mod tests {
     #[test]
     fn helper_process() {
         if let Some(role) = std::env::var_os(ROLE_ENV) {
+            // libtestのメインスレッドが残るので、スレッドが1本であることの確認だけを緩める。
+            nagame_helper::sandbox::allow_threads();
             std::process::exit(nagame_codec::run_helper(&role));
         }
     }

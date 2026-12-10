@@ -1,7 +1,10 @@
 //! 補助プロセスの処理。PDFiumを読み込み、本体から受け取った記述子のPDFを開いて、
 //! ページをmemfdへBGRAで描く。PDFiumを呼ぶのはこのプロセスの1本のスレッドだけ。
 
-use super::{BASE_DPI, Failure, LIBRARY_ENV, MAX_SIDE, Mode, Request, Response};
+use super::{
+    BASE_DPI, HOMES_ENV, LIBRARY_ENV, MAX_SIDE, Mode, PAGE_SIDE, Refused, Request, Response,
+    decode_paths,
+};
 use nagame_helper::{Connection, Ended, Identity, sandbox};
 use pdfium_render::prelude::*;
 use std::{
@@ -22,28 +25,97 @@ const MIN_SCALE: f32 = 0.5;
 /// 寸法を読めないページの仮の論理寸法（US Letter）。
 const PLACEHOLDER: [f32; 2] = [612., 792.];
 
-/// PDFiumとフォントを読み込み、権限を絞る。PDFiumと、読み取りを許したディレクトリー（フォント）、
-/// 掛けた制限を返す。補助プロセスの本体と、テスト用の役割が同じ準備を通る。
-/// PDFiumを読み込めなければNone。
-pub(super) fn prepare() -> Option<(&'static Pdfium, Vec<PathBuf>, sandbox::Report)> {
+/// PDFiumとフォントを読み込み（準備の5）、権限を絞って（6・7）、準備完了を返す（8）。PDFiumと、
+/// 読み取りを許したディレクトリー（フォント）、掛けた制限を返す。補助プロセスの本体と、テスト用の
+/// 役割が同じ準備を通る。PDFiumを読み込めなければ本体へ知らせてNone、権限を絞れなければNone。
+pub(super) fn prepare(
+    connection: &Connection,
+) -> Option<(&'static Pdfium, Vec<PathBuf>, sandbox::Report)> {
     let library = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let (pdfium, fonts) = library.as_deref().and_then(load)?;
+    let Some((pdfium, fonts)) = library.as_deref().and_then(load) else {
+        connection.unavailable();
+        return None;
+    };
     // 以後はフォントのディレクトリーを読むだけ。PDFは記述子で受け取る。
-    // シンボリックリンクのディレクトリーは、Landlockが実体で判定するため実体も許す。
-    let mut fonts = fonts;
-    let resolved: Vec<PathBuf> = fonts
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect();
-    fonts.extend(resolved);
-    fonts.sort();
-    fonts.dedup();
+    // ホームディレクトリーの候補は本体が求めて渡す（補助プロセスの中でNSSを呼ばず、自分の
+    // $HOMEも見ない）。無いか読めなければ、/だけを除く。
+    let homes = std::env::var(HOMES_ENV)
+        .ok()
+        .and_then(|text| decode_paths(&text))
+        .unwrap_or_default();
+    let fonts = readable_directories(fonts, &homes);
     let readable: Vec<&Path> = fonts.iter().map(PathBuf::as_path).collect();
-    let restricted = sandbox::restrict(&readable);
+    let restricted = connection.restrict(&readable, &rules()).ok()?;
     if std::env::var_os("NAGAME_PROFILE").is_some() {
         eprintln!("pdf helper restricted: {restricted:?}");
     }
+    connection.ready(restricted).ok()?;
     Some((pdfium, fonts, restricted))
+}
+
+/// PDFの役割が基本の項目に足すseccompの項目。PDFiumとfontconfigは、権限を絞った後にスレッドを
+/// 作らない（計測で確かめた）。乗っ取られた補助プロセスがスレッドを作り続けて、利用者のタスク数の
+/// 上限を使い切ることを防ぐ（clone3は基本の項目がENOSYSにする）。
+pub(super) fn rules() -> Vec<sandbox::Rule> {
+    vec![sandbox::Rule::deny(libc::SYS_clone)]
+}
+
+/// 読み取りを許すフォントのディレクトリー。`/`・ホームディレクトリーそのもの・その祖先を除く
+/// （fontconfigの設定の `<dir>~</dir>` 等で、利用者のファイル全体を読めるようにしない。
+/// `~/.fonts` 等のホームディレクトリーの下は許す）。homesは本体が渡したホームディレクトリーの候補
+/// （本体の `$HOME` とパスワードデータベースの `pw_dir`。違えば両方を基準にする）。同じかどうかは経路の文字列では
+/// なく `(st_dev, st_ino)` で比べ、ホームディレクトリーから `..` を根までたどった列のどれかと同じ
+/// ディレクトリーを除く（シンボリックリンクやbind mountの別名でも除ける）。根は常に除くので、
+/// ホームディレクトリーが1つも分からなければ `/` だけを除く。存在しないものも除く。
+/// シンボリックリンクのディレクトリーは、Landlockが実体で判定するため実体も許す。
+pub(super) fn readable_directories(candidates: Vec<PathBuf>, homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut excluded: Vec<(u64, u64)> = Path::new("/")
+        .metadata()
+        .ok()
+        .map(node)
+        .into_iter()
+        .collect();
+    for home in homes {
+        excluded.extend(ancestry(home));
+    }
+    let mut readable = Vec::new();
+    for path in candidates {
+        let (Ok(resolved), Ok(metadata)) = (path.canonicalize(), path.metadata()) else {
+            continue;
+        };
+        if excluded.contains(&node(metadata)) {
+            continue;
+        }
+        readable.push(path);
+        readable.push(resolved);
+    }
+    readable.sort();
+    readable.dedup();
+    readable
+}
+
+/// ファイルの同一性（デバイスとiノード）。
+fn node(metadata: std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+/// directoryと、その `..` を根（`..` が自分と同じ）までたどった各ディレクトリーの同一性。
+fn ancestry(directory: &Path) -> Vec<(u64, u64)> {
+    let mut nodes = Vec::new();
+    let mut current = directory.to_path_buf();
+    // 深さの上限は、壊れたファイルシステムでの無限の繰り返しを防ぐため。
+    while let Ok(metadata) = current.metadata()
+        && nodes.len() < 4096
+    {
+        let here = node(metadata);
+        if nodes.contains(&here) {
+            break;
+        }
+        nodes.push(here);
+        current.push("..");
+    }
+    nodes
 }
 
 /// 補助プロセスの本体。本体がソケットを閉じたら終了する。
@@ -51,13 +123,9 @@ pub fn run() -> i32 {
     let Some(connection) = Connection::accept() else {
         return 2;
     };
-    let Some((pdfium, _, _)) = prepare() else {
-        let _ = connection.reply(&Response::Failed(Failure::Library), &[]);
+    let Some((pdfium, _, _)) = prepare(&connection) else {
         return 1;
     };
-    if connection.reply(&Response::Ready, &[]).is_err() {
-        return 1;
-    }
     let mut documents: VecDeque<(Identity, PdfDocument<'static>)> = VecDeque::new();
     loop {
         let (request, fds) = match connection.recv::<Request>() {
@@ -70,7 +138,7 @@ pub fn run() -> i32 {
             Request::Open => match file.map(|file| document(pdfium, &mut documents, file)) {
                 Some(Ok(document)) => (pages(document), None),
                 Some(Err(failure)) => (Response::Failed(failure), None),
-                None => (Response::Failed(Failure::Io), None),
+                None => (Response::Failed(Refused::Io), None),
             },
             Request::Render { page, mode } => {
                 match file.map(|file| document(pdfium, &mut documents, file)) {
@@ -79,7 +147,7 @@ pub fn run() -> i32 {
                         Err(failure) => (Response::Failed(failure), None),
                     },
                     Some(Err(failure)) => (Response::Failed(failure), None),
-                    None => (Response::Failed(Failure::Io), None),
+                    None => (Response::Failed(Refused::Io), None),
                 }
             }
             Request::Trim => {
@@ -140,8 +208,8 @@ fn document<'a>(
     pdfium: &'static Pdfium,
     documents: &'a mut VecDeque<(Identity, PdfDocument<'static>)>,
     file: File,
-) -> Result<&'a PdfDocument<'static>, Failure> {
-    let identity = Identity::of(&file).ok_or(Failure::Io)?;
+) -> Result<&'a PdfDocument<'static>, Refused> {
+    let identity = Identity::of(&file).ok_or(Refused::Io)?;
     if let Some(index) = documents.iter().position(|(id, _)| *id == identity) {
         let entry = documents.remove(index).expect("index is in range");
         documents.push_front(entry);
@@ -151,11 +219,11 @@ fn document<'a>(
             .map_err(|error| match error {
                 PdfiumError::PdfiumLibraryInternalError(
                     PdfiumInternalError::PasswordError | PdfiumInternalError::SecurityError,
-                ) => Failure::Encrypted,
+                ) => Refused::Encrypted,
                 PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FileError) => {
-                    Failure::Io
+                    Refused::Io
                 }
-                _ => Failure::Corrupt,
+                _ => Refused::Corrupt,
             })?;
         documents.push_front((identity, document));
         documents.truncate(DOCUMENTS);
@@ -166,10 +234,10 @@ fn document<'a>(
 fn pages(document: &PdfDocument) -> Response {
     let pages = document.pages();
     if pages.is_empty() {
-        return Response::Failed(Failure::Empty);
+        return Response::Failed(Refused::Empty);
     }
-    // 寸法を読めないページは仮の寸法（US Letter）にし、そのページの描画だけを失敗させる。
-    // 有限でない値はJSONへ書けず、応答全体が壊れるため必ず置き換える。
+    // 寸法を読めない（または範囲外の）ページは仮の寸法（US Letter）にし、そのページの描画だけを
+    // 失敗させる。有限でない値はJSONへ書けず、範囲外の値は本体が応答全体を断るため、必ず置き換える。
     let sizes = pages
         .as_range()
         .map(|index| {
@@ -177,7 +245,7 @@ fn pages(document: &PdfDocument) -> Response {
                 .page_size(index)
                 .ok()
                 .map(|rect| [rect.width().value, rect.height().value])
-                .filter(|size| size.iter().all(|value| value.is_finite() && *value > 0.))
+                .filter(|size| size.iter().all(|value| PAGE_SIDE.contains(value)))
                 .unwrap_or(PLACEHOLDER)
         })
         .collect();
@@ -300,13 +368,13 @@ fn fit(size: [f32; 2], scale: f32, limit: u64) -> (u32, u32, f32, bool) {
     (width, height, scale, limited)
 }
 
-fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, OwnedFd), Failure> {
+fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, OwnedFd), Refused> {
     let pages = document.pages();
-    let index = i32::try_from(index).map_err(|_| Failure::Page)?;
-    let page = pages.get(index).map_err(|_| Failure::Page)?;
+    let index = i32::try_from(index).map_err(|_| Refused::Page)?;
+    let page = pages.get(index).map_err(|_| Refused::Page)?;
     let size = [page.width().value, page.height().value];
     if !size.iter().all(|value| value.is_finite() && *value > 0.) {
-        return Err(Failure::Page);
+        return Err(Refused::Page);
     }
     let kind = classify(&page, size[0] * size[1]);
     let (width, height, scale, limited) = match mode {
@@ -314,15 +382,15 @@ fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, O
         Mode::Scale { scale, limit } => fit(size, scale, limit),
         Mode::Size { width, height } => {
             if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-                return Err(Failure::Page);
+                return Err(Refused::Page);
             }
             (width, height, width as f32 / size[0], false)
         }
     };
     let bytes = width as usize * height as usize * 4;
-    let memory = memfd(bytes).map_err(|_| Failure::Page)?;
+    let memory = memfd(bytes).map_err(|_| Refused::Page)?;
     {
-        let mut mapping = Mapping::new(&memory, bytes).map_err(|_| Failure::Page)?;
+        let mut mapping = Mapping::new(&memory, bytes).map_err(|_| Refused::Page)?;
         // BGRAは1画素4バイトなので、PDFiumの行の長さ（4バイト単位へ切り上げ）は幅×4と一致し、
         // 本体は行の詰め物なしで読める。
         let mut bitmap = PdfBitmap::from_bytes(
@@ -331,7 +399,7 @@ fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, O
             PdfBitmapFormat::BGRA,
             mapping.as_mut(),
         )
-        .map_err(|_| Failure::Page)?;
+        .map_err(|_| Refused::Page)?;
         let config = PdfRenderConfig::new()
             .set_fixed_size(width as i32, height as i32)
             .set_format(PdfBitmapFormat::BGRA)
@@ -341,7 +409,7 @@ fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, O
             .render_form_data(true)
             .limit_render_image_cache_size(true);
         page.render_into_bitmap_with_config(&mut bitmap, &config)
-            .map_err(|_| Failure::Page)?;
+            .map_err(|_| Refused::Page)?;
     }
     Ok((
         Response::Rendered {
