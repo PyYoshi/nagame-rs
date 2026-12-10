@@ -107,6 +107,19 @@ impl Input {
     }
 }
 
+/// pathが、カーネルが作る擬似的なファイルシステム（[`PSEUDO_FILE_SYSTEMS`]。[`open_input`] が断るものと
+/// 同じ表）の上にあるか。ディレクトリーにも使える（PDFの補助プロセスが、読み取りを許すフォントの
+/// ディレクトリーの候補から除く）。シンボリックリンクはたどる。開けない・調べられなければ、その失敗。
+pub fn on_pseudo_file_system(path: &Path) -> io::Result<bool> {
+    // 読み取り専用（`read(true)`。O_CLOEXECは標準ライブラリーが付ける）で、FIFO・デバイスを待たない
+    // よう止まらずに開く。
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    Ok(PSEUDO_FILE_SYSTEMS.contains(&file_system(&file)?))
+}
+
 /// [`open_input`] の本体。resolveがfalseなら、`openat2` を使えない場合の開き方を試す（テスト用）。
 pub(crate) fn open_checked(path: &Path, resolve: bool) -> io::Result<File> {
     let file = if resolve {

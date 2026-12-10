@@ -23,9 +23,11 @@ i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 静止画とPDFの補助プロセスと、本体が使うクライアント（crates/codec）。
+# 補助プロセスの役割（静止画・アニメーション・PDF）と、本体が使うクライアント（crates/codec）。
 nagame-codec = { path = "crates/codec" }
-# 補助プロセスと同じglibcのアロケーター設定（tune_allocator）。
+# 補助プロセスの基盤（crates/helper）。本体は、補助プロセスと同じglibcのアロケーター設定
+# （tune_allocator）、解放した空きを返すこと（release_free_memory）、並列度を決めるCPUの
+# アフィニティの数（affinity_count）に使う。
 nagame-helper = { path = "crates/helper" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
@@ -36,7 +38,7 @@ x11rb = { version = "0.13", default-features = false }
 wayland-client = "0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# src/memory.rsのメモリー逼迫の監視（PSIのpoll）と、glibcのアロケーター設定に使う。
+# src/memory.rsのメモリー逼迫の監視（PSIのpoll）に使う。
 libc = "0.2"
 
 [profile.dev]

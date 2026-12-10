@@ -1,5 +1,5 @@
 //! JPEG XL。jxlクレート（jxl-rs）で復号する。確保する量は補助プロセスの資源制限（`RLIMIT_DATA`）で
-//! 抑える（移行前の本体のような、確保を数えるアロケーターは使わない）。
+//! 抑える（確保を数える仕組みは持たず、デコーダーの確保のしかたには依存しない）。
 
 use super::{Image, MAX_SIDE, Refused, check_bytes, check_size};
 use jxl::api::{

@@ -934,9 +934,9 @@ fn liar_role() -> i32 {
     let lie = std::env::var(LIE_ENV).unwrap_or_default();
     let mut outgoing = nagame_helper::Outgoing::default();
     let mut probes = 0;
-    loop {
-        let response = match connection.recv::<Request>() {
-            Ok((Request::Probe { .. }, _)) => {
+    connection.serve(|request, fds| {
+        let response = match (request, fds) {
+            (Request::Probe { .. }, _) => {
                 probes += 1;
                 let width = if lie == Lie::Canvas.name() {
                     3 + probes
@@ -945,7 +945,7 @@ fn liar_role() -> i32 {
                 };
                 Response::Probed { width, height: 4 }
             }
-            Ok((Request::Pull { count, band, .. }, fds)) => {
+            (Request::Pull { count, band, .. }, fds) => {
                 if lie == Lie::Silent.name() {
                     std::thread::sleep(Duration::from_secs(60));
                 }
@@ -977,13 +977,9 @@ fn liar_role() -> i32 {
                     }
                 }
             }
-            Err(nagame_helper::Ended::Closed) => return 0,
-            Err(nagame_helper::Ended::Invalid) => return 1,
         };
-        if connection.reply(&response, &[]).is_err() {
-            return 0;
-        }
-    }
+        (response, nagame_helper::Afterwards::Nothing)
+    })
 }
 
 fn liar(lie: Lie, transfer: u64) -> Client {
@@ -1420,4 +1416,27 @@ fn sessions_at_the_frame_limit_fit_within_the_data_limit() {
     pull_three_sessions(&path, frame, frame * 7 / 2 + (32 << 20)).unwrap();
     assert!(pull_three_sessions(&path, frame, frame * 3).is_err());
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// アニメーションの補助プロセスへ届く環境変数は、共通の表（`LD_LIBRARY_PATH`、診断の出力のときだけ
+/// `NAGAME_PROFILE`・`RUST_BACKTRACE`）だけ（libheifを読み込まず、並列度も渡さない）。
+#[test]
+fn the_animation_helper_gets_only_the_common_environment() {
+    use crate::environment_tests::{expected, names, source};
+    for profiling in [true, false] {
+        let client = Client::new(
+            launch_role(ROLE).environment_for_tests(source(profiling)),
+            LIMIT,
+            TRANSFER,
+        );
+        assert_eq!(
+            names(&client.launch),
+            expected(
+                &["LD_LIBRARY_PATH", "NAGAME_TEST_HELPER"],
+                &["NAGAME_PROFILE", "RUST_BACKTRACE"],
+                profiling,
+            ),
+            "profiling: {profiling}"
+        );
+    }
 }

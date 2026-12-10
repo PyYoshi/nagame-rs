@@ -531,6 +531,31 @@ fn the_pdf_role_refuses_threads_on_top_of_the_base_rules() {
     sandbox::verify_rules(&helper::rules());
 }
 
+/// フォントのディレクトリーの候補（fontconfigの設定が挙げるもの）から、カーネルが作る擬似的なファイル
+/// システム（procfs・sysfsなど。`open_input` と同じ表）の上のディレクトリーを除く（`<dir>/proc</dir>`
+/// 等で、本体の `/proc/<pid>/environ` などを読めるようにしない）。
+#[test]
+fn font_directories_exclude_pseudo_file_systems() {
+    let base = std::env::temp_dir().join(format!("nagame-fonts-pseudo-{}", std::process::id()));
+    let fonts = base.join("fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    let fonts = fonts.canonicalize().unwrap();
+    // /procを指すシンボリックリンク（Landlockは実体で判定する）。
+    let link = base.join("proc-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("/proc", &link).unwrap();
+    let candidates = vec![
+        PathBuf::from("/proc"),
+        PathBuf::from("/proc/self"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/sys/kernel"),
+        link,
+        fonts.clone(),
+    ];
+    assert_eq!(helper::readable_directories(candidates, &[]), vec![fonts]);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 #[test]
 fn font_directories_exclude_the_root_home_and_its_ancestors() {
     let base = std::env::temp_dir().join(format!("nagame-fonts-test-{}", std::process::id()));
@@ -984,4 +1009,43 @@ fn jpeg_scans_render_at_their_embedded_resolution() {
     );
     let [b, g, r, _] = pixel(&page, 250, 200);
     assert!(b > 200 && g < 60 && r < 60, "{:?}", [b, g, r]);
+}
+
+/// PDFの補助プロセスへ届く環境変数は、共通の表（`LD_LIBRARY_PATH`、診断の出力のときだけ
+/// `NAGAME_PROFILE`・`RUST_BACKTRACE`）、フォントとfontconfigの設定・既定の言語（診断の出力のときだけ
+/// `FC_DEBUG` も）だけ（PDFiumの場所とホームディレクトリーの候補は、起動のたびに明示的に付ける）。
+#[test]
+fn the_pdf_helper_gets_only_the_font_environment() {
+    use crate::environment_tests::{expected, names, source};
+    for profiling in [true, false] {
+        let client = Client::new(
+            launch().environment_for_tests(source(profiling)),
+            LIMIT,
+            TRANSFER,
+        );
+        assert_eq!(
+            names(&client.launch),
+            expected(
+                &[
+                    "FC_LANG",
+                    "FONTCONFIG_FILE",
+                    "FONTCONFIG_PATH",
+                    "FONTCONFIG_SYSROOT",
+                    "HOME",
+                    "LANG",
+                    "LC_ALL",
+                    "LC_CTYPE",
+                    "LD_LIBRARY_PATH",
+                    "NAGAME_TEST_HELPER",
+                    "XDG_CACHE_HOME",
+                    "XDG_CONFIG_HOME",
+                    "XDG_DATA_DIRS",
+                    "XDG_DATA_HOME",
+                ],
+                &["FC_DEBUG", "NAGAME_PROFILE", "RUST_BACKTRACE"],
+                profiling,
+            ),
+            "profiling: {profiling}"
+        );
+    }
 }

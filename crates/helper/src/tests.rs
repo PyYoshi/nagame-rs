@@ -72,6 +72,14 @@ enum Request {
         total: u64,
         band: Option<Band>,
     },
+    /// 自分の環境変数の名前と値を返す。
+    Environment,
+    /// 標準エラーへ、制御文字を含む行・長い行・多バイト文字の長い行・改行のない終わりを書く。
+    Shout,
+    /// パスのファイルを読み、読めたバイト数か、失敗のerrnoを返す。
+    Read(PathBuf),
+    /// 掛けた制限（準備完了で返したもの）を返す。
+    Restrictions,
 }
 
 /// 転送バッファーの記述子の、バッファー全体の書き込める領域（テスト用の役割が帯の外へ書く）。
@@ -107,6 +115,12 @@ enum Response {
     Limit([u64; 2]),
     /// 付いていた記述子の同一性。
     Inputs(Vec<(u64, u64)>),
+    /// 環境変数の名前と値（名前で並べ替えたもの）。
+    Variables(Vec<(String, String)>),
+    /// 読めたバイト数か、失敗のerrno。
+    Read(Result<usize, i32>),
+    /// 掛けた制限。
+    Restrictions(sandbox::Report),
 }
 
 struct Test;
@@ -199,6 +213,29 @@ fn serve() -> i32 {
         };
         let response = match request {
             Request::Echo => Response::Echoed,
+            Request::Environment => {
+                let mut variables: Vec<(String, String)> = std::env::vars_os()
+                    .map(|(key, value)| {
+                        (
+                            key.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect();
+                variables.sort();
+                Response::Variables(variables)
+            }
+            Request::Read(path) => Response::Read(
+                std::fs::read(&path)
+                    .map(|bytes| bytes.len())
+                    .map_err(|error| error.raw_os_error().unwrap_or(0)),
+            ),
+            Request::Restrictions => Response::Restrictions(report),
+            // 製品の補助プロセスと同じく `eprint!` で書く（書けなければパニックする）。
+            Request::Shout => {
+                eprint!("{}", String::from_utf8(shout().2).unwrap());
+                Response::Echoed
+            }
             Request::Inputs { total, band } => {
                 use std::os::unix::fs::MetadataExt;
                 let inputs = fds
@@ -2279,4 +2316,297 @@ fn printable_text_drops_invisible_characters() {
     // 表示できる文字（結合文字・全角・絵文字）は残す。
     assert_eq!(printable("e\u{301} 画像 🖼"), "e\u{301} 画像 🖼");
     assert_eq!(printable(&"x".repeat(300)).len(), 256);
+}
+
+/// 試験用の役割が標準エラーへ書くもの（[`Request::Shout`]）: 制御文字（ESCの色の指定、ベル、復帰）を
+/// 含む行、1,000バイトの行、3バイトの文字を200個並べた行（600バイト。上限で分けると文字の途中に
+/// 当たる）、改行のない終わり。
+fn shout() -> (String, String, Vec<u8>) {
+    let long = "x".repeat(1000);
+    let wide = "あ".repeat(200);
+    let text = format!("plain\nesc \x1b[31mred\x1b[0m bell\x07 return\r!\n{long}\n{wide}\ntail");
+    (long, wide, text.into_bytes())
+}
+
+/// 本体の環境の代わり。表にない名前（秘密に見える名前、libheifの上限を外す変数、ライブラリーの
+/// 読み込みを変える変数（値は空なので、届いても害はない）、並列度）を含む。
+fn polluted(profiling: bool) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = [
+        ("SECRET_TOKEN", "hunter2"),
+        ("LIBHEIF_SECURITY_LIMITS", "off"),
+        ("OPJ_NUM_THREADS", "64"),
+        ("LD_PRELOAD", ""),
+        ("GLIBC_TUNABLES", ""),
+        ("MALLOC_ARENA_MAX", "1"),
+        ("RUST_BACKTRACE", "1"),
+        (PARALLELISM_ENV, "3"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+        vars.push((
+            "LD_LIBRARY_PATH".into(),
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    if profiling {
+        vars.push(("NAGAME_PROFILE".into(), "1".into()));
+    }
+    vars
+}
+
+/// 補助プロセスが受け取った環境変数（名前と値）。
+fn variables(lane: &Lane<Test>) -> Vec<(String, String)> {
+    match call(
+        lane,
+        &write("environment"),
+        Request::Environment,
+        Class::Open,
+    ) {
+        Ok(Response::Variables(variables)) => variables,
+        other => panic!("no variables: {other:?}"),
+    }
+}
+
+fn names(lane: &Lane<Test>) -> Vec<String> {
+    variables(lane).into_iter().map(|(name, _)| name).collect()
+}
+
+/// 補助プロセスに届く環境変数は、共通の表（本体にあるものだけ）と、基盤・起動のしかたが明示的に
+/// 付けるものだけ。本体の環境にある表の外の名前は届かない。
+#[test]
+fn helpers_get_only_the_allowed_environment() {
+    let library_path = std::env::var_os("LD_LIBRARY_PATH").is_some();
+    let mut expected = vec![LIMIT_ENV, PARENT_ENV, ROLE_ENV];
+    if library_path {
+        expected.push("LD_LIBRARY_PATH");
+    }
+    expected.sort();
+    let lane = Lane::<Test>::new(
+        "test",
+        launch().environment_for_tests(polluted(false)),
+        SETTINGS,
+    );
+    assert_eq!(names(&lane), expected);
+    // 診断の出力を求めているときだけ、NAGAME_PROFILEとRUST_BACKTRACEも届く。
+    let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lane = Lane::<Test>::new(
+        "test",
+        launch()
+            .environment_for_tests(polluted(true))
+            .stderr_for_tests(sink),
+        SETTINGS,
+    );
+    expected.extend(["NAGAME_PROFILE", "RUST_BACKTRACE"]);
+    expected.sort();
+    assert_eq!(names(&lane), expected);
+    // 並列度は、指定したときだけ（本体の環境の値（3）ではなく、指定した値）。
+    let lane = Lane::<Test>::new(
+        "test",
+        launch()
+            .environment_for_tests(polluted(false))
+            .parallelism(1),
+        SETTINGS,
+    );
+    let parallelism: Vec<_> = variables(&lane)
+        .into_iter()
+        .filter(|(name, _)| name == PARALLELISM_ENV)
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(parallelism, ["1"]);
+}
+
+/// 試験用の役割に標準エラーへ書かせてから、レーンを捨てて補助プロセスを止め（改行のない終わりは、
+/// パイプが閉じたときに出る）、sinkに出たもの（`NAGAME_PROFILE` のときの補助プロセスの標準エラー）を、
+/// untilが現れるかwaitが過ぎるまで待って返す。
+fn shouted(
+    lane: Lane<Test>,
+    sink: &std::sync::Mutex<Vec<u8>>,
+    until: &str,
+    wait: Duration,
+) -> String {
+    assert!(matches!(
+        call(&lane, &write("shout"), Request::Shout, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    drop(lane);
+    let deadline = Instant::now() + wait;
+    loop {
+        let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        if text.contains(until) || Instant::now() > deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 補助プロセスの標準エラーは、`NAGAME_PROFILE` のときだけ本体が受け、表示できない文字を除き、長い行を
+/// 分け（文字の途中では分けない）、補助プロセスの名前を付けて出す。そうでなければ捨てる。
+#[test]
+fn helper_stderr_is_cleaned_and_split_only_when_profiling() {
+    let (long, wide, _) = shout();
+    let lane = |sink: &Arc<std::sync::Mutex<Vec<u8>>>, profiling: bool| {
+        let launch = launch()
+            .environment_for_tests(polluted(profiling))
+            .stderr_for_tests(sink.clone());
+        Lane::<Test>::new("test", launch, SETTINGS)
+    };
+    let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let profiled = lane(&sink, true);
+    let text = shouted(profiled, &sink, "test helper: tail", Duration::from_secs(5));
+    let bodies: Vec<&str> = text
+        .lines()
+        .map(|line| {
+            line.strip_prefix("test helper: ")
+                .unwrap_or_else(|| panic!("no prefix: {line:?}"))
+        })
+        .collect();
+    // 制御文字なし、1行は256バイトまで、文字を途中で分けない。
+    for body in &bodies {
+        assert!(body.len() <= 256, "{} bytes", body.len());
+        assert!(!body.chars().any(char::is_control), "{body:?}");
+        assert!(
+            !body.contains('\u{fffd}'),
+            "a character was split: {body:?}"
+        );
+    }
+    assert_eq!(bodies[0], "plain");
+    assert_eq!(bodies[1], "esc [31mred[0m bell return!");
+    // 1,000バイトの行は256バイトずつに分かれ、つなげると元に戻る。
+    assert_eq!(bodies[2..6].concat(), long);
+    assert_eq!(bodies[2].len(), 256);
+    // 600バイト（3バイトの文字200個）の行は、文字の途中で分けない（255＋255＋90バイト）。
+    assert_eq!(bodies[6..9].concat(), wide);
+    assert_eq!(
+        bodies[6..9]
+            .iter()
+            .map(|body| body.len())
+            .collect::<Vec<_>>(),
+        [255, 255, 90]
+    );
+    assert_eq!(bodies[9..], ["tail"]);
+    // 診断の出力を求めていなければ、何も出さない。
+    let quiet = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let unprofiled = lane(&quiet, false);
+    assert_eq!(
+        shouted(unprofiled, &quiet, "tail", Duration::from_millis(500)),
+        ""
+    );
+}
+
+/// `NAGAME_PROFILE` のときに標準エラーを転送するスレッドを作れなければ、その補助プロセスは使わない
+/// （読み口を閉じたまま使うと、補助プロセスの `eprint!` がパニックして落ちる）。起動の失敗として
+/// 返し、対象の失敗には数えない。スレッドを作れれば、同じ起動のしかたで使える。
+#[test]
+fn helpers_whose_stderr_cannot_be_forwarded_are_not_used() {
+    let profiled = || {
+        launch()
+            .environment_for_tests(polluted(true))
+            .stderr_for_tests(Arc::new(std::sync::Mutex::new(Vec::new())))
+    };
+    let failing = profiled().threads_fail_for_tests();
+    assert_eq!(
+        Helper::start("test", &failing, &SETTINGS).err(),
+        Some(Error::Startup)
+    );
+    let lane = Lane::<Test>::new("test", failing, SETTINGS);
+    let path = write("stderr-thread");
+    for _ in 0..=SETTINGS.crash_limit {
+        assert_eq!(
+            call(&lane, &path, Request::Shout, Class::Open).err(),
+            Some(Error::Startup)
+        );
+    }
+    let lane = Lane::<Test>::new("test", profiled(), SETTINGS);
+    assert!(matches!(
+        call(&lane, &path, Request::Shout, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    // 診断の出力を求めていなければ、パイプもスレッドも作らないので、試験用の口は効かない。
+    let quiet = launch()
+        .environment_for_tests(polluted(false))
+        .threads_fail_for_tests();
+    assert!(Helper::start("test", &quiet, &SETTINGS).is_ok());
+}
+
+/// 破棄した補助プロセスを回収するスレッドを作れなくても、本体はパニックせず、その場で（回収を
+/// 確かめる上限まで）回収する。上限は長くする（確かめるのは回収されることで、上限の長さではない。
+/// 並列のテストの負荷で、SIGKILLから終了までが製品の100 msを超えても落ちない）。
+#[test]
+fn helpers_are_reaped_even_when_no_thread_can_be_started() {
+    let settings = Settings {
+        reap_timeout: Duration::from_secs(10),
+        ..SETTINGS
+    };
+    let failing = launch().threads_fail_for_tests();
+    let helper = Helper::start("test", &failing, &settings).unwrap();
+    let pid = helper.pid();
+    drop(helper);
+    assert_eq!(state(pid), None, "pid {pid} was not reaped");
+}
+
+/// Landlockの読み取りの許可に `/proc` 全体が入っても（PDFの補助プロセスでは、フォントのディレクトリー
+/// の候補から擬似的なファイルシステムを除くので入らない）、補助プロセスは本体の `/proc/<pid>/environ`
+/// を読めない（Landlockは、制限の外のプロセスへのptraceに当たるアクセスを断る。`environ` は
+/// `PTRACE_MODE_READ` を求める）。自分の `/proc/self/status` と、ptraceを求めない本体の
+/// `/proc/<pid>/status` は読める。Landlockが使えない環境では確かめない。
+#[test]
+fn landlocked_helpers_cannot_read_the_host_environment_even_through_proc() {
+    let lane = Lane::<Test>::new("test", launch().env(READABLE_ENV, "/proc"), SETTINGS);
+    let path = write("read-proc");
+    // Landlockが掛かったかは、補助プロセスが返す制限の報告で判定する（ほかの制限のテストと同じ）。
+    let report = match call(&lane, &path, Request::Restrictions, Class::Open) {
+        Ok(Response::Restrictions(report)) => report,
+        other => panic!("no report: {other:?}"),
+    };
+    if report.landlock.is_none() {
+        eprintln!("Landlock is not available; skipped");
+        return;
+    }
+    let read = |file: PathBuf| match call(&lane, &path, Request::Read(file), Class::Open) {
+        Ok(Response::Read(result)) => result,
+        other => panic!("no read: {other:?}"),
+    };
+    let host = std::process::id();
+    assert!(read(PathBuf::from("/proc/self/status")).is_ok());
+    assert!(read(PathBuf::from(format!("/proc/{host}/status"))).is_ok());
+    assert_eq!(
+        read(PathBuf::from(format!("/proc/{host}/environ"))),
+        Err(libc::EACCES)
+    );
+}
+
+/// 書き込みが必ず失敗する出し先（閉じたパイプへ書く本体の標準エラーの代わり）。
+struct Broken;
+impl std::io::Write for Broken {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 本体の標準エラーへ書けなくても（閉じたパイプなど）、補助プロセスの標準エラーを読み続ける（捨てる）。
+/// 補助プロセスは書き込みで詰まらず落ちず、仕事は成功して、同じ補助プロセスが使われ続ける。
+#[test]
+fn helpers_keep_working_when_their_stderr_cannot_be_written() {
+    let lane = Lane::<Test>::new(
+        "test",
+        launch()
+            .environment_for_tests(polluted(true))
+            .stderr_for_tests(Arc::new(std::sync::Mutex::new(Broken))),
+        SETTINGS,
+    );
+    let path = write("broken-stderr");
+    let before = pid(&lane, &path);
+    // パイプの容量（64 KiB）を超える量を書かせる。読み手が止まっていれば、補助プロセスが詰まる。
+    for _ in 0..40 {
+        assert!(matches!(
+            call(&lane, &path, Request::Shout, Class::Open),
+            Ok(Response::Echoed)
+        ));
+    }
+    assert_eq!(pid(&lane, &path), before);
 }

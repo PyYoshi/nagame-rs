@@ -14,7 +14,7 @@ use crate::{
 };
 pub use helper::run as run_helper;
 pub use nagame_helper::Class;
-use nagame_helper::{Band, Exchange, Launch, Protocol, Settings};
+use nagame_helper::{Band, Exchange, Inherit, Launch, Protocol, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
     os::fd::OwnedFd,
@@ -33,6 +33,27 @@ const LIBRARY_ENV: &str = "NAGAME_PDFIUM_LIBRARY";
 /// 本体が求めたホームディレクトリーの候補（[`encode_paths`] の形）。補助プロセスはフォントの
 /// ディレクトリーからこれらと祖先を除く。
 const HOMES_ENV: &str = "NAGAME_HELPER_PDF_HOMES";
+/// 本体の環境からPDFの補助プロセスへ写す変数（基盤の共通の表に足す）。利用者のフォントのディレクトリー
+/// （`HOME`・`XDG_DATA_HOME`）と、fontconfigが読む設定・キャッシュ・データの場所。`FC_LANG`・`LC_ALL`・
+/// `LC_CTYPE`・`LANG` はfontconfigの既定の言語（CJKの字形の選び方に効く）。`FC_DEBUG` は診断の出力を
+/// 求めているときだけ。
+pub(crate) const INHERITED: Inherit = Inherit {
+    always: &[
+        "HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_DIRS",
+        "FONTCONFIG_FILE",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_SYSROOT",
+        "FC_LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LANG",
+    ],
+    profiling: &["FC_DEBUG"],
+};
 /// 補助プロセスの起動と1件の処理の制限時間。超えたら停止させて起動し直す。
 /// 描画は、調べる要求と書かせる要求（帯ごと）を合わせて1件の制限時間に収める。1件の制限時間は、
 /// 最初の要求を送った時点から数える（補助プロセスの起動を含まない）。
@@ -71,7 +92,9 @@ fn settings(data_limit: u64, transfer_limit: u64) -> Settings {
         idle_after: IDLE_AFTER,
         watch: WATCH,
         abandon_after: ABANDON_AFTER,
-        // 移行前と同じく、待つ人がいる描画は止めない。PDFiumはスレッドを作れない（seccomp）。
+        // 待つ人がいる描画は、先読みでも止めない（止めると開いた文書を失い、次の描画で開き直す費用が
+        // 掛かる。待つ人がいない描画を止めるまでの時間も、同じ理由で1秒にしてある）。PDFiumは
+        // スレッドを作れない（seccomp）。
         preempt_prefetch: false,
         max_threads: None,
         poll: POLL,
@@ -221,7 +244,7 @@ impl Client {
         locate: fn() -> Option<PathBuf>,
     ) -> Self {
         Self {
-            launch,
+            launch: launch.inherit(INHERITED),
             timeout: REQUEST_TIMEOUT,
             locate,
             // 補助プロセスがPDFiumを読み込めなければ、準備完了の代わりにそう答える。

@@ -1,6 +1,8 @@
-//! GIFのフレーム列（アニメーションの補助プロセスの中だけで使う）。キャンバスの寸法を調べることと、
-//! 先頭から順にフレームを合成して、キャンバス全体の大きさのBGRAで書くことを受け持つ。GIFの差分描画と
-//! 「前の状態に戻す」処理は前のフレームに依存するため、途中からは読めない（読み飛ばす）。
+//! GIFの解釈（補助プロセスの中だけで使う）。キャンバスの寸法を調べることと、先頭から順にフレームを
+//! 合成して、キャンバス全体の大きさのBGRAで書くことを受け持つ。アニメーションの補助プロセスはフレーム
+//! 列を（[`GifFrames`]）、静止画の補助プロセスは先頭フレームを（[`first_frame`]）使う。どちらも同じ
+//! 合成を通るので、見開き・比較・先読みの判定で見える先頭フレームと、再生の先頭フレームは同じ。
+//! GIFの差分描画と「前の状態に戻す」処理は前のフレームに依存するため、途中からは読めない（読み飛ばす）。
 //!
 //! 合成の規則はimageクレート（0.25）の `GifDecoder::into_frames` と同じ（透明な画素は前の状態を
 //! 見せる、範囲の外は前の状態、処分の方法ごとに前の状態を更新する。背景色は使わない）。imageクレートは
@@ -23,7 +25,7 @@
 //! アプリケーション拡張（それぞれ `memory_limit`＝50 MBまで）を除いて持たない。記述子は本体のものと同じ開いたファイル
 //! （読み取り位置を共有する）なので、位置は自分で持ち、`pread` で読む。
 
-use super::{Refused, check_bytes};
+use super::{Image, Refused, check_bytes};
 use ::gif::DisposalMethod;
 use std::{
     cell::{Cell, RefCell},
@@ -100,6 +102,36 @@ pub(crate) fn canvas(file: File) -> Result<(u32, u32), Refused> {
     source.file.replace(Some(file));
     let decoder = decoder(&source)?;
     Ok((u32::from(decoder.width()), u32::from(decoder.height())))
+}
+
+/// 先頭フレーム（キャンバス全体の大きさ）を、RGBAで復号する（静止画の補助プロセス）。limitは展開上限で、
+/// キャンバスがこれを超えれば上限のエラー。フレームがなければ「中身がない」。確保するのは、
+/// デコーダーが持つ前の状態（キャンバス）と範囲の索引（合わせて展開上限の1.5倍まで。[`GifFrames`]）と、
+/// 出力（キャンバス）で、展開上限の2.5倍まで。デコーダーは返す前に手放す。
+///
+/// 合成はアニメーションと同じBGRAの書き方のまま行い、書いた後にRGBAへ並べ替える（静止画の復号の
+/// 出力はRGBA）。合成を書き先の並びで切り替えられる形（型の引数）にすると、再生の合成が1フレーム
+/// あたり4〜6%遅くなった（3840×2160で約58 msから約61 ms。`decode-bench`）ので、そうしない。
+pub(crate) fn first_frame(file: File, limit: u64) -> Result<Image, Refused> {
+    let (mut frames, file) = GifFrames::open(file, limit)?;
+    let (width, height) = frames.dimensions();
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(frames.frame_bytes())
+        .map_err(|_| Refused::Limit)?;
+    pixels.resize(frames.frame_bytes(), 0);
+    frames
+        .lend(file, |frames| frames.next_frame(Some(&mut pixels)))
+        .ok_or(Refused::Empty)??;
+    drop(frames);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Image {
+        width,
+        height,
+        pixels,
+    })
 }
 
 /// 先頭から順にフレームを合成するデコーダー。

@@ -6,7 +6,7 @@ use crate::decode::{
     Refused,
     gif::{GifFrames, Identity, canvas},
 };
-use nagame_helper::{Connection, Ended, Outgoing, release_free_memory, sandbox};
+use nagame_helper::{Afterwards, Connection, Outgoing, sandbox};
 use std::{fs::File, os::fd::OwnedFd, time::Instant};
 
 /// 持つデコーダーの数（再生と、保存の読み直し）。
@@ -14,16 +14,7 @@ const SESSIONS: usize = 2;
 
 /// 権限を絞って（準備の6・7）、準備完了を返す（8）。役割の準備はない（ライブラリーを読み込まない）。
 /// 補助プロセスの本体と、テスト用の役割が同じ準備を通る。権限を絞れなければNone。
-///
-/// glibcのアロケーターは、アリーナの数の上限が決まるまで、新しいアリーナを作るたびにCPUの数を
-/// `/sys` から読む（大きい帯を写すスレッドが確保すると開く）。静止画の役割と同じく、先に上限を
-/// 設定する。
 pub(super) fn prepare(connection: &Connection) -> Option<sandbox::Report> {
-    // SAFETY: スレッドがまだ1本の準備の間に、CPUの数を読み、アロケーターの設定を変える。
-    unsafe {
-        let cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).clamp(1, 1 << 16) as i32;
-        libc::mallopt(libc::M_ARENA_MAX, 8 * cpus);
-    }
     let restricted = connection.restrict(&[], &rules()).ok()?;
     if std::env::var_os("NAGAME_PROFILE").is_some() {
         eprintln!("animation helper restricted: {restricted:?}");
@@ -91,22 +82,8 @@ pub fn run() -> i32 {
     let mut outgoing = Outgoing::default();
     let mut sessions = Sessions::default();
     let mut written = None;
-    loop {
-        let (request, fds) = match connection.recv::<Request>() {
-            Ok(received) => received,
-            Err(Ended::Closed) => return 0,
-            Err(Ended::Invalid) => return 1,
-        };
-        let (response, done) = respond(&mut sessions, &mut outgoing, &mut written, request, fds);
-        if connection.reply(&response, &[]).is_err() {
-            return 0;
-        }
-        // 出力を運び終えたら、解放したヒープの空きを返す（次の仕事のソフトリミットを下げても、
-        // 前の仕事の残りで確保が失敗しないように）。
-        if done {
-            release_free_memory();
-        }
-    }
+    connection
+        .serve(|request, fds| respond(&mut sessions, &mut outgoing, &mut written, request, fds))
 }
 
 /// 引いた結果（応答に載せるもの）。
@@ -120,15 +97,15 @@ struct Pulled {
 /// この範囲の帯だけを頼むので、その終わりを含む帯を書いたら出力を捨てる。
 type Written = Option<(u64, u64)>;
 
-/// 1件の要求に応える。応答と、出力を運び終えた（または失敗した）かを返す。fdsは要求に付いていた
-/// 記述子で、使い終えたら閉じる（入力のファイルを要求をまたいで持たない）。
+/// 1件の要求に応える。応答と、その後にすること（出力を運び終えたか失敗したら、空きを返す）を返す。
+/// fdsは要求に付いていた記述子で、使い終えたら閉じる（入力のファイルを要求をまたいで持たない）。
 fn respond(
     sessions: &mut Sessions,
     outgoing: &mut Outgoing,
     written: &mut Written,
     request: Request,
     fds: Vec<OwnedFd>,
-) -> (Response, bool) {
+) -> (Response, Afterwards) {
     match request {
         Request::Probe { .. } => {
             let response = match fds.into_iter().next() {
@@ -138,7 +115,7 @@ fn respond(
                 },
                 None => Response::Failed(Refused::Io),
             };
-            (response, true)
+            (response, Afterwards::ReleaseFreeMemory)
         }
         Request::Pull {
             session,
@@ -196,10 +173,10 @@ fn respond(
                                 next: pulled.next,
                                 micros: pulled.micros,
                             },
-                            done,
+                            release_if(done),
                         )
                     }
-                    None => (Response::Failed(Refused::Io), true),
+                    None => (Response::Failed(Refused::Io), Afterwards::ReleaseFreeMemory),
                 },
                 Ok(Ok(())) => {
                     let done = last
@@ -210,13 +187,22 @@ fn respond(
                         outgoing.discard();
                         *written = None;
                     }
-                    (Response::Sent, done)
+                    (Response::Sent, release_if(done))
                 }
-                Ok(Err(refused)) => (Response::Failed(refused), true),
+                Ok(Err(refused)) => (Response::Failed(refused), Afterwards::ReleaseFreeMemory),
                 // 帯・転送バッファー・確保の問題。
-                Err(_) => (Response::Failed(Refused::Io), true),
+                Err(_) => (Response::Failed(Refused::Io), Afterwards::ReleaseFreeMemory),
             }
         }
+    }
+}
+
+/// 出力を運び終えたら（done）、応答の後に空きを返す。
+fn release_if(done: bool) -> Afterwards {
+    if done {
+        Afterwards::ReleaseFreeMemory
+    } else {
+        Afterwards::Nothing
     }
 }
 

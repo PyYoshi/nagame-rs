@@ -133,7 +133,8 @@ impl<P: Protocol> Service<P> {
             }
             // 転送バッファーを手放すときは、補助プロセスも止める（手放したバッファーのマッピングを
             // 持ち続けて、RLIMIT_DATAの外でメモリーを使えるため）。バッファーを捨てるので、終了を
-            // 待たない。
+            // 確かめる必要はなく、破棄（Drop）して回収を別のスレッドに任せる（そのスレッドを作れない
+            // ときだけ、Dropがその場で最大reap_timeoutの間、回収を試みる）。
             let limit = self.transfer_limit.load(Ordering::Relaxed);
             if std::mem::take(&mut self.trim) || self.transfer.exceeds(limit) {
                 self.transfer.release();

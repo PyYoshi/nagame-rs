@@ -9,8 +9,9 @@
 //! 3. メモリーが尽きたときに本体より先に止められるよう、OOMの優先度を最大にする
 //!    （`/proc/self/oom_score_adj` に1000）。コアダンプを作らない（RLIMIT_COREを0、
 //!    PR_SET_DUMPABLEを0。DUMPABLEを0にすると `/proc/self` の所有者がrootになるので、その前に書く）。
-//! 4. メモリーの上限（RLIMIT_DATA）を設定し、glibcのアロケーターを本体と同じ設定にする。以後の
-//!    ソフトリミットは本体が外から設定し、補助プロセス自身は変えられない（seccomp）。
+//! 4. メモリーの上限（RLIMIT_DATA）を設定し、glibcのアロケーターを本体と同じ設定にして、アリーナの
+//!    数の上限を決めておく（[`tune_helper_allocator`]）。以後のソフトリミットは本体が外から設定し、
+//!    補助プロセス自身は変えられない（seccomp）。
 //! 5. 役割の準備（ライブラリーと設定の読み込み）。
 //! 6. 残りの資源制限（RLIMIT_MEMLOCK・RLIMIT_MSGQUEUEを0、RLIMIT_NOFILEを小さく）。
 //! 7. 権限を絞る（スレッドが1本であることを確かめてから。seccompを掛けられなければ断る。
@@ -129,6 +130,17 @@ fn first_cpus(mask: &[Word], wanted: usize) -> Vec<Word> {
     narrowed
 }
 
+/// 応答を返した後に、補助プロセスがすること（[`Connection::serve`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Afterwards {
+    /// 解放したヒープの空きをOSへ返す（[`release_free_memory`]）。出力を運び終えたか、仕事が失敗した
+    /// ときに使う。本体は次の仕事の最初の要求の前にソフトリミット（RLIMIT_DATA）を外から設定し直す
+    /// ので、前の仕事の残りが空きとして残っていると、下げた上限で次の確保が失敗し得る。
+    ReleaseFreeMemory,
+    /// 何もしない（出力の続きの帯を持っている、または空きを返さない役割）。
+    Nothing,
+}
+
 /// 要求を受け取れなかった理由。
 #[derive(Debug)]
 pub enum Ended {
@@ -187,7 +199,7 @@ impl Connection {
         {
             set_limit(libc::RLIMIT_DATA, limit);
         }
-        tune_allocator();
+        tune_helper_allocator();
         //    並列度が渡されていれば、CPUのアフィニティを先頭からその数に絞る（役割の準備でライブラリー
         //    を読み込む前。スレッドはまだ1本で、後で作るスレッドは受け継ぐ）。AV1のデコーダー（dav1d）
         //    は、同梱するlibheif 1.17ではスレッドの数を指定できず、アフィニティの数から自分で決める
@@ -243,6 +255,31 @@ impl Connection {
         self.sequence.set(sequence);
         let request = serde_json::from_slice(&payload).map_err(|_| Ended::Invalid)?;
         Ok((request, fds))
+    }
+
+    /// 準備完了を返した後の、補助プロセスの受信の繰り返し。要求と付いていた記述子をrespondへ渡し、
+    /// 返った応答を送って、[`Afterwards`] に従う（応答の後に行い、本体を待たせない）。respondは、
+    /// 使い終えた記述子を閉じる（入力のファイルを要求をまたいで持たない）。本体がソケットを閉じたら
+    /// 0、読めない要求が届いたら1、応答を送れなければ（本体が閉じた）0を返す（補助プロセスの終了
+    /// コード）。
+    pub fn serve<Q: DeserializeOwned, R: Serialize>(
+        &self,
+        mut respond: impl FnMut(Q, Vec<OwnedFd>) -> (R, Afterwards),
+    ) -> i32 {
+        loop {
+            let (request, fds) = match self.recv::<Q>() {
+                Ok(received) => received,
+                Err(Ended::Closed) => return 0,
+                Err(Ended::Invalid) => return 1,
+            };
+            let (response, afterwards) = respond(request, fds);
+            if self.reply(&response, &[]).is_err() {
+                return 0;
+            }
+            if afterwards == Afterwards::ReleaseFreeMemory {
+                release_free_memory();
+            }
+        }
     }
 
     /// 最後に受け取った要求への応答を送る（準備の結果は要求の前に送る）。fdsは応答に付ける記述子。
@@ -307,6 +344,23 @@ pub fn tune_allocator() {
     // SAFETY: 起動直後、他のスレッドが確保を始める前に一度だけ呼ぶ。
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
+/// 補助プロセスのアロケーターの設定（準備の4。スレッドがまだ1本で、権限を絞る前）。本体と同じ設定
+/// （[`tune_allocator`]）に加えて、アリーナの数の上限を決めておく。glibcは、上限が決まるまで、新しい
+/// アリーナを作るたびにCPUの数を `get_nprocs`（`/sys/devices/system/cpu/online`）で読む。権限を
+/// 絞った後は開けない（復号のスレッドや、大きい帯を写すスレッドが同時に確保すると、その数だけ拒否
+/// される）ので、glibcの既定と同じ値（CPUの数の8倍。64ビットの既定）を先に設定する。スレッドを
+/// 作れない役割（PDF・アニメーション）では、アリーナはメインの1つだけのまま。本体のアリーナの
+/// 設定は変えない（本体は [`tune_allocator`] だけを呼ぶ）。
+fn tune_helper_allocator() {
+    tune_allocator();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: スレッドがまだ1本の準備の間に、CPUの数を読み、アロケーターの設定を変える。
+    unsafe {
+        let cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).clamp(1, 1 << 16) as i32;
+        libc::mallopt(libc::M_ARENA_MAX, 8 * cpus);
     }
 }
 

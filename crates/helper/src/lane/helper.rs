@@ -26,8 +26,8 @@ pub(super) enum CallError {
     Broken(String),
 }
 
-/// 動いている補助プロセス。破棄すると停止させ、別のスレッドで回収する（終了を確かめるなら
-/// [`Helper::stop`]）。
+/// 動いている補助プロセス。破棄すると停止させ、別のスレッドで回収する（スレッドを作れなければ、その場
+/// で回収を確かめる上限まで試す。終了を確かめるなら [`Helper::stop`]）。
 pub(crate) struct Helper {
     child: Option<Child>,
     pub(super) socket: OwnedFd,
@@ -37,24 +37,32 @@ pub(crate) struct Helper {
     data_limit: u64,
     /// 待機中でSIGSTOPで止めてある。
     paused: bool,
+    /// 止めた後に終了（回収）を確かめる上限（[`Settings::reap_timeout`]）。
+    reap_timeout: Duration,
+    /// 試験用: この補助プロセスのために本体が作るスレッドの作成を失敗させる
+    /// （[`Launch::threads_fail_for_tests`]）。
+    #[cfg(any(test, feature = "probe"))]
+    threads_fail: bool,
 }
 impl Helper {
     /// launchの補助プロセスを起動し、準備完了の応答を待つ。nameは診断の出力に使う名前。
     /// 役割が準備できないと答えたらUnavailable、起動できない（握手が届かない・読めない、seccompが
-    /// 掛かっていない）ならStartup。
+    /// 掛かっていない、標準エラーを受けるスレッドを作れない）ならStartup。
     pub(crate) fn start(name: &str, launch: &Launch, settings: &Settings) -> Result<Self, Error> {
         let (socket, remote) = ipc::pair().map_err(|_| not_started(name, "socketpair failed"))?;
         let raw = remote.as_raw_fd();
         let parent = std::process::id() as i32;
-        let profile = std::env::var_os("NAGAME_PROFILE").is_some();
+        // 診断の出力を求められていれば、補助プロセスの標準エラーをパイプで受けて、本体が表示できない
+        // 文字を除いてから出す（[`forward_stderr`]）。そうでなければ捨てる（パイプもスレッドも作らない）。
+        let profiling = launch.profiling();
         let mut command = launch.command();
         command
             .env(PARENT_ENV, parent.to_string())
             .env(LIMIT_ENV, settings.data_limit.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(if profile {
-                Stdio::inherit()
+            .stderr(if profiling {
+                Stdio::piped()
             } else {
                 Stdio::null()
             });
@@ -97,17 +105,29 @@ impl Helper {
                 Ok(())
             });
         }
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|_| not_started(name, "could not execute"))?;
         drop(remote);
+        let stderr = child.stderr.take();
         let helper = Self {
             child: Some(child),
             socket,
             sequence: 0,
             data_limit: settings.data_limit,
             paused: false,
+            reap_timeout: settings.reap_timeout,
+            #[cfg(any(test, feature = "probe"))]
+            threads_fail: launch.threads_fail(),
         };
+        // 標準エラーを受けるスレッドを作れなければ、この補助プロセスは使わない（読み口を閉じて使うと、
+        // 補助プロセスの標準エラーへの書き込みが失敗し、`eprint!` がパニックして落ちる）。ほかの
+        // 起動の失敗と同じく、破棄して（Drop）止め、回収する。
+        if let Some(stderr) = stderr
+            && forward_stderr(name, stderr, launch.stderr_sink(), helper.thread()).is_err()
+        {
+            return Err(not_started(name, "could not start the stderr thread"));
+        }
         let deadline = Some(Instant::now() + settings.start_timeout);
         let payload = match ipc::recv(&helper.socket, Some(0), SMALL_MESSAGE, deadline, None) {
             Ok((_, payload, _)) => payload,
@@ -178,7 +198,7 @@ impl Helper {
     }
 
     /// 止めて、withinの間に終了を確かめられたら（回収できたら）true。確かめられなければ、回収は
-    /// 別のスレッドで待ってfalse。SIGKILLの後、短い間隔で確かめる。
+    /// 別のスレッドで待って（作れなければ諦めて）false。SIGKILLの後、短い間隔で確かめる。
     pub(super) fn stop(mut self, within: Duration) -> bool {
         let Some(mut child) = self.child.take() else {
             return true;
@@ -188,7 +208,8 @@ impl Helper {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                reap(child);
+                // 既にwithinの間待ったので、スレッドを作れなければ、その場ではもう待たない。
+                reap(child, self.thread(), Duration::ZERO);
                 return false;
             }
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -266,6 +287,17 @@ impl Helper {
             .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
     }
 
+    /// この補助プロセスのために本体が作るスレッド（標準エラーの転送・回収）の作り方。
+    fn thread(&self) -> std::thread::Builder {
+        // 試験用: 作れないほど大きなスタック（256 TiB。プロセスのアドレス空間より大きい）を求めて、
+        // 作成を実際に失敗させる。
+        #[cfg(any(test, feature = "probe"))]
+        if self.threads_fail {
+            return std::thread::Builder::new().stack_size(1 << 48);
+        }
+        std::thread::Builder::new()
+    }
+
     pub(crate) fn pid(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
     }
@@ -288,17 +320,39 @@ impl Drop for Helper {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            reap(child);
+            reap(child, self.thread(), self.reap_timeout);
         }
     }
 }
 
 /// 止めた子を別のスレッドで回収する。入出力で止まったプロセスはSIGKILLでもすぐには終わらない
-/// ので、仲介スレッドを止めない。
-fn reap(mut child: Child) {
-    std::thread::spawn(move || {
+/// ので、仲介スレッドを止めない。スレッドを作れなければ（パニックせず）、その場でwithinの間だけ
+/// 短い間隔で回収を試み、確かめられなければ諦める（ゾンビは本体の終了まで残りうる。回収を
+/// 確かめられなかった扱いは、スレッドで待つ場合と同じ）。
+fn reap(mut child: Child, thread: std::thread::Builder, within: Duration) {
+    let pid = child.id() as libc::pid_t;
+    let spawned = thread.spawn(move || {
         let _ = child.wait();
     });
+    if spawned.is_ok() {
+        return;
+    }
+    // 子のハンドルは、作れなかったスレッドの処理と一緒に捨てられた（回収はしない）ので、pidで回収
+    // する。回収するまで、pidは別のプロセスを指さない。
+    let deadline = Instant::now() + within;
+    loop {
+        // SAFETY: 回収していない自分の子を、待たずに（WNOHANG）回収する。状態は受け取らない。
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        // 回収した（pid）か、もう回収できない（-1）。
+        if reaped != 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+    }
 }
 
 /// /proc/PID/statのプロセスの状態（commに空白や括弧が入り得るので、最後の `)` の後から読む）。
@@ -351,6 +405,84 @@ fn warn_unrestricted(name: &str, report: &crate::sandbox::Report) {
     }
 }
 
+/// 補助プロセスの標準エラーの1行の上限（バイト）。超えた分は次の行として出す（読む側のメモリーが
+/// 入力に比例して伸びない）。[`printable`] が切る長さ（256文字）以下なので、切られて消える分はない。
+const STDERR_LINE: usize = 256;
+
+/// 補助プロセスの標準エラー（`NAGAME_PROFILE` のとき）を、専用のスレッドで1行ずつ読み、[`printable`]
+/// を通して、補助プロセスの名前を前に付けて出し先（launchの試験用のsink。なければ本体の標準エラー。
+/// 書けなければ捨てる）へ出す。補助プロセスが終わってパイプが閉じたら、スレッドも終わる（起動し
+/// 直しのたびに溜まらない。ただし本体の標準エラーへの書き込みで詰まったスレッドは、補助プロセスが
+/// 止められても書き込みを待ったまま残るので、詰まったまま起動し直すと、その回数分のスレッドが
+/// 溜まる）。仲介スレッドは読むのを待たない。スレッドを作れなければErr（読み口は閉じる。呼び出し側は
+/// その補助プロセスを使わない）。
+fn forward_stderr(
+    name: &str,
+    from: std::process::ChildStderr,
+    sink: Option<crate::launch::Sink>,
+    thread: std::thread::Builder,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let prefix = format!("{name} helper: ");
+    // 出し先へ書けなくても（本体の標準エラーが閉じたパイプなど）、パニックせずに読み続けて捨てる
+    // （読むのをやめると、補助プロセスの書き込みが失敗して、補助プロセスが落ちる）。
+    let emit = move |line: &[u8]| {
+        let text = format!("{prefix}{}\n", printable(&String::from_utf8_lossy(line)));
+        let _ = match &sink {
+            Some(sink) => sink
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .write_all(text.as_bytes()),
+            None => std::io::stderr().lock().write_all(text.as_bytes()),
+        };
+    };
+    thread
+        .name(format!("nagame-{name}-stderr"))
+        .spawn(move || read_lines(from, emit))
+        .map(drop)
+}
+
+/// fromを行ごと（改行を除く）にemitへ渡す。[`STDERR_LINE`] バイトを超える行は、UTF-8の文字の途中で
+/// 切らずに分けて渡す。読めなくなったら（閉じた）、残りを渡して終わる。
+fn read_lines(from: impl std::io::Read, mut emit: impl FnMut(&[u8])) {
+    use std::io::{BufRead, Read};
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::with_capacity(STDERR_LINE);
+    // 直前に上限で切り、まだ改行を読んでいない（上限ちょうどで終わった行の改行を、空の行として
+    // 出さない）。
+    let mut cut_at_limit = false;
+    loop {
+        let room = (STDERR_LINE - line.len()) as u64;
+        match (&mut from).take(room).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if !(cut_at_limit && line.is_empty()) {
+                emit(&line);
+            }
+            line.clear();
+            cut_at_limit = false;
+        } else if line.len() >= STDERR_LINE {
+            cut_at_limit = true;
+            // 文字の途中なら、その文字の先頭からを次の行へ回す（不正なバイト列はそのまま切る）。
+            let cut = match std::str::from_utf8(&line) {
+                Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+                    error.valid_up_to()
+                }
+                _ => line.len(),
+            };
+            emit(&line[..cut]);
+            line.drain(..cut);
+        }
+    }
+    if !line.is_empty() {
+        emit(&line);
+    }
+}
+
 /// 補助プロセスに由来する文字列を、表示や標準エラーへ出せる形にする（制御文字（Cc）、書式の文字
 /// （Cf。双方向の制御・ゼロ幅の文字・タグ文字など）、行と段落の区切り（Zl・Zp）を除き、256文字で
 /// 切る）。
@@ -387,4 +519,87 @@ fn invisible(c: char) -> bool {
             | '\u{e0001}'
             | '\u{e0020}'..='\u{e007f}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STDERR_LINE, read_lines};
+
+    /// 1回の読みで1バイトずつ返す（結果が読みの区切りに左右されないことを確かめる）。
+    struct Trickle<'a>(&'a [u8]);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            match (self.0.split_first(), buffer.first_mut()) {
+                (Some((byte, rest)), Some(slot)) => {
+                    *slot = *byte;
+                    self.0 = rest;
+                    Ok(1)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    /// inputを [`read_lines`] で分けた行（まとめて読んでも、1バイトずつ読んでも同じ）。
+    fn lines(input: &[u8]) -> Vec<Vec<u8>> {
+        let mut whole = Vec::new();
+        read_lines(input, |line| whole.push(line.to_vec()));
+        let mut trickled = Vec::new();
+        read_lines(Trickle(input), |line| trickled.push(line.to_vec()));
+        assert_eq!(whole, trickled);
+        whole
+    }
+
+    fn lengths(input: &[u8]) -> Vec<usize> {
+        lines(input).iter().map(Vec::len).collect()
+    }
+
+    fn repeated(byte: u8, count: usize, tail: &[u8]) -> Vec<u8> {
+        [vec![byte; count], tail.to_vec()].concat()
+    }
+
+    /// 上限ちょうど（とその倍数）で終わる行の後に、空の行を出さない。入力にある空の行は残す。
+    #[test]
+    fn lines_ending_at_the_limit_are_not_followed_by_an_empty_line() {
+        assert_eq!(STDERR_LINE, 256);
+        assert_eq!(lengths(&repeated(b'x', 255, b"\n")), [255]);
+        assert_eq!(lengths(&repeated(b'x', 256, b"\n")), [256]);
+        assert_eq!(lengths(&repeated(b'x', 257, b"\n")), [256, 1]);
+        assert_eq!(lengths(&repeated(b'x', 256, b"")), [256]);
+        assert_eq!(lengths(&repeated(b'x', 512, b"\n")), [256, 256]);
+        assert_eq!(lengths(&repeated(b'x', 512, b"")), [256, 256]);
+        assert_eq!(
+            lengths(&repeated(b'x', 768, b"\nnext\n")),
+            [256, 256, 256, 4]
+        );
+        // 不正なバイト列はそのまま切る（上限ちょうどでも空の行を出さない）。
+        assert_eq!(lengths(&repeated(0xff, 256, b"\n")), [256]);
+        // 入力にある空の行は、上限ちょうどの行の後でも残す。
+        assert_eq!(lengths(b"\n\n"), [0, 0]);
+        assert_eq!(lengths(&repeated(b'x', 256, b"\n\n")), [256, 0]);
+        assert_eq!(lengths(&repeated(b'x', 256, b"\n\nnext")), [256, 0, 4]);
+        assert_eq!(lengths(&repeated(b'x', 256, b"\nnext\n\n")), [256, 4, 0]);
+    }
+
+    /// 上限をまたぐ複数バイトの文字は、その文字の前で分ける。上限ちょうどで終わる文字は分けない。
+    #[test]
+    fn characters_across_the_limit_are_not_split() {
+        let wide = "あ".as_bytes();
+        assert_eq!(wide.len(), 3);
+        // 253＋3＝256バイトちょうど。分けず、空の行も出さない。
+        let fits = repeated(b'x', 253, wide);
+        assert_eq!(lines(&[fits.as_slice(), b"\n"].concat()), [fits.as_slice()]);
+        assert_eq!(lines(&fits), [fits]);
+        // 文字が上限をまたぐ（2バイト目・3バイト目が上限の外）。
+        for before in [254, 255] {
+            let text = repeated(b'x', before, &[wide, b"\n"].concat());
+            assert_eq!(lines(&text), [vec![b'x'; before], wide.to_vec()]);
+        }
+        // 3バイトの文字だけの行: 85文字（255バイト）ごとに分ける。86文字目が上限をまたぐ。
+        let line = "あ".repeat(86);
+        assert_eq!(
+            lines(format!("{line}\n").as_bytes()),
+            ["あ".repeat(85).into_bytes(), wide.to_vec()]
+        );
+    }
 }

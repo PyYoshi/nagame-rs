@@ -6,7 +6,7 @@ use super::{
     BASE_DPI, HOMES_ENV, LIBRARY_ENV, MAX_SIDE, Mode, PAGE_SIDE, Refused, Request, Response,
     decode_paths,
 };
-use nagame_helper::{Connection, Ended, Identity, Outgoing, sandbox};
+use nagame_helper::{Afterwards, Connection, Identity, Outgoing, sandbox};
 use pdfium_render::prelude::*;
 use std::{
     collections::VecDeque,
@@ -67,7 +67,10 @@ pub(super) fn rules() -> Vec<sandbox::Rule> {
 /// なく `(st_dev, st_ino)` で比べ、ホームディレクトリーから `..` を根までたどった列のどれかと同じ
 /// ディレクトリーを除く（シンボリックリンクやbind mountの別名でも除ける）。根は常に除くので、
 /// ホームディレクトリーが1つも分からなければ `/` だけを除く。存在しないものも除く。
-/// シンボリックリンクのディレクトリーは、Landlockが実体で判定するため実体も許す。
+/// シンボリックリンクのディレクトリーは、Landlockが実体で判定するため実体も許す。カーネルが作る擬似的な
+/// ファイルシステム（procfs・sysfsなど。`open_input` が断るものと同じ表）の上のディレクトリーも除く
+/// （fontconfigの設定の `<dir>/proc</dir>` 等で、本体の `/proc/<pid>/environ` などを読めるように
+/// しない）。調べられないものも除く。
 pub(super) fn readable_directories(candidates: Vec<PathBuf>, homes: &[PathBuf]) -> Vec<PathBuf> {
     let mut excluded: Vec<(u64, u64)> = Path::new("/")
         .metadata()
@@ -83,7 +86,9 @@ pub(super) fn readable_directories(candidates: Vec<PathBuf>, homes: &[PathBuf]) 
         let (Ok(resolved), Ok(metadata)) = (path.canonicalize(), path.metadata()) else {
             continue;
         };
-        if excluded.contains(&node(metadata)) {
+        if excluded.contains(&node(metadata))
+            || nagame_helper::on_pseudo_file_system(&path).unwrap_or(true)
+        {
             continue;
         }
         readable.push(path);
@@ -128,12 +133,9 @@ pub fn run() -> i32 {
     };
     let mut documents: VecDeque<(Identity, PdfDocument<'static>)> = VecDeque::new();
     let mut outgoing = Outgoing::default();
-    loop {
-        let (request, fds) = match connection.recv::<Request>() {
-            Ok(received) => received,
-            Err(Ended::Closed) => return 0,
-            Err(Ended::Invalid) => return 1,
-        };
+    // PDFiumの使用量は出力の大きさに比例せず、メモリー上限も仕事ごとに変えない（`Exchange::set_data_limit`
+    // を使わない）ので、応答の後に空きを返さない。
+    connection.serve(|request, fds| {
         let response = match request {
             Request::Open | Request::Measure { .. } => {
                 let file = fds.into_iter().next().map(File::from);
@@ -168,15 +170,13 @@ pub fn run() -> i32 {
                 }
             }
         };
-        if connection.reply(&response, &[]).is_err() {
-            return 0;
-        }
-    }
+        (response, Afterwards::Nothing)
+    })
 }
 
-/// PDFiumを読み込む。フォントの探索先は既定の代わりに使われるため、既定の4つに
-/// 利用者のフォントディレクトリーを加えて、存在するものだけを渡す。
-/// PDFiumを読み込み、補助プロセスが読み取るフォントのディレクトリーと一緒に返す。
+/// PDFiumを読み込み、補助プロセスが読み取るフォントのディレクトリーと一緒に返す。フォントの探索先は
+/// 既定の代わりに使われるため、既定の4つに利用者のフォントディレクトリーを加えて、存在するものだけを
+/// 渡す。
 fn load(library: &Path) -> Option<(&'static Pdfium, Vec<PathBuf>)> {
     let bindings = Pdfium::bind_to_library(library).ok()?;
     let mut directories: Vec<PathBuf> = [
@@ -188,7 +188,11 @@ fn load(library: &Path) -> Option<(&'static Pdfium, Vec<PathBuf>)> {
     .into_iter()
     .map(PathBuf::from)
     .collect();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // HOMEもXDG_DATA_HOMEと同じく、絶対パスのときだけ使う（相対パスは、補助プロセスのカレント
+    // ディレクトリーからの場所になってしまう）。
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

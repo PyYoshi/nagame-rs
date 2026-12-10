@@ -39,8 +39,8 @@ impl Heif {
     /// libheif 1.17のAPIでは設定できない）。
     pub(crate) fn decode(&self, bytes: &[u8], limit: u64, tiles: usize) -> Result<Image, Refused> {
         let mut context = HeifContext::read_from_bytes(bytes).map_err(Refused::corrupt)?;
-        // 1は別のスレッドを1本作る（0は呼んだスレッドで復号する）。移行前の本体（libheifの既定の4）
-        // と同じく、作ったスレッドでタイルを復号する。
+        // 1は別のスレッドを1本作る（0は呼んだスレッドで復号する）。libheifの既定と同じく、作った
+        // スレッドでタイルを復号する（本数はmin(P, 4)。`still::tiles`）。
         context.set_max_decoding_threads(tiles.max(1) as u32);
         let handle = context.primary_image_handle().map_err(Refused::corrupt)?;
         check_bytes(handle.width(), handle.height(), limit)?;

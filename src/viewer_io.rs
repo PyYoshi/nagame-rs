@@ -743,7 +743,8 @@ mod tests {
             Err(tr!("save-size-limit", limit = 0u64))
         );
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
-        // 途中で壊れたGIFは、読めたフレームの後に失敗して保存しない（移行前と同じ）。
+        // 途中で壊れたGIFは、読めたフレームの後に失敗して保存しない（壊れたGIFを、読めた所までの
+        // 短いGIFとして書き出さない）。
         let bytes = std::fs::read(&source).unwrap();
         let broken = root.join("broken.gif");
         std::fs::write(&broken, &bytes[..bytes.len() - 8]).unwrap();

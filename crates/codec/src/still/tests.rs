@@ -100,9 +100,9 @@ fn liar_role() -> i32 {
     }
     let mut outgoing = nagame_helper::Outgoing::with_places(1);
     let mut probes = 0;
-    loop {
-        let response = match connection.recv::<Request>() {
-            Ok((Request::Probe { .. }, _)) => {
+    connection.serve(|request, fds| {
+        let response = match (request, fds) {
+            (Request::Probe { .. }, _) => {
                 probes += 1;
                 Response::Probed {
                     format: "PNG".into(),
@@ -110,7 +110,7 @@ fn liar_role() -> i32 {
                     height: 1,
                 }
             }
-            Ok((
+            (
                 Request::Decode {
                     width,
                     height,
@@ -118,7 +118,7 @@ fn liar_role() -> i32 {
                     ..
                 },
                 fds,
-            )) => {
+            ) => {
                 let total = u64::from(width) * u64::from(height) * 4;
                 let mut fds = fds.into_iter();
                 if band.offset == 0 {
@@ -135,13 +135,9 @@ fn liar_role() -> i32 {
                     _ => Response::Failed(Refused::Io),
                 }
             }
-            Err(nagame_helper::Ended::Closed) => return 0,
-            Err(nagame_helper::Ended::Invalid) => return 1,
         };
-        if connection.reply(&response, &[]).is_err() {
-            return 0;
-        }
-    }
+        (response, nagame_helper::Afterwards::Nothing)
+    })
 }
 
 /// テストバイナリーの `still::tests::helper_process` を、roleの補助プロセスとして動かす。
@@ -1059,4 +1055,82 @@ fn hints_are_short_lowercase_ascii_extensions() {
     assert_eq!(max_threads(2), 1 + 2 * 3 + 8);
     assert_eq!(max_threads(16), 1 + 4 * 17 + 8);
     assert_eq!(max_threads(32), 1 + 4 * 33 + 8);
+}
+
+/// 静止画の補助プロセスへ届く環境変数は、共通の表（`LD_LIBRARY_PATH`、診断の出力のときだけ
+/// `NAGAME_PROFILE`・`RUST_BACKTRACE`）、`LIBHEIF_PLUGIN_PATH`（AppImageの同梱のプラグイン）と、
+/// 明示的に付ける並列度（本体の環境の値ではなく、指定した値）だけ。
+#[test]
+fn the_still_helper_gets_only_its_environment() {
+    use crate::environment_tests::{expected, names, source, value};
+    for profiling in [true, false] {
+        let client = Client::new(
+            launch_role(ROLE).environment_for_tests(source(profiling)),
+            LIMIT,
+            TRANSFER,
+            2,
+        );
+        assert_eq!(
+            names(&client.launch),
+            expected(
+                &[
+                    "LD_LIBRARY_PATH",
+                    "LIBHEIF_PLUGIN_PATH",
+                    "NAGAME_HELPER_PARALLELISM",
+                    "NAGAME_TEST_HELPER",
+                ],
+                &["NAGAME_PROFILE", "RUST_BACKTRACE"],
+                profiling,
+            ),
+            "profiling: {profiling}"
+        );
+        assert_eq!(
+            value(&client.launch, "NAGAME_HELPER_PARALLELISM").as_deref(),
+            Some("2")
+        );
+    }
+}
+
+/// 展開上限Lちょうどのキャンバス（4096×8192）に、許す最大の範囲（前の状態＋範囲の索引＝1.5L。
+/// 8192×8192）の先頭フレームを持つGIF。rowsは範囲の行数（8192を超えれば上限を超える）。
+fn widest_first_frame_gif(path: &Path, rows: u16) -> u64 {
+    const FRAME: u64 = 4096 * 8192 * 4;
+    let palette = [0, 0, 0, 255, 255, 255];
+    let mut bytes = Vec::new();
+    let mut encoder = ::gif::Encoder::new(&mut bytes, 4096, 8192, &palette).unwrap();
+    let mut frame = ::gif::Frame {
+        width: 8192,
+        height: rows,
+        ..::gif::Frame::default()
+    };
+    frame.buffer = vec![1; 8192 * usize::from(rows)].into();
+    encoder.write_frame(&frame).unwrap();
+    drop(encoder);
+    std::fs::write(path, bytes).unwrap();
+    FRAME
+}
+
+/// 静止画の役割のGIFの先頭フレームは、アニメーションの役割と同じ合成で、同じ範囲の検査（前の状態＋
+/// 範囲の索引が展開上限Lの1.5倍まで）を通る。Lちょうどのキャンバスに最大の範囲を持つ先頭フレームも、
+/// 製品のメモリー上限（L×4＋256 MiB。Lは予算の下限の128 MiB）の中で復号でき（補助プロセスが持つのは
+/// 前の状態・範囲の索引・出力の2.5Lまで）、範囲が1行大きければ上限のエラーになる。
+#[test]
+fn gif_first_frames_with_the_widest_range_fit_within_the_data_limit() {
+    let folder = folder("widest");
+    let path = folder.join("widest.gif");
+    let frame = widest_first_frame_gif(&path, 8192);
+    let client = Client::new(launch_role(ROLE), frame, TRANSFER, 4);
+    let decoded = client
+        .decode(&path, frame, Class::Open, || false)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert_eq!(decoded.pixels.dimensions(), (4096, 8192));
+    // 範囲の中は白（BGRA）。
+    assert_eq!(decoded.pixels.as_raw()[..4], [255, 255, 255, 255]);
+    let over = folder.join("over.gif");
+    widest_first_frame_gif(&over, 8193);
+    assert_eq!(
+        client.decode(&over, frame, Class::Open, || false).err(),
+        Some(Failure::Limit(frame))
+    );
+    std::fs::remove_dir_all(folder).unwrap();
 }

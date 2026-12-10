@@ -3,7 +3,7 @@
 
 use super::{MAX_PARALLELISM, Request, Response, tiles};
 use crate::decode::{self, Context, Heif, Refused};
-use nagame_helper::{Connection, Ended, Outgoing, release_free_memory, sandbox};
+use nagame_helper::{Afterwards, Connection, Outgoing, sandbox};
 use std::{fs::File, os::fd::OwnedFd, time::Instant};
 
 /// libheifを読み込み（準備の5）、権限を絞って（6・7）、準備完了を返す（8）。復号に使うものと、
@@ -16,9 +16,8 @@ use std::{fs::File, os::fd::OwnedFd, time::Instant};
 /// - libheifは復号のたびにプラグインへ形式の対応を問い合わせる。ffmpegのプラグインはその中で
 ///   libx265の10・12bit版を読み込もうとする（`x265_api_get`）。先に一度問い合わせて読み込ませる
 ///   （読み込めたものは残り、以後は開かない）。
-/// - glibcのアロケーターは、アリーナの数の上限が決まるまで、新しいアリーナを作るたびにCPUの数を
-///   `get_nprocs`（`/sys/devices/system/cpu/online`）で読む（復号のスレッドが同時に確保すると、
-///   その数だけ開く）。glibcの既定と同じ値（CPUの数の8倍。64ビットの既定）を先に設定する。
+/// - glibcのアロケーターのアリーナの数の上限（決まるまで `/sys` からCPUの数を読む）は、基盤が準備の4で
+///   設定してある（`nagame_helper::Connection::accept`）。
 ///
 /// 残る1件は、glibcのアロケーターがスレッドのアリーナを縮めるときに1回だけ読む
 /// `/proc/sys/vm/overcommit_memory`（`check_may_shrink_heap`）。開けなければ、厳格な
@@ -35,11 +34,6 @@ pub(super) fn prepare(connection: &Connection) -> Option<(Context, sandbox::Repo
         tiles: tiles(threads),
     };
     let decoders = context.heif.decoders();
-    // SAFETY: スレッドがまだ1本の準備の間に、CPUの数を読み、アロケーターの設定を変える。
-    unsafe {
-        let cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).clamp(1, 1 << 16) as i32;
-        libc::mallopt(libc::M_ARENA_MAX, 8 * cpus);
-    }
     let restricted = connection.restrict(&[], &rules()).ok()?;
     if std::env::var_os("NAGAME_PROFILE").is_some() {
         eprintln!(
@@ -71,32 +65,17 @@ pub fn run() -> i32 {
     };
     // 大きい帯は、タイルの並列度と同じmin(W, 4)本で写す（スレッドの数の上限の式の範囲内）。
     let mut outgoing = Outgoing::with_places(context.tiles);
-    loop {
-        let (request, fds) = match connection.recv::<Request>() {
-            Ok(received) => received,
-            Err(Ended::Closed) => return 0,
-            Err(Ended::Invalid) => return 1,
-        };
-        let (response, done) = respond(&context, &mut outgoing, request, fds);
-        if connection.reply(&response, &[]).is_err() {
-            return 0;
-        }
-        // 出力を運び終えたら、解放したヒープの空きを返す（次の仕事のソフトリミットを下げても、
-        // 前の仕事の残りで確保が失敗しないように）。応答の後に行い、本体を待たせない。
-        if done {
-            release_free_memory();
-        }
-    }
+    connection.serve(|request, fds| respond(&context, &mut outgoing, request, fds))
 }
 
-/// 1件の要求に応える。応答と、出力を運び終えた（または失敗した）かを返す。fdsは要求に付いていた
-/// 記述子で、使い終えたら閉じる（入力のファイルを要求をまたいで持たない）。
+/// 1件の要求に応える。応答と、その後にすること（出力を運び終えたか失敗したら、空きを返す）を返す。
+/// fdsは要求に付いていた記述子で、使い終えたら閉じる（入力のファイルを要求をまたいで持たない）。
 fn respond(
     context: &Context,
     outgoing: &mut Outgoing,
     request: Request,
     fds: Vec<OwnedFd>,
-) -> (Response, bool) {
+) -> (Response, Afterwards) {
     match request {
         Request::Probe { limit, hint } => {
             let response = match fds.into_iter().next() {
@@ -110,7 +89,7 @@ fn respond(
                 },
                 None => Response::Failed(Refused::Io),
             };
-            (response, true)
+            (response, Afterwards::ReleaseFreeMemory)
         }
         Request::Decode {
             limit,
@@ -139,7 +118,12 @@ fn respond(
                 }
                 Ok(image.pixels)
             };
-            let last = band.offset.saturating_add(band.length) >= total;
+            // 最後の帯なら、出力を運び終えるので空きを返す。
+            let afterwards = if band.offset.saturating_add(band.length) >= total {
+                Afterwards::ReleaseFreeMemory
+            } else {
+                Afterwards::Nothing
+            };
             match outgoing.write_owned(band, buffer, total, make, bgra) {
                 Ok(Ok(())) => (
                     Response::Decoded {
@@ -147,11 +131,11 @@ fn respond(
                         height,
                         micros,
                     },
-                    last,
+                    afterwards,
                 ),
-                Ok(Err(refused)) => (Response::Failed(refused), true),
+                Ok(Err(refused)) => (Response::Failed(refused), Afterwards::ReleaseFreeMemory),
                 // 帯・転送バッファー・確保の問題。
-                Err(_) => (Response::Failed(Refused::Io), true),
+                Err(_) => (Response::Failed(Refused::Io), Afterwards::ReleaseFreeMemory),
             }
         }
     }

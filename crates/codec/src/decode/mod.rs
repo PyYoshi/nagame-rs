@@ -124,7 +124,12 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
     if jxl::signature(&head) {
         return Ok(Kind::Jxl);
     }
-    if let Ok(format) = image::guess_format(&head) {
+    // imageクレートが中身から判定した形式も、対応形式（[`IMAGE_FORMATS`]）の外なら判定できなかった
+    // ものとして扱う（拡張子で決め、そこでも対応形式の外なら断る。[`image_format`]）。
+    if let Some(format) = image::guess_format(&head)
+        .ok()
+        .filter(|format| image_format_name(*format).is_some())
+    {
         return Ok(Kind::Image(Some(format)));
     }
     Ok(match hint {
@@ -136,16 +141,44 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
     })
 }
 
-/// imageクレートの読み手。中身から判定した形式を、拡張子による形式より優先する。
+/// imageクレートで読む形式と、情報画面に出す形式名（対応形式の一覧はここだけ）。GIFは形式の判定だけ
+/// imageクレートで行い、解釈は `gif`（gifクレート）で行う。imageクレートのfeatureの宣言は実際のビルドを
+/// 絞らない（ワークスペースでgpuiの既定のfeatureと統合され、EXR・HDR・DDS・TGA・QOI・PNM・Farbfeldの
+/// デコーダーも入る）ので、この表の外の形式は、中身から判定しても拡張子から決めても、imageクレートへ
+/// 渡さない。
+const IMAGE_FORMATS: [(ImageFormat, &str); 7] = [
+    (ImageFormat::Png, "PNG"),
+    (ImageFormat::Jpeg, "JPEG"),
+    (ImageFormat::Gif, GIF),
+    (ImageFormat::WebP, "WebP"),
+    (ImageFormat::Bmp, "BMP"),
+    (ImageFormat::Tiff, "TIFF"),
+    (ImageFormat::Ico, "ICO"),
+];
+
+/// 対応形式なら、その形式名。
+fn image_format_name(format: ImageFormat) -> Option<&'static str> {
+    IMAGE_FORMATS
+        .iter()
+        .find(|(known, _)| *known == format)
+        .map(|(_, name)| *name)
+}
+
+/// imageクレートの形式で読むときの形式。中身から判定した形式（対応形式だけ。[`sniff`]）を、拡張子
+/// （hint）による形式より優先する。拡張子による形式も対応形式の外なら、形式が分からないものとして断る。
+fn image_format(format: Option<ImageFormat>, hint: &str) -> Result<ImageFormat, Refused> {
+    format
+        .or_else(|| ImageFormat::from_extension(hint))
+        .filter(|format| image_format_name(*format).is_some())
+        .ok_or_else(|| Refused::corrupt("unsupported image format"))
+}
+
+/// imageクレートの読み手（formatは [`image_format`] で決めたもの）。
 fn image_reader<R: BufRead + Seek>(
     input: R,
-    format: Option<ImageFormat>,
-    hint: &str,
+    format: ImageFormat,
     limit: u64,
 ) -> Result<ImageReader<R>, Refused> {
-    let format = format
-        .or_else(|| ImageFormat::from_extension(hint))
-        .ok_or_else(|| Refused::corrupt("unsupported image format"))?;
     let mut reader = ImageReader::with_format(input, format);
     reader.limits(limits(limit));
     Ok(reader)
@@ -168,16 +201,9 @@ fn format_name(kind: &Kind, hint: &str) -> String {
         Kind::Heif(name) => (*name).into(),
         Kind::Icns => "ICNS".into(),
         Kind::Jxl => "JPEG XL".into(),
-        Kind::Image(Some(format)) => match format {
-            ImageFormat::Png => "PNG".into(),
-            ImageFormat::Jpeg => "JPEG".into(),
-            ImageFormat::Gif => GIF.into(),
-            ImageFormat::WebP => "WebP".into(),
-            ImageFormat::Bmp => "BMP".into(),
-            ImageFormat::Tiff => "TIFF".into(),
-            ImageFormat::Ico => "ICO".into(),
-            other => format!("{other:?}").to_uppercase(),
-        },
+        // sniffは対応形式だけをSomeにする。
+        Kind::Image(Some(format)) => image_format_name(*format)
+            .map_or_else(|| format!("{format:?}").to_uppercase(), Into::into),
         Kind::Image(None) => hint.to_uppercase(),
     }
 }
@@ -253,8 +279,8 @@ fn image_dimensions(
     hint: &str,
     limit: u64,
 ) -> Result<[u32; 2], Refused> {
-    let format = format.or_else(|| ImageFormat::from_extension(hint));
-    if format == Some(ImageFormat::Ico) {
+    let format = image_format(format, hint)?;
+    if format == ImageFormat::Ico {
         // 寸法はPNGの先頭（IHDR）だけで分かる。BMPはimageクレートで読む。
         let entry = ico_entry(&mut file, 64)?;
         if let Some(icon) = entry.as_deref().and_then(icon::ico) {
@@ -262,10 +288,16 @@ fn image_dimensions(
         }
         file.seek(SeekFrom::Start(0))?;
     }
-    if format == Some(ImageFormat::Jpeg) {
-        return jpeg_dimensions(file, hint, limit);
+    if format == ImageFormat::Jpeg {
+        return jpeg_dimensions(file, limit);
     }
-    oriented_dimensions(image_reader(BufReader::new(file), format, hint, limit)?)
+    // GIFは、復号（先頭フレーム）・アニメーションと同じgifクレートの読み方で、キャンバスの寸法を読む
+    // （1辺の上限と0の検査は、ほかの形式と同じく本体が行う）。
+    if format == ImageFormat::Gif {
+        let (width, height) = gif::canvas(file)?;
+        return Ok([width, height]);
+    }
+    oriented_dimensions(image_reader(BufReader::new(file), format, limit)?)
 }
 
 /// imageクレートの読み手から、向きを反映した寸法を読む（画素は展開しない）。
@@ -296,17 +328,13 @@ const JPEG_HEADERS: [u64; 2] = [64 * 1024, 2 * 1024 * 1024];
 /// [`JPEG_HEADERS`] の長さの先頭を順に渡し、読めなければ全体を渡す。ヘッダーの解釈は先頭から順に
 /// 進み、スキャンの開始（SOS）まで読めたときだけ成功するので、先頭の一部で成功した結果は全体を
 /// 渡したときと同じ（解釈も、復号と同じimageクレートの読み手で行う）。
-fn jpeg_dimensions<R: Read + Seek>(
-    mut input: R,
-    hint: &str,
-    limit: u64,
-) -> Result<[u32; 2], Refused> {
+fn jpeg_dimensions<R: Read + Seek>(mut input: R, limit: u64) -> Result<[u32; 2], Refused> {
     for length in JPEG_HEADERS {
         let mut head = Vec::new();
         input.seek(SeekFrom::Start(0))?;
         input.by_ref().take(length).read_to_end(&mut head)?;
         let whole = (head.len() as u64) < length;
-        let reader = image_reader(Cursor::new(head), Some(ImageFormat::Jpeg), hint, limit)?;
+        let reader = image_reader(Cursor::new(head), ImageFormat::Jpeg, limit)?;
         match oriented_dimensions(reader) {
             // 途中で切れたヘッダーは壊れたファイルと同じ失敗になる。上限・寸法の失敗は、ヘッダーを
             // 読み終えた後の判定なので、全体を渡しても同じ。
@@ -315,12 +343,11 @@ fn jpeg_dimensions<R: Read + Seek>(
         }
         // 読んだ先頭の写しは、ここで手放している（全体を読む間に写しを2つ持たない）。
     }
-    // 全体は、移行前と同じくファイルから直接渡す（写しはデコーダーの中の1つだけ）。
+    // 全体は、ファイルから直接渡す（写しはデコーダーの中の1つだけ）。
     input.seek(SeekFrom::Start(0))?;
     oriented_dimensions(image_reader(
         BufReader::new(input),
-        Some(ImageFormat::Jpeg),
-        hint,
+        ImageFormat::Jpeg,
         limit,
     )?)
 }
@@ -361,9 +388,9 @@ fn decode_image(
     hint: &str,
     limit: u64,
 ) -> Result<Image, Refused> {
-    let format = format.or_else(|| ImageFormat::from_extension(hint));
+    let format = image_format(format, hint)?;
     let ico = match format {
-        Some(ImageFormat::Ico) => {
+        ImageFormat::Ico => {
             let entry = ico_entry(&mut file, limit)?;
             file.seek(SeekFrom::Start(0))?;
             entry
@@ -373,10 +400,10 @@ fn decode_image(
     if let Some(icon) = ico.as_deref().and_then(icon::ico) {
         return Ok(Image::from_rgba(icon_pixels(icon, limit)?));
     }
-    if format == Some(ImageFormat::Gif) {
-        return gif_first_frame(file, limit);
+    if format == ImageFormat::Gif {
+        return gif::first_frame(file, limit);
     }
-    let mut decoder = image_reader(BufReader::new(file), format, hint, limit)?
+    let mut decoder = image_reader(BufReader::new(file), format, limit)?
         .into_decoder()
         .map_err(image_error)?;
     let orientation = decoder.orientation().map_err(image_error)?;
@@ -393,25 +420,6 @@ fn decode_image(
         }
     }
     Ok(Image::from_rgba(pixels))
-}
-
-/// GIFの先頭フレーム（キャンバス全体の大きさ）。デコーダー内部ではキャンバスと作業用に約3枚分を
-/// 確保する。
-fn gif_first_frame(file: File, limit: u64) -> Result<Image, Refused> {
-    use image::AnimationDecoder;
-    let mut decoder =
-        image::codecs::gif::GifDecoder::new(BufReader::new(file)).map_err(image_error)?;
-    let (width, height) = decoder.dimensions();
-    check_bytes(width, height, limit)?;
-    decoder
-        .set_limits(limits(limit.saturating_mul(3)))
-        .map_err(image_error)?;
-    let frame = decoder
-        .into_frames()
-        .next()
-        .ok_or(Refused::Empty)?
-        .map_err(image_error)?;
-    Ok(Image::from_rgba(frame.into_buffer()))
 }
 
 /// ファイルを丸ごと読む。`limit` バイトより大きいファイルは上限のエラーにする。

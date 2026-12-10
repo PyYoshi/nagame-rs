@@ -203,8 +203,7 @@ fn large_app_segments() -> Vec<(u8, Vec<u8>)> {
 fn whole_jpeg_dimensions(path: &Path) -> Result<[u32; 2], Refused> {
     let reader = image_reader(
         BufReader::new(File::open(path).unwrap()),
-        Some(ImageFormat::Jpeg),
-        "jpg",
+        ImageFormat::Jpeg,
         LIMIT,
     )?;
     oriented_dimensions(reader)
@@ -298,7 +297,7 @@ fn jpeg_probes_read_at_most_two_heads_and_then_the_whole_file_once() {
             read: 0,
             passes: 0,
         };
-        let result = jpeg_dimensions(&mut counted, "jpg", LIMIT);
+        let result = jpeg_dimensions(&mut counted, LIMIT);
         (result, counted.passes, counted.read, length)
     };
     let [first, second] = JPEG_HEADERS;
@@ -1057,7 +1056,7 @@ fn gif_frames_stream_canvas_sized_bgra_with_timing_and_only_read_while_lent() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// 合成の規則がimageクレート（移行前の本体の復号）と同じであること。処分の方法（指定なし・残す・
+/// 合成の規則がimageクレート（`GifDecoder::into_frames`）と同じであること。処分の方法（指定なし・残す・
 /// 背景・前の状態）、透明色、キャンバスの途中の範囲、インターレース、キャンバスからはみ出す範囲、
 /// フレームごとの局所的なパレットを含むGIFを、gifクレートで作って比べる。
 #[test]
@@ -1234,6 +1233,27 @@ fn gif_frames_compose_like_the_image_crate_on_random_gifs() {
             }
             Err(_) => expected_error = true,
         }
+        // 静止画の役割の先頭フレーム（RGBA）も、imageクレートの先頭フレームと同じ。フレームがなければ
+        // 「中身がない」、先頭フレームの前で壊れていれば失敗。
+        match (
+            super::gif::first_frame(File::open(&path).unwrap(), LIMIT),
+            expected.first(),
+        ) {
+            (Ok(first), Some(expected)) => assert!(
+                first.pixels == expected.buffer().as_raw()[..],
+                "case {case}: first frame"
+            ),
+            (Err(refused), None) => assert_eq!(
+                refused == Refused::Empty,
+                !expected_error,
+                "case {case}: first frame failure"
+            ),
+            (first, expected) => panic!(
+                "case {case}: first frame {:?} against {:?}",
+                first.err(),
+                expected.map(|_| "a frame")
+            ),
+        }
         let actual = match super::gif::GifFrames::open(File::open(&path).unwrap(), LIMIT) {
             Ok((mut frames, file)) => gif_all(&mut frames, file),
             Err(refused) => vec![Err(refused)],
@@ -1271,5 +1291,47 @@ fn gif_frames_compose_like_the_image_crate_on_random_gifs() {
          {unpaletted} of {stripped} without a global palette failed"
     );
     assert!(compared > 1000 && unpaletted > 0 && unpaletted < stripped);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// imageクレートが読める形式でも、対応形式（PNG・JPEG・GIF・WebP・BMP・TIFF・ICO）の外は、中身から
+/// 判定しても拡張子から決めても、調べる・復号のどちらでも断る（「壊れている」。形式が分からない入力と
+/// 同じ）。imageクレートのfeatureの宣言は実際のビルドを絞らない（ワークスペースでgpuiの既定のfeatureと
+/// 統合される）ので、通す形式はコードで決める。中身はPNM・QOI・Farbfeldの1×1の画像。
+#[test]
+fn image_crate_formats_outside_the_supported_ones_are_refused() {
+    let pnm = b"P1\n1 1\n0\n".to_vec();
+    let mut qoi = b"qoif".to_vec();
+    qoi.extend_from_slice(&1u32.to_be_bytes());
+    qoi.extend_from_slice(&1u32.to_be_bytes());
+    qoi.extend_from_slice(&[4, 0, 0xfe, 10, 20, 30, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let mut farbfeld = b"farbfeld".to_vec();
+    farbfeld.extend_from_slice(&1u32.to_be_bytes());
+    farbfeld.extend_from_slice(&1u32.to_be_bytes());
+    farbfeld.extend_from_slice(&[0xff; 8]);
+    let folder = folder("unsupported");
+    let cases = [
+        ("pnm.png", &pnm),
+        ("qoi.png", &qoi),
+        ("farbfeld.png", &farbfeld),
+        ("image.pbm", &pnm),
+        ("image.qoi", &qoi),
+        ("image.ff", &farbfeld),
+        ("farbfeld.exr", &farbfeld),
+        ("qoi.tga", &qoi),
+    ];
+    for (name, bytes) in cases {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(
+            matches!(probed(&path), Err(Refused::Corrupt(_))),
+            "{name}: probe {:?}",
+            probed(&path)
+        );
+        assert!(
+            matches!(decode_with(&path, LIMIT), Err(Refused::Corrupt(_))),
+            "{name}: decode"
+        );
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }

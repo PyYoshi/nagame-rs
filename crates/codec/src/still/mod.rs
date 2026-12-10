@@ -27,7 +27,7 @@ use crate::{
 };
 pub(crate) use helper::rules as helper_rules;
 pub use helper::run as run_helper;
-use nagame_helper::{Band, Class, Exchange, Launch, Protocol, Settings, printable};
+use nagame_helper::{Band, Class, Exchange, Inherit, Launch, Protocol, Settings, printable};
 use serde::{Deserialize, Serialize};
 use std::{
     os::fd::OwnedFd,
@@ -39,8 +39,16 @@ use std::{
 pub const ROLE: &str = "still";
 /// 1辺の上限（GPUIのテクスチャの上限）。
 pub const MAX_SIDE: u32 = crate::decode::MAX_SIDE;
-/// libheifのタイルの並列度の上限（移行前の本体と同じ、libheifの既定の4）。
+/// libheifのタイルの並列度の上限（libheifの既定の4）。CPUの数まで上げるとスレッドが数百本になり、
+/// スレッドの数の上限と `RLIMIT_DATA` の式（スレッドのスタックを数える）の根拠が変わるので、上げない。
 const MAX_TILES: usize = 4;
+/// 本体の環境から静止画の補助プロセスへ写す変数（基盤の共通の表に足す）。`LIBHEIF_PLUGIN_PATH` は、
+/// 配布物（AppImage）の `AppRun` が同梱のlibheifのプラグインを指すために設定する（なければlibheifは
+/// 組み込みの場所を探し、ホストのプラグインを読み込むか、AVIF・HEICを復号できない）。
+pub(crate) const INHERITED: Inherit = Inherit {
+    always: &["LIBHEIF_PLUGIN_PATH"],
+    profiling: &[],
+};
 /// [`Client::new`] が受け付ける並列度Pの上限（安全のための値）。本体はPを32までに抑えて渡す
 /// （`RLIMIT_DATA` の余裕から。src/still.rsの `MAX_PARALLELISM`）。
 const MAX_PARALLELISM: usize = 256;
@@ -85,7 +93,7 @@ pub(crate) fn data_limit(limit: u64) -> u64 {
     limit.saturating_mul(DATA_FACTOR).saturating_add(DATA_EXTRA)
 }
 
-/// 並列度Pのときのlibheifのタイルの並列度T（min(P, 4)。移行前の本体と同じ並列度を超えない）。
+/// 並列度Pのときのlibheifのタイルの並列度T（min(P, 4)。libheifの既定の並列度を超えない）。
 fn tiles(parallelism: usize) -> usize {
     parallelism.clamp(1, MAX_TILES)
 }
@@ -232,7 +240,7 @@ impl Client {
     pub fn new(launch: Launch, limit: u64, transfer_limit: u64, parallelism: usize) -> Self {
         let threads = parallelism.clamp(1, MAX_PARALLELISM);
         Self {
-            launch: launch.parallelism(threads),
+            launch: launch.parallelism(threads).inherit(INHERITED),
             probe_timeout: PROBE_TIMEOUT,
             decode_timeout: DECODE_TIMEOUT,
             // 静止画の役割は、準備できないと答えない（答えたら起動の失敗として扱う）。

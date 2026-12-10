@@ -6,8 +6,9 @@
 //!   補助プロセスへ渡すファイルは [`open_input`] で開く（検査を通った [`Input`] だけを渡せる）。画素は本体が作る転送バッファーで、
 //!   [`Exchange::receive`] が帯（[`Band`]）ごとに頼んで読む。
 //! - 補助プロセス側: [`Connection::accept`] で本体とつながり、役割の準備の後に
-//!   [`Connection::restrict`] で権限を絞ってから、[`Connection::ready`] で準備完了を返す。出力は
-//!   [`Outgoing`] が持ち、頼まれた帯を転送バッファーへ書く。
+//!   [`Connection::restrict`] で権限を絞ってから、[`Connection::ready`] で準備完了を返し、
+//!   [`Connection::serve`] で要求に応え続ける。出力は [`Outgoing`] が持ち、頼まれた帯を転送バッファーへ
+//!   書く。
 //!
 //! 設計はdocs/decode-isolation.mdを参照。
 
@@ -21,10 +22,12 @@ pub mod probe;
 pub mod sandbox;
 mod transfer;
 
-pub use child::{Connection, Ended, affinity_count, release_free_memory, tune_allocator};
-pub use files::{Input, open_input};
+pub use child::{
+    Afterwards, Connection, Ended, affinity_count, release_free_memory, tune_allocator,
+};
+pub use files::{Input, on_pseudo_file_system, open_input};
 pub use lane::{Class, Error, Exchange, Identity, Lane, Protocol, Settings, printable};
-pub use launch::{Launch, requested_role};
+pub use launch::{COMMON, Inherit, Launch, requested_role};
 #[cfg(any(test, feature = "probe"))]
 pub use transfer::Slot;
 pub use transfer::{Band, Outgoing};
