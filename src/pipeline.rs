@@ -101,8 +101,8 @@ fn render_page(
 ) -> Result<Arc<Loaded>, String> {
     let page = entry.page.ok_or(tr!("pdf-page-error"))?;
     let pressure = memory::under_pressure();
-    let rendered =
-        pdf::render(&entry.path, page.index, mode, class, cancelled).map_err(pdf::message)?;
+    let rendered = pdf::render(&entry.path, page.index, mode, class, cancelled)
+        .map_err(crate::failure::message)?;
     let (width, height) = rendered.pixels.dimensions();
     let mut loaded = Loaded::from_decoded(decoder::Decoded {
         frames: vec![image::Frame::new(rendered.pixels)],
@@ -422,7 +422,7 @@ fn rotate(page: &Arc<Loaded>, turns: u8) -> Result<Arc<Loaded>, String> {
                 .ok_or(tr!("frame-missing"))?
                 .to_vec(),
         )
-        .ok_or(tr!("image-size-invalid"))?;
+        .ok_or(tr!("dimensions-invalid"))?;
         let pixels = match turns % 4 {
             1 => image::imageops::rotate90(&pixels),
             2 => image::imageops::rotate180(&pixels),
@@ -1021,7 +1021,7 @@ mod manga_tests {
         let rejected = results
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        assert_eq!(rejected.result.err(), Some(tr!("image-size-invalid")));
+        assert_eq!(rejected.result.err(), Some(tr!("dimensions-invalid")));
         loader.send(request(2, None)).unwrap();
         let next = results
             .recv_timeout(std::time::Duration::from_secs(10))

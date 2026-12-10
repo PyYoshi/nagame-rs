@@ -3637,8 +3637,11 @@ dependencies = [
 name = "nagame-codec"
 version = "0.1.0"
 dependencies = [
+ "hayro-jpeg2000",
  "image",
+ "jxl",
  "libc",
+ "libheif-rs",
  "nagame-helper",
  "pdfium-render",
  "serde",

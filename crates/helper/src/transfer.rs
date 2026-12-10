@@ -47,6 +47,57 @@ use std::{
 const PAGE: u64 = 4096;
 /// 0で埋めるときに1回で書く量。
 const ZEROS: usize = 1 << 20;
+/// この長さ以上の帯は、本体が読むとき（[`Retained::append`]）と補助プロセスが写すとき
+/// （[`Outgoing::write_owned`]）に、範囲を分けて複数のスレッドで扱う。読み取りの時間の大半は
+/// 受け取り先の新しいページの確保で、スレッドに分けると並べて進む（32 MiBの帯で5.4→3.1 ms、
+/// 183 MiBで26.4→12.9 ms。4本、2026-12-10の計測）。
+const SPLIT_FROM: usize = 8 << 20;
+/// 本体が帯を分けて読むスレッドの数の上限。
+const READERS: usize = 4;
+
+/// 本体が帯を分けて読むスレッドの数（min(4, 本体の並列度)）。
+fn readers() -> usize {
+    static READERS_COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READERS_COUNT.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(READERS))
+    })
+}
+
+/// lengthを、4096の倍数の境界でparts個以下の範囲に分けたときの、1つの範囲の長さ（最後は短い）。
+fn part_length(length: usize, parts: usize) -> usize {
+    length
+        .div_ceil(parts.max(1))
+        .next_multiple_of(PAGE as usize)
+        .max(1)
+}
+
+/// fileのoffsetから、未初期化の領域intoの全体を読む（読み切れなければ失敗）。
+fn read_uninit(file: &File, into: &mut [std::mem::MaybeUninit<u8>], offset: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < into.len() {
+        // SAFETY: intoの残りの範囲（done..）へ、その長さまでだけ書かせる。preadは書いたバイト数を
+        // 返し、書いていない部分には触れない。
+        let read = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                into[done..].as_mut_ptr().cast(),
+                into.len() - done,
+                (offset + done as u64) as libc::off_t,
+            )
+        };
+        match read {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read if read < 0 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            read => done += read as usize,
+        }
+    }
+    Ok(())
+}
 
 /// 帯の要求: 出力（番号が `output`）の `offset` から `length` バイトを、転送バッファー（IDが
 /// `buffer`）の先頭へ書く。`offset` が0の帯は新しい出力を作らせ、続きの帯は補助プロセスが持って
@@ -182,7 +233,66 @@ impl Retained {
         }
     }
 
-    /// 先頭のinto.len()バイト（補助プロセスが書いた帯）をintoへ読む。
+    /// 先頭のlengthバイト（補助プロセスが書いた帯）を、outputの後ろへ読み足す。outputの未使用の
+    /// 容量はlength以上あること。8 MiB以上の帯は、重ならない範囲に分けて最大4本のスレッドで読む
+    /// （0で埋めてから分けない。ページの確保を並べて進めるため）。どこか1つでも読めなければ、
+    /// outputの長さは変えずに失敗する（中途半端な帯を返さない）。スレッドを作れなければ、帯全体を
+    /// 呼んだスレッドで読む。
+    pub(crate) fn append(&mut self, output: &mut Vec<u8>, length: usize) -> io::Result<()> {
+        let buffer = self
+            .buffer
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no buffer"))?;
+        if length as u64 > buffer.size || output.capacity() - output.len() < length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "larger than the buffer or the output",
+            ));
+        }
+        let file = &buffer.own;
+        let spare = &mut output.spare_capacity_mut()[..length];
+        let threads = if length >= SPLIT_FROM { readers() } else { 1 };
+        if threads <= 1 {
+            read_uninit(file, spare, 0)?;
+        } else {
+            let part = part_length(length, threads);
+            let spawned = std::thread::scope(|scope| {
+                let mut readers = Vec::new();
+                for (index, range) in spare.chunks_mut(part).enumerate() {
+                    let offset = (index * part) as u64;
+                    match std::thread::Builder::new()
+                        .spawn_scoped(scope, move || read_uninit(file, range, offset))
+                    {
+                        Ok(reader) => readers.push(reader),
+                        // スレッドを作れなかった。作れた分を待ってから、帯全体を1本で読み直す。
+                        Err(_) => break,
+                    }
+                }
+                let all = readers.len() == length.div_ceil(part);
+                let read = readers.into_iter().try_for_each(|reader| {
+                    reader
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                });
+                read.map(|()| all)
+            })?;
+            if !spawned {
+                read_uninit(file, spare, 0)?;
+            }
+        }
+        // 台帳の更新（確保されたページの量）は長さを伸ばす前に行う（失敗したら長さを変えずに返る）。
+        self.account()?;
+        // SAFETY: 未使用の容量の先頭lengthバイトを、重ならない範囲（chunks_mut）に分けて、どの範囲も
+        // 最後まで読み切った（どれか1つでも失敗したら上で戻り、長さは変えない）。合計は帯の長さ
+        // lengthで、容量の内側にある。
+        unsafe {
+            output.set_len(output.len() + length);
+        }
+        Ok(())
+    }
+
+    /// 先頭のinto.len()バイト（補助プロセスが書いた帯）をintoへ読む（テスト用）。
+    #[cfg(test)]
     pub(crate) fn read(&mut self, into: &mut [u8]) -> io::Result<()> {
         let buffer = self
             .buffer
@@ -284,14 +394,34 @@ impl AsFd for Slot<'_> {
 }
 
 /// 補助プロセス側の、いま運んでいる出力（1つだけ）と転送バッファーのマッピング。
-#[derive(Default)]
 pub struct Outgoing {
     /// 帯に分けて運んでいる途中の出力（番号と、自分のヒープの中身。`RLIMIT_DATA` に数えられる）。
     output: Option<(u64, Vec<u8>)>,
     mapped: Mapped,
+    /// 8 MiB以上の帯を写すスレッドの数（[`Outgoing::with_places`]。既定は1本）。
+    places: usize,
+}
+
+impl Default for Outgoing {
+    fn default() -> Self {
+        Self {
+            output: None,
+            mapped: Mapped::default(),
+            places: 1,
+        }
+    }
 }
 
 impl Outgoing {
+    /// [`Outgoing::write_owned`] が8 MiB以上の帯を、places本のスレッドに分けて写す（スレッドを作れる
+    /// 役割だけが使う。既定は1本）。スレッドを作れなければ、呼んだスレッドで写す。
+    pub fn with_places(places: usize) -> Self {
+        Self {
+            places: places.max(1),
+            ..Self::default()
+        }
+    }
+
     /// bandを転送バッファーの先頭へ書く。fdは要求に付いていた転送バッファーの記述子。totalは出力の
     /// 大きさ。bandの `offset` が0なら新しい出力をmakeで作る。出力全体が1つの帯なら転送バッファーへ
     /// 直接作り、そうでなければ自分のヒープに作って持つ。makeは渡した領域の全バイトを書くこと
@@ -328,7 +458,9 @@ impl Outgoing {
     /// 失敗）をそのまま持ち、帯を転送バッファーへ写すときに `place(出力の帯, バッファーの帯)` を
     /// 呼ぶ（並べ替えながら写す。1つの帯でも複数の帯でも同じ経路で、出力のためにもう1つ確保しない）。
     /// placeは長さを変えない並べ替えだけ（帯の境界は4096の倍数で、3の倍数ではない）。RGB等は、makeの
-    /// 中で4バイトの画素へ広げてから返す。
+    /// 中で4バイトの画素へ広げてから返す。placeは、4096の倍数の境界で分けたどの範囲にも独立に呼べる
+    /// こと（8 MiB以上の帯は、範囲に分けて [`Outgoing::with_places`] の本数のスレッドで呼ぶ）と、同じ
+    /// 範囲に何度呼んでも同じ結果になること（スレッドを作れなければ、帯全体に呼び直す）。
     /// 1つの帯で終わる出力は、写した直後に捨てる。
     pub fn write_owned<E>(
         &mut self,
@@ -336,7 +468,7 @@ impl Outgoing {
         fd: Option<OwnedFd>,
         total: u64,
         make: impl FnOnce() -> Result<Vec<u8>, E>,
-        place: impl Fn(&[u8], &mut [u8]),
+        place: impl Fn(&[u8], &mut [u8]) + Sync,
     ) -> io::Result<Result<(), E>> {
         let size = self.start(band, total)?;
         if band.offset == 0 {
@@ -379,7 +511,7 @@ impl Outgoing {
         band: Band,
         fd: Option<OwnedFd>,
         total: u64,
-        place: impl Fn(&[u8], &mut [u8]),
+        place: impl Fn(&[u8], &mut [u8]) + Sync,
     ) -> io::Result<()> {
         let (start, length) = (band.offset as usize, band.length as usize);
         let Some((_, output)) = self
@@ -390,7 +522,31 @@ impl Outgoing {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no output"));
         };
         let target = self.mapped.get(band.buffer, fd, length)?;
-        place(&output[start..start + length], target);
+        let from = &output[start..start + length];
+        if length < SPLIT_FROM || self.places <= 1 {
+            place(from, target);
+        } else {
+            let part = part_length(length, self.places);
+            let place = &place;
+            let spawned = std::thread::scope(|scope| {
+                let mut all = true;
+                for (from, to) in from.chunks(part).zip(target.chunks_mut(part)) {
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, move || place(from, to))
+                        .is_err()
+                    {
+                        all = false;
+                        break;
+                    }
+                }
+                all
+            });
+            // スレッドを作れなかった（上限・資源）。帯全体を呼んだスレッドで写し直す（placeは同じ
+            // 範囲に何度呼んでも同じ結果）。
+            if !spawned {
+                place(from, target);
+            }
+        }
         if band.offset + band.length == total {
             self.output = None;
         }
@@ -690,7 +846,7 @@ mod tests {
         let id = slot.id();
         let fd = || Some(slot.as_fd().try_clone_to_owned().unwrap());
         // RGBAをBGRAへ並べ替えながら写す。写した回数（バイト）も数える。
-        let placed = std::cell::Cell::new(0);
+        let placed = AtomicU64::new(0);
         let place = |from: &[u8], to: &mut [u8]| {
             for (from, to) in from
                 .as_chunks::<4>()
@@ -700,12 +856,12 @@ mod tests {
             {
                 *to = [from[2], from[1], from[0], from[3]];
             }
-            placed.set(placed.get() + from.len());
+            placed.fetch_add(from.len() as u64, Ordering::Relaxed);
         };
         let rgba = |bytes: usize| pattern(bytes);
         let mut outgoing = Outgoing::default();
         for (output, total) in [(1, 3 * size - 8), (2, size), (3, 8)] {
-            placed.set(0);
+            placed.store(0, Ordering::Relaxed);
             let mut received = Vec::new();
             let mut offset = 0;
             while offset < total {
@@ -721,7 +877,7 @@ mod tests {
                 offset += length;
             }
             // 全域に1回ずつ掛かり、写し終えたら出力を捨てる。
-            assert_eq!(placed.get(), total as usize);
+            assert_eq!(placed.load(Ordering::Relaxed), total);
             assert!(outgoing.output.is_none());
             let mut expected = rgba(total as usize);
             for pixel in expected.as_chunks_mut::<4>().0 {
@@ -775,5 +931,90 @@ mod tests {
         // 通常のファイルでない記述子はマッピングしない。
         let (pipe, _) = std::io::pipe().unwrap();
         assert!(mapped.get(100, Some(pipe.into()), 1).is_err());
+    }
+
+    /// RGBAをBGRAへ並べ替えながら写す。
+    fn swap(from: &[u8], to: &mut [u8]) {
+        for (from, to) in from
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(to.as_chunks_mut::<4>().0)
+        {
+            *to = [from[2], from[1], from[0], from[3]];
+        }
+    }
+
+    #[test]
+    fn large_bands_are_read_in_parts_like_one_read() {
+        const MIB: usize = 1 << 20;
+        let size = 16 * MIB as u64 + 8192;
+        let (mut retained, _) = retained();
+        let slot = retained.slot(size).unwrap();
+        let mut file = File::from(slot.as_fd().try_clone_to_owned().unwrap());
+        let content = pattern(size as usize);
+        std::io::Write::write_all(&mut file, &content).unwrap();
+        // 8 MiBちょうど・前後、スレッドの数で割り切れない長さ、バッファー全体。
+        for length in [
+            8 * MIB - 4096,
+            8 * MIB,
+            8 * MIB + 4,
+            8 * MIB + 4096 * 3 + 12,
+            size as usize,
+        ] {
+            let mut output = Vec::with_capacity(length + 7);
+            output.extend_from_slice(&[9; 7]);
+            retained.append(&mut output, length).unwrap();
+            let mut one = vec![0; length];
+            retained.read(&mut one).unwrap();
+            assert_eq!(output.len(), 7 + length);
+            assert_eq!(output[..7], [9; 7]);
+            assert!(output[7..] == one[..], "{length}");
+            assert!(output[7..] == content[..length], "{length}");
+        }
+        // 容量が足りない、バッファーより長い帯は、長さを変えずに断る。
+        let mut short = Vec::with_capacity(16);
+        assert!(retained.append(&mut short, 4096).is_err());
+        assert!(short.is_empty());
+        let mut long = Vec::with_capacity(size as usize + 4096);
+        assert!(retained.append(&mut long, size as usize + 4096).is_err());
+        assert!(long.is_empty());
+    }
+
+    #[test]
+    fn large_bands_are_placed_in_parts_like_one_thread() {
+        const MIB: u64 = 1 << 20;
+        // 転送バッファー（9 MiB）より大きい出力を、帯に分けて写す。どの帯も8 MiB以上か端数。
+        let size = 9 * MIB;
+        let (mut retained, _) = retained();
+        let slot = retained.slot(size).unwrap();
+        let id = slot.id();
+        let fd = || Some(slot.as_fd().try_clone_to_owned().unwrap());
+        for total in [2 * size - 4096 * 5 - 8, size, 8 * MIB + 12] {
+            let mut results = Vec::new();
+            for (output, places) in [(1, 1), (2, 3), (3, 4)] {
+                let mut outgoing = Outgoing::with_places(places);
+                let mut received = Vec::new();
+                let mut offset = 0;
+                while offset < total {
+                    let length = (total - offset).min(size);
+                    let make = || Ok::<_, ()>(pattern(total as usize));
+                    outgoing
+                        .write_owned(band(id, output, offset, length), fd(), total, make, swap)
+                        .unwrap()
+                        .unwrap();
+                    let mut part = vec![0; length as usize];
+                    retained.read(&mut part).unwrap();
+                    received.extend(part);
+                    offset += length;
+                }
+                results.push(received);
+            }
+            let mut expected = pattern(total as usize);
+            swap(&expected.clone(), &mut expected);
+            for received in &results {
+                assert!(*received == expected, "{total}");
+            }
+        }
     }
 }

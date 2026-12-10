@@ -61,9 +61,11 @@ lto = "thin"
 xattr = { path = "vendor/xattr" }
 
 
+# 移行の間だけ、本体内の復号と補助プロセス経由の復号を交互に計る（段階3cで消す）。補助プロセス
+# 経由だけの計測は nagame-codec の decode-bench。
 [[bin]]
-name = "decode-bench"
-path = "src/bin/decode-bench.rs"
+name = "decode-compare"
+path = "src/bin/decode-compare.rs"
 test = false
 
 [dev-dependencies]

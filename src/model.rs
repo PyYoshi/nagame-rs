@@ -145,7 +145,7 @@ impl Album {
 
     /// PDFのページ列。ページ数と寸法は補助プロセスで一度に取得する。
     fn open_document(path: &Path) -> Result<Self, String> {
-        let pages = crate::pdf::open(path).map_err(crate::pdf::message)?;
+        let pages = crate::pdf::open(path).map_err(crate::failure::message)?;
         Ok(Self {
             directory: path.to_path_buf(),
             entries: pages
@@ -672,7 +672,12 @@ mod document_tests {
         // 同階層の隣接移動では、空の一覧として移って理由を示し、次の移動でその先へ進める。
         let broken = first.folder(1, true).unwrap();
         assert!(broken.directory.ends_with("vol2-broken.pdf") && broken.entries.is_empty());
-        assert_eq!(broken.failure, Some(tr!("pdf-corrupt")));
+        assert_eq!(
+            broken.failure,
+            Some(crate::failure::message(nagame_codec::Failure::Corrupt(
+                None
+            )))
+        );
         assert!(
             broken
                 .folder(1, true)

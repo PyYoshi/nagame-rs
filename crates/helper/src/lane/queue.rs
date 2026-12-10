@@ -1,15 +1,15 @@
 //! 未着手の要求の列。
 
 use super::{Class, Error, Protocol, Task};
+use crate::Input;
 use std::{
     collections::VecDeque,
-    fs::File,
     sync::{Arc, atomic::AtomicBool},
 };
 
 pub(crate) struct Job<P: Protocol> {
     pub(crate) class: Class,
-    pub(crate) file: File,
+    pub(crate) file: Input,
     pub(crate) part: Option<u32>,
     pub(crate) task: Task<P>,
     /// 呼び出し側が待つのをやめた。未着手なら処理しない。

@@ -249,15 +249,11 @@ settings-path-invalid = 設定の保存先が不正です
 
 frame-missing = 画像フレームがありません
 
-image-size-invalid = 画像サイズが不正です
-
 spread-data-missing = 漫画画像のデータがありません
 
 image-data-missing = 画像データがありません
 
 no-frames = 画像にフレームがありません
-
-image-limit = 画像の展開サイズが上限（{ $limit } MiB）を超えています
 
 heif-limit = HEIF画像の展開サイズが上限を超えています
 
@@ -267,11 +263,21 @@ icns-no-image = ICNSに表示できる画像がありません
 
 icon-data-corrupt = アイコンの画像データが壊れています
 
-image-too-large = 画像が大きすぎます
-
 jxl-incomplete = JPEG XLのデータが途中で終わっています
 jxl-memory-limit = JPEG XLの復号に必要なメモリーが上限（{ $limit } MiB）を超えています
 jxl-data-corrupt = JPEG XLのデータが壊れています
+
+# 読み込みの失敗（nagame_codec::Failure。src/failure.rs）。画像とPDFで共通。
+file-unreadable = ファイルを読み込めません
+file-corrupt = ファイルが壊れているか、読み込めない形式です
+file-corrupt-detail = ファイルが壊れているか、読み込めない形式です（{ $error }）
+nothing-to-show = 表示できる内容がありません
+decode-crashed = 読み込みの処理が異常終了しました（メモリーの上限を超えた可能性があります）
+decode-timeout = 読み込みが時間内に終わりませんでした
+decoded-size-limit = 展開後の大きさが上限（{ $limit } MiB）を超えています
+too-large = 大きすぎて表示できません
+dimensions-invalid = 寸法が不正です
+loading-cancelled = 読み込みを中止しました
 
 save-extension = 保存形式を拡張子で指定してください（PNG/JPEG/GIF/BMP/WebP/TIFF/ICO）
 
@@ -365,14 +371,9 @@ window-state-x11-not-found = NagameのX11ウィンドウが見つかりません
 window-state-directory-missing = ウィンドウ状態の保存先ディレクトリがありません
 
 pdf-library-missing = PDFを表示するためのPDFiumが見つかりません
-pdf-helper-start-failed = 補助プロセスを起動できません
+helper-start-failed = 補助プロセスを起動できません
 pdf-encrypted = パスワードで保護されたPDFは開けません
-pdf-corrupt = PDFとして読み込めません
-pdf-empty = PDFにページがありません
 pdf-page-error = PDFのページを描画できません
-pdf-crashed = PDFの描画処理が異常終了しました
-pdf-timeout = PDFのページの描画が時間内に終わりませんでした
-pdf-io = PDFファイルを読み込めません
 
 # 情報画面の数値（ページ番号・寸法など）は区切り付きの文字列で渡すため、複数形の選択には使えない。
 pdf-information = ファイル: { $path }

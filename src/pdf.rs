@@ -1,10 +1,9 @@
 //! PDFの補助プロセスのクライアント（`nagame_codec::pdf`）を使う本体側の層。
 //! PDFiumは補助プロセスだけがロードし、本体はページ数・寸法と、検査済みのBGRAの画素だけを
-//! 受け取る。失敗の種類の翻訳と、補助プロセスのメモリー上限・転送バッファーを保持する上限の
-//! 決定を受け持つ。
+//! 受け取る。補助プロセスのメモリー上限・転送バッファーを保持する上限の決定を受け持つ（失敗の
+//! 種類の翻訳は `failure`）。
 
-use crate::i18n::tr;
-use nagame_codec::{Launch, pdf::Client};
+use nagame_codec::{Failure, Launch, pdf::Client};
 use std::{
     path::Path,
     sync::{
@@ -15,23 +14,7 @@ use std::{
 
 #[cfg(any(test, feature = "ui-smoke"))]
 pub use nagame_codec::pdf::synthetic;
-pub use nagame_codec::pdf::{Class, Failure, MAX_SIDE, Mode, Rendered, is_pdf};
-
-/// 利用者へ示す文言。
-pub fn message(failure: Failure) -> String {
-    match failure {
-        Failure::Library => tr!("pdf-library-missing"),
-        Failure::Startup => tr!("pdf-helper-start-failed"),
-        Failure::Encrypted => tr!("pdf-encrypted"),
-        Failure::Corrupt => tr!("pdf-corrupt"),
-        Failure::Empty => tr!("pdf-empty"),
-        Failure::Page => tr!("pdf-page-error"),
-        Failure::Crashed => tr!("pdf-crashed"),
-        Failure::Timeout => tr!("pdf-timeout"),
-        Failure::Io => tr!("pdf-io"),
-        Failure::Cancelled => "cancelled".into(),
-    }
-}
+pub use nagame_codec::pdf::{Class, MAX_SIDE, Mode, Rendered, is_pdf};
 
 /// PDFを開き、ページごとの論理寸法を返す。一覧の解決（バックグラウンド）から呼ぶ。
 pub fn open(path: &Path) -> Result<Vec<[f32; 2]>, Failure> {
@@ -125,7 +108,8 @@ fn launch() -> Launch {
 }
 
 #[cfg(test)]
-mod tests {
+// helper_equivalenceが使うのでpub(crate)にしている（段階3cでhelper_equivalenceと一緒に戻す）。
+pub(crate) mod tests {
     /// テスト用の補助プロセスとして起動されたことを示す環境変数（値は役割の名前）。
     pub const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
 

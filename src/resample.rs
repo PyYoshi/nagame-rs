@@ -105,7 +105,7 @@ fn redraw(
             &cancelled,
         )
         .map(|rendered| rendered.pixels)
-        .map_err(pdf::message)
+        .map_err(crate::failure::message)
     };
     let pixels = match vector.spread {
         None => draw(vector.page, width, height)?,
@@ -167,7 +167,7 @@ fn resize(
             u32::from(dimensions.height),
             bytes.to_vec(),
         )
-        .ok_or(tr!("image-size-invalid"))?;
+        .ok_or(tr!("dimensions-invalid"))?;
         let pixels = if algorithm == Algorithm::Nearest {
             image::imageops::resize(&original, width, height, algorithm.filter())
         } else {

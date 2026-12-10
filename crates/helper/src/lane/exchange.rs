@@ -1,16 +1,15 @@
 //! 仲介スレッドの処理（[`Service`]）と、1件の仕事の間の補助プロセスとの会話（[`Exchange`]）。
 
 use super::{
-    Class, Error, Identity, Job, Message, Protocol, Queue, Settings, Strikebook,
+    Class, Error, Job, Message, Protocol, Queue, Settings, Strikebook,
     helper::{CallError, Helper, crowded, not_started, printable},
     strikes::Target,
 };
 use crate::{
-    Launch, ipc,
+    Input, Launch, ipc,
     transfer::{Band, Retained, Slot},
 };
 use std::{
-    fs::File,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     sync::{
         Arc,
@@ -162,7 +161,7 @@ impl<P: Protocol> Service<P> {
             task,
             abandoned,
         } = job;
-        let Some(identity) = Identity::of(&file) else {
+        let Some(identity) = file.identity() else {
             return task(Err(Error::Io));
         };
         let key = (identity, part);
@@ -191,6 +190,7 @@ impl<P: Protocol> Service<P> {
             sent: None,
             data_limit: None,
             failed: None,
+            resend_input: false,
         }));
     }
 
@@ -215,8 +215,8 @@ impl<P: Protocol> Service<P> {
 pub struct Exchange<'a, P: Protocol> {
     service: &'a mut Service<P>,
     input: &'a mpsc::Receiver<Message<P>>,
-    /// 仕事の対象。最初の要求に付けて送る。
-    file: &'a File,
+    /// 仕事の対象（[`open_input`](crate::open_input) で検査したもの）。最初の要求に付けて送る。
+    file: &'a Input,
     key: Target,
     class: Class,
     /// 仕事を始めた時刻（待つ人がいない仕事と先読みを止める判断に使う）。
@@ -228,19 +228,45 @@ pub struct Exchange<'a, P: Protocol> {
     data_limit: Option<u64>,
     /// 失敗したやり取り。以後のやり取りも同じ失敗にする。
     failed: Option<Error>,
+    /// 次に送る要求に、仕事の対象をもう一度付ける（[`Exchange::attach_input`]）。
+    resend_input: bool,
 }
 
 impl<'a, P: Protocol> Exchange<'a, P> {
-    /// requestを送り、timeoutまでに届いた応答と、付いていた記述子を返す。fdsは追加で送る記述子
-    /// （最初の要求では、仕事の対象と合わせて2つまで。超えたら送らずにInvalid）。応答がlimit
-    /// バイトより長ければ異常終了とする。最初の要求の前に補助プロセスを起動し（止めてあれば動かし）、
-    /// RLIMIT_DATAのソフトリミットを設定する。送れなければ（待機中に終わっていた）起動し直して
-    /// 1回だけ送り直す。2回目以降の要求は送り直さず、送れなければ異常終了とする。待つ人がいなく
-    /// なった仕事が長引き、別の要求が待っていれば、応答の途中でも補助プロセスを止めて中止にする
-    /// （[`Settings::preempt_prefetch`] なら、上位の要求を待たせている先読みも、待つ人がいても
-    /// 止める。時間は仕事の開始から数える）。補助プロセスのスレッドが [`Settings::max_threads`] を
-    /// 超えたら（数を読めなければ）止めて異常終了とする。
+    /// requestを送り、timeoutまでに届いた応答と、付いていた記述子を返す。補助プロセスへ付けて送る
+    /// 記述子は、最初の要求と [`Exchange::attach_input`] の後の要求に付く仕事の対象（[`Input`]）だけ
+    /// （画素の転送バッファーは [`Exchange::receive`] が付ける）。任意の記述子を付けて送る公開の手段は
+    /// ない。応答がlimitバイトより長ければ異常終了とする。最初の要求の前に補助プロセスを起動し
+    /// （止めてあれば動かし）、RLIMIT_DATAのソフトリミットを設定する。送れなければ（待機中に終わって
+    /// いた）起動し直して1回だけ送り直す。2回目以降の要求は送り直さず、送れなければ異常終了とする。
+    /// 待つ人がいなくなった仕事が長引き、別の要求が待っていれば、応答の途中でも補助プロセスを止めて
+    /// 中止にする（[`Settings::preempt_prefetch`] なら、上位の要求を待たせている先読みも、待つ人が
+    /// いても止める。時間は仕事の開始から数える）。補助プロセスのスレッドが
+    /// [`Settings::max_threads`] を超えたら（数を読めなければ）止めて異常終了とする。
     pub fn call(
+        &mut self,
+        request: &P::Request,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<(P::Response, Vec<OwnedFd>), Error> {
+        self.send(request, &[], timeout, limit)
+    }
+
+    /// 試験用: [`Exchange::call`] に、追加の記述子fdsを付けて送る（最初の要求では、仕事の対象と
+    /// 合わせて2つまで。超えたら送らずにInvalid）。製品のビルドからは呼べない。
+    #[cfg(any(test, feature = "probe"))]
+    pub fn call_with_descriptors_for_tests(
+        &mut self,
+        request: &P::Request,
+        fds: &[BorrowedFd<'_>],
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<(P::Response, Vec<OwnedFd>), Error> {
+        self.send(request, fds, timeout, limit)
+    }
+
+    /// requestにfds（仕事の対象の後に並ぶ追加の記述子）を付けて送り、応答を待つ。
+    fn send(
         &mut self,
         request: &P::Request,
         fds: &[BorrowedFd<'_>],
@@ -255,6 +281,15 @@ impl<'a, P: Protocol> Exchange<'a, P> {
     /// 仕事の種類。
     pub fn class(&self) -> Class {
         self.class
+    }
+
+    /// 次のやり取り（[`Exchange::call`]、または [`Exchange::receive`] の最初の帯）の要求に、仕事の
+    /// 対象のファイルの記述子をもう一度付ける（最初の要求には必ず付く）。記述子は転送バッファーの記述子より前に
+    /// 並ぶ。補助プロセスが入力のファイルを要求をまたいで持たない役割で、2つ目の要求にも対象が要る
+    /// ときに使う。印はそのやり取りだけのもので、要求を送る前に失敗しても（転送バッファーを用意
+    /// できない、空の出力など）、続くやり取りへ持ち越さない。
+    pub fn attach_input(&mut self) {
+        self.resend_input = true;
     }
 
     /// この会話の最初の要求を送った時刻（補助プロセスの起動を含まない）。まだ送っていなければNone。
@@ -287,13 +322,19 @@ impl<'a, P: Protocol> Exchange<'a, P> {
         mut request: impl FnMut(Band) -> P::Request,
         mut accept: impl FnMut(P::Response, Vec<OwnedFd>) -> Result<(), E>,
     ) -> Result<Vec<u8>, E> {
+        // 対象を付け直す印は最初の帯のもの。帯を送る前に失敗しても持ち越さない。
+        let attach = std::mem::take(&mut self.resend_input);
         let length = usize::try_from(bytes).map_err(|_| Error::Invalid)?;
         if length == 0 {
             return Err(Error::Invalid.into());
         }
         self.service.outputs += 1;
         let output_id = self.service.outputs;
-        let mut output = vec![0u8; length];
+        // 0で埋めない（ページの確保は、帯を分けて読むスレッドで並べて進める）。
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(length)
+            .map_err(|_| Error::Buffer)?;
         let mut offset = 0;
         while offset < length {
             if offset > 0 && self.yields() {
@@ -302,6 +343,7 @@ impl<'a, P: Protocol> Exchange<'a, P> {
                 return Err(Error::Cancelled.into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
+            self.resend_input = attach && offset == 0;
             let result = self.converse(1, |this, retry| {
                 // 送り直しでは、バッファーを取り直して要求を作り直す（止めた補助プロセスの
                 // バッファーは捨てたかもしれない）。
@@ -336,12 +378,7 @@ impl<'a, P: Protocol> Exchange<'a, P> {
                 }
                 return Err(error);
             }
-            if self
-                .service
-                .transfer
-                .read(&mut output[offset..offset + part])
-                .is_err()
-            {
+            if self.service.transfer.append(&mut output, part).is_err() {
                 if !last {
                     self.service.stop();
                 }
@@ -403,23 +440,26 @@ impl<'a, P: Protocol> Exchange<'a, P> {
         extra: usize,
         mut once: impl FnMut(&mut Self, bool) -> Result<T, Attempt>,
     ) -> Result<T, Error> {
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
-        if extra + usize::from(self.sent.is_none()) > ipc::MAX_FDS {
-            return Err(Error::Invalid);
-        }
-        let result = match once(self, true) {
-            Err(Attempt::Again) => once(self, false),
-            result => result,
-        }
-        .map_err(|attempt| match attempt {
-            Attempt::Failed(error) => error,
-            Attempt::Again => Error::Crashed,
-        });
-        if let Err(error) = result {
-            self.failed = Some(error);
-        }
+        let result = if let Some(error) = self.failed {
+            Err(error)
+        } else if extra + usize::from(self.sent.is_none() || self.resend_input) > ipc::MAX_FDS {
+            Err(Error::Invalid)
+        } else {
+            let result = match once(self, true) {
+                Err(Attempt::Again) => once(self, false),
+                result => result,
+            }
+            .map_err(|attempt| match attempt {
+                Attempt::Failed(error) => error,
+                Attempt::Again => Error::Crashed,
+            });
+            if let Err(error) = result {
+                self.failed = Some(error);
+            }
+            result
+        };
+        // 対象を付け直す印は、このやり取りの要求だけのもの。送る前に失敗しても次へ持ち越さない。
+        self.resend_input = false;
         result
     }
 
@@ -435,8 +475,9 @@ impl<'a, P: Protocol> Exchange<'a, P> {
     ) -> Result<(P::Response, Vec<OwnedFd>), Attempt> {
         let first = self.sent.is_none();
         let mut raw: Vec<RawFd> = Vec::new();
-        if first {
-            raw.push(self.file.as_raw_fd());
+        let again = std::mem::take(&mut self.resend_input);
+        if first || again {
+            raw.push(self.file.file().as_raw_fd());
         }
         raw.extend(fds.iter().map(AsRawFd::as_raw_fd));
         let service = &mut *self.service;

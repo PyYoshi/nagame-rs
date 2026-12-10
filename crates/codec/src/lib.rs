@@ -1,11 +1,17 @@
 //! 信頼できない入力の解釈と、本体が使うクライアント。解釈は補助プロセスの中だけで行い、本体は
-//! クライアント（[`pdf::Client`]）を通して結果だけを受け取る。GPUI・翻訳・本体のメモリー予算には
-//! 依存しない（上限は引数で受け取り、失敗は翻訳せずに種類で返す）。
+//! クライアント（[`still::Client`]・[`pdf::Client`]）を通して結果だけを受け取る。デコーダー
+//! （`decode`）はcrateの外へ公開しない。GPUI・翻訳・本体のメモリー予算には依存しない（上限は引数で
+//! 受け取り、失敗は翻訳せずに種類（[`Failure`]）で返す）。
 
 use std::ffi::OsStr;
 
+mod client;
+mod decode;
+mod failure;
 pub mod pdf;
+pub mod still;
 
+pub use failure::Failure;
 pub use nagame_helper::{Class, Launch};
 
 /// 補助プロセス（`--helper <role>`）として起動されたら、その役割の処理を行って終了コードを返す。
@@ -19,6 +25,8 @@ pub fn helper_main() -> Option<i32> {
 pub fn run_helper(role: &OsStr) -> i32 {
     if role == pdf::ROLE {
         pdf::run_helper()
+    } else if role == still::ROLE {
+        still::run_helper()
     } else {
         2
     }

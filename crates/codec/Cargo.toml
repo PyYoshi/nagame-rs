@@ -13,7 +13,16 @@ synthetic = []
 
 [dependencies]
 nagame-helper = { path = "../helper" }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
+# AVIF・HEIC・HEIFの復号（静止画の補助プロセス）。配布物は1.17系を同梱するので、そのAPIに限る。
+libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
+# ICNSが含むJPEG 2000の画像を復号する（src/decode/icon.rs）。純Rustで、システムライブラリは
+# 要らない。imageクレートのデコーダーとして使う。版を固定する。src/decode/icon.rsが、このデコーダーと
+# 同じ読み方でヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
+hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
+# JPEG XLを復号する（libjxl/jxl-rs）。純Rustで、システムライブラリは要らない。版を固定する
+# （本体のsrc/heap.rsの上限が、このデコーダーの確保のしかたに合わせてある。段階3の間は本体も使う）。
+jxl = "=0.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
@@ -32,5 +41,8 @@ yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
 [dev-dependencies]
 # テストで、PDFの役割の補助プロセスの中から制限を確かめる（sandbox::probe）。
 nagame-helper = { path = "../helper", features = ["probe"] }
-# テストでJPEGのスキャンを合成する。
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[[bin]]
+name = "decode-bench"
+path = "src/bin/decode-bench.rs"
+test = false

@@ -7,7 +7,10 @@ mod compare;
 mod compare_ui;
 mod decoder;
 mod diff;
+mod failure;
 mod heap;
+#[cfg(test)]
+mod helper_equivalence;
 mod i18n;
 mod icon;
 mod memory;

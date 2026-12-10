@@ -1,0 +1,772 @@
+//! デコーダーの単体テスト（関数を直接呼ぶ。補助プロセスを通る経路は `still::tests`）。合成データ
+//! だけを使う。
+
+use super::icon::tests::{bitmap, icns_file, ico_file, png};
+use super::*;
+use image::{Delay, Frame, Rgb, RgbImage, Rgba, RgbaImage};
+use std::path::{Path, PathBuf};
+
+/// テストごとの一時ディレクトリー。
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("nagame-codec-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn context() -> Context {
+    Context {
+        heif: Heif::new(),
+        threads: 4,
+        tiles: 4,
+    }
+}
+
+/// 拡張子の手がかり（クライアントと同じく小文字）。
+fn hint(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// 1辺16,384ピクセルのRGBA。
+const LIMIT: u64 = 16384 * 16384 * 4;
+
+fn decode_with(path: &Path, limit: u64) -> Result<Image, Refused> {
+    decode(File::open(path).unwrap(), &hint(path), limit, &context())
+}
+
+fn decoded(path: &Path) -> Image {
+    decode_with(path, LIMIT).unwrap()
+}
+
+fn probed(path: &Path) -> Result<Probed, Refused> {
+    probe(File::open(path).unwrap(), &hint(path), LIMIT, &context())
+}
+
+/// 画素(x, y)のRGBA。
+fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
+    let at = (y as usize * image.width as usize + x as usize) * 4;
+    image.pixels[at..at + 4].try_into().unwrap()
+}
+
+fn gif(path: &Path, frames: &[([u8; 4], u32)], size: [u32; 2]) {
+    let mut encoder = image::codecs::gif::GifEncoder::new(File::create(path).unwrap());
+    for (color, ms) in frames {
+        encoder
+            .encode_frame(Frame::from_parts(
+                RgbaImage::from_pixel(size[0], size[1], Rgba(*color)),
+                0,
+                0,
+                Delay::from_numer_denom_ms(*ms, 1),
+            ))
+            .unwrap();
+    }
+}
+
+/// EXIFの向き（orientation）を持つJPEG。左半分が赤、右半分が青の16×8。
+fn oriented_jpeg(orientation: u16) -> Vec<u8> {
+    let image = RgbImage::from_fn(16, 8, |x, _| {
+        if x < 8 {
+            Rgb([250, 10, 20])
+        } else {
+            Rgb([10, 20, 250])
+        }
+    });
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
+    let jpeg = jpeg.into_inner();
+    // APP1（Exif）。リトルエンディアンのTIFFの見出しと、向きの項目だけのIFD。
+    let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&u32::from(orientation).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    let body = [b"Exif\0\0".as_slice(), &tiff].concat();
+    [
+        &jpeg[..2],
+        &[0xff, 0xe1],
+        &(body.len() as u16 + 2).to_be_bytes(),
+        &body,
+        &jpeg[2..],
+    ]
+    .concat()
+}
+
+#[test]
+fn decodes_rgba_without_modifying_the_source() {
+    let folder = folder("colour");
+    let path = folder.join("colour.png");
+    let original = RgbaImage::from_fn(2, 1, |x, _| {
+        if x == 0 {
+            Rgba([255, 0, 0, 255])
+        } else {
+            Rgba([0, 0, 255, 128])
+        }
+    });
+    original.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let image = decoded(&path);
+    assert_eq!([image.width, image.height], [2, 1]);
+    assert_eq!(image.pixels, original.into_raw());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let probed = probed(&path).unwrap();
+    assert_eq!(
+        probed,
+        Probed {
+            format: "PNG".into(),
+            width: 2,
+            height: 1
+        }
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn exif_orientation_is_applied_to_the_pixels_and_the_probed_size() {
+    let folder = folder("orientation");
+    // 6は時計回りに90°回して表示する。左の列が上の行になる。
+    let path = folder.join("turned.jpg");
+    std::fs::write(&path, oriented_jpeg(6)).unwrap();
+    let probed = probed(&path).unwrap();
+    assert_eq!([probed.width, probed.height], [8, 16]);
+    let image = decoded(&path);
+    assert_eq!([image.width, image.height], [8, 16]);
+    let (top, bottom) = (pixel(&image, 4, 3), pixel(&image, 4, 12));
+    assert!(top[0] > 200 && top[2] < 60, "{top:?}");
+    assert!(bottom[2] > 200 && bottom[0] < 60, "{bottom:?}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn jpe_extension_decodes_as_jpeg() {
+    let folder = folder("jpe");
+    let path = folder.join("test.JPE");
+    RgbImage::from_pixel(8, 6, Rgb([250, 10, 20]))
+        .save_with_format(&path, ImageFormat::Jpeg)
+        .unwrap();
+    let image = decoded(&path);
+    assert_eq!([image.width, image.height], [8, 6]);
+    let rgba = pixel(&image, 0, 0);
+    assert!(rgba[0] > 240 && rgba[2] < 30, "{rgba:?}");
+    assert_eq!(probed(&path).unwrap().format, "JPEG");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn contents_decide_the_format_not_the_extension() {
+    let folder = folder("mislabelled");
+    // ダウンロードした画像に多い、拡張子と中身が違うファイル。
+    let webp = folder.join("webp.avif");
+    RgbaImage::from_pixel(6, 4, Rgba([250, 10, 20, 255]))
+        .save_with_format(&webp, ImageFormat::WebP)
+        .unwrap();
+    let png = folder.join("png.heic");
+    RgbaImage::from_pixel(3, 5, Rgba([10, 20, 250, 255]))
+        .save_with_format(&png, ImageFormat::Png)
+        .unwrap();
+    // 2フレームのGIF。静止画としては先頭フレームだけを返す。
+    let gif_path = folder.join("gif.avif");
+    gif(
+        &gif_path,
+        &[([0, 255, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        [2, 2],
+    );
+    for (path, size, rgba, name) in [
+        (&webp, [6, 4], [250, 10, 20, 255], "WebP"),
+        (&png, [3, 5], [10, 20, 250, 255], "PNG"),
+        (&gif_path, [2, 2], [0, 255, 0, 255], "GIF"),
+    ] {
+        let image = decoded(path);
+        assert_eq!([image.width, image.height], size, "{name}");
+        assert_eq!(pixel(&image, 0, 0), rgba, "{name}");
+        let probed = probed(path).unwrap();
+        assert_eq!([probed.width, probed.height], size, "{name}");
+        assert_eq!(probed.format, name);
+    }
+    // 中身から判定できないファイルは、拡張子を形式名にする（読めなければ壊れている）。
+    let unknown = folder.join("note.xyz");
+    std::fs::write(&unknown, b"not an image").unwrap();
+    assert!(matches!(
+        decode_with(&unknown, LIMIT),
+        Err(Refused::Corrupt(_))
+    ));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn heif_brands_are_read_from_the_ftyp_box() {
+    let ftyp = |major: &[u8; 4], compatible: &[&[u8; 4]]| {
+        let mut bytes = ((16 + 4 * compatible.len()) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(major);
+        bytes.extend_from_slice(&[0; 4]);
+        for brand in compatible {
+            bytes.extend_from_slice(*brand);
+        }
+        bytes
+    };
+    assert_eq!(heif::name(&ftyp(b"avif", &[b"mif1"])), Some("AVIF"));
+    assert_eq!(
+        heif::name(&ftyp(b"mif1", &[b"avif", b"miaf"])),
+        Some("AVIF")
+    );
+    assert_eq!(heif::name(&ftyp(b"msf1", &[b"avis"])), Some("AVIF"));
+    assert_eq!(heif::name(&ftyp(b"heic", &[b"mif1"])), Some("HEIC"));
+    assert_eq!(heif::name(&ftyp(b"mif1", &[b"jpeg"])), Some("HEIF"));
+    assert_eq!(heif::name(&ftyp(b"1pic", &[])), Some("HEIF"));
+    // MP4の動画はHEIF系ではない。ボックスの外にあるバイト列はブランドとして読まない。
+    assert_eq!(heif::name(&ftyp(b"isom", &[b"mp41"])), None);
+    let mut outside = ftyp(b"isom", &[]);
+    outside.extend_from_slice(b"avif");
+    assert_eq!(heif::name(&outside), None);
+    assert_eq!(heif::name(b"RIFF\0\0\0\0WEBPVP8 "), None);
+    assert_eq!(heif::name(b"\0\0\0\x08ftypavif"), None);
+}
+
+#[test]
+fn corrupt_and_empty_files_are_refused() {
+    let folder = folder("corrupt");
+    let path = folder.join("corrupt.png");
+    std::fs::write(&path, b"not an image").unwrap();
+    assert!(matches!(
+        decode_with(&path, LIMIT),
+        Err(Refused::Corrupt(_))
+    ));
+    assert!(matches!(probed(&path), Err(Refused::Corrupt(_))));
+    // 途中で切れたPNG。
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(64, 64, Rgba([1, 2, 3, 4]))
+        .write_to(&mut bytes, ImageFormat::Png)
+        .unwrap();
+    let bytes = bytes.into_inner();
+    let cut = folder.join("cut.png");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(matches!(decode_with(&cut, LIMIT), Err(Refused::Corrupt(_))));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn limits_refuse_before_decoding() {
+    let folder = folder("limits");
+    let path = folder.join("wide.png");
+    RgbaImage::from_pixel(20, 10, Rgba([1, 2, 3, 255]))
+        .save(&path)
+        .unwrap();
+    assert!(decode_with(&path, 20 * 10 * 4).is_ok());
+    assert_eq!(
+        decode_with(&path, 20 * 10 * 4 - 1).err(),
+        Some(Refused::Limit)
+    );
+    // GIFの先頭フレーム（24バイト）は、2フレーム目があっても上限ちょうどで読める。
+    let gif_path = folder.join("frames.gif");
+    gif(
+        &gif_path,
+        &[([255, 0, 0, 255], 0), ([0, 0, 255, 255], 70)],
+        [3, 2],
+    );
+    let first = decode_with(&gif_path, 24).unwrap();
+    assert_eq!([first.width, first.height], [3, 2]);
+    assert_eq!(pixel(&first, 2, 1), [255, 0, 0, 255]);
+    assert_eq!(decode_with(&gif_path, 23).err(), Some(Refused::Limit));
+    // 1辺が16,384を超えるPNG（IHDRだけを書き換える。CRCは検査させない前に止まる）。
+    let mut header = std::fs::read(&path).unwrap();
+    header[16..20].copy_from_slice(&(MAX_SIDE + 1).to_be_bytes());
+    let large = folder.join("large.png");
+    std::fs::write(&large, &header).unwrap();
+    assert!(matches!(
+        decode_with(&large, LIMIT),
+        Err(Refused::Large | Refused::Corrupt(_))
+    ));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn avif_and_heic_decode_real_encoded_images() {
+    use libheif_rs::{
+        Channel, ColorSpace, CompressionFormat, EncoderQuality, EncodingOptions, HeifContext,
+        Image, ImageOrientation, LibHeif, RgbChroma,
+    };
+    let lib = LibHeif::new();
+    let folder = folder("modern");
+    for (format, extension, bits) in [
+        (CompressionFormat::Av1, "avif", 8),
+        (CompressionFormat::Av1, "avif", 10),
+        (CompressionFormat::Hevc, "heic", 8),
+        (CompressionFormat::Hevc, "heic", 10),
+    ] {
+        let mut image = Image::new(32, 24, ColorSpace::Rgb(RgbChroma::C444)).unwrap();
+        for (channel, value) in [
+            (Channel::R, 220u8),
+            (Channel::G, 20),
+            (Channel::B, 10),
+            (Channel::Alpha, 96),
+        ] {
+            image.create_plane(channel, 32, 24, bits).unwrap();
+            let mut planes = image.planes_mut();
+            let plane = match channel {
+                Channel::R => planes.r.take(),
+                Channel::G => planes.g.take(),
+                Channel::B => planes.b.take(),
+                _ => planes.a.take(),
+            }
+            .unwrap();
+            if bits == 8 {
+                plane.data.fill(value);
+            } else {
+                for sample in plane.data.as_chunks_mut::<2>().0 {
+                    *sample = (((u32::from(value) * 1023) / 255) as u16).to_le_bytes();
+                }
+            }
+        }
+        let mut context = HeifContext::new().unwrap();
+        let mut encoder = lib.encoder_for_format(format).unwrap();
+        encoder.set_quality(EncoderQuality::Lossy(90)).unwrap();
+        context.encode_image(&image, &mut encoder, None).unwrap();
+        let path = folder.join(format!("red-{bits}.{extension}"));
+        context.write_to_file(path.to_str().unwrap()).unwrap();
+        let encoded = HeifContext::read_from_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            encoded
+                .primary_image_handle()
+                .unwrap()
+                .luma_bits_per_pixel(),
+            bits
+        );
+        let red = decoded(&path);
+        assert_eq!([red.width, red.height], [32, 24]);
+        let color = pixel(&red, 16, 12);
+        assert!(
+            color[0] > 180 && color[2] < 50,
+            "expected red RGBA, got {color:?}"
+        );
+        assert!(color[3].abs_diff(96) <= 4, "alpha={}", color[3]);
+        // 末尾まで動かした記述子でも先頭から読む（読み取り位置の共有）。
+        assert_eq!(sizes_from_the_end(&path), [32, 24]);
+        // コンテナーの向き（irot・imir）を反映した寸法で調べ、復号する。
+        if bits == 8 {
+            let mut options = EncodingOptions::new().unwrap();
+            options.set_image_orientation(ImageOrientation::Rotate90Cw);
+            let mut context = HeifContext::new().unwrap();
+            context
+                .encode_image(&image, &mut encoder, Some(options))
+                .unwrap();
+            let turned = folder.join(format!("turned.{extension}"));
+            context.write_to_file(turned.to_str().unwrap()).unwrap();
+            let probed = probed(&turned).unwrap();
+            assert_eq!([probed.width, probed.height], [24, 32]);
+            let red = decoded(&turned);
+            assert_eq!([red.width, red.height], [24, 32]);
+            assert!(pixel(&red, 3, 20)[0] > 180);
+        }
+        // 拡張子が別の形式でも、中身からlibheifで復号する。
+        let renamed = path.with_extension("png");
+        std::fs::copy(&path, &renamed).unwrap();
+        assert_eq!(decoded(&renamed).width, 32);
+        let probed = probed(&renamed).unwrap();
+        assert_eq!([probed.width, probed.height], [32, 24]);
+        let name = if extension == "avif" { "AVIF" } else { "HEIC" };
+        assert_eq!(probed.format, name);
+        // 展開上限は復号の前に照合する。
+        assert_eq!(
+            decode_with(&renamed, 32 * 24 * 4 - 1).err(),
+            Some(Refused::Limit)
+        );
+        if let Some(directory) = std::env::var_os("NAGAME_CODEC_FIXTURE_DIR") {
+            let directory = PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::copy(&path, directory.join(format!("red-{bits}.{extension}"))).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Pillow（OpenJPEG）で作った5×3の可逆JPEG 2000。左の2列が不透明の赤（250, 10, 20）、
+/// 残りがアルファ96の青（10, 20, 250）。
+const JP2: &str = concat!(
+    "0000000c6a5020200d0a870a00000014667479706a703220",
+    "000000006a7032200000004f6a7032680000001669686472",
+    "00000003000000050004070700000000000f636f6c720100",
+    "000000001000000022636465660004000000000001000100",
+    "000002000200000003000300010000000000c76a703263ff",
+    "4fff51003200000000000500000003000000000000000000",
+    "000005000000030000000000000000000407010107010107",
+    "0101070101ff52000c00000001000004040001ff5c000440",
+    "40ff640025000143726561746564206279204f70656e4a50",
+    "45472076657273696f6e20322e352e34ff90000a00000000",
+    "004c0001ff93cfb43002310676f2e0060064a629c3cfb430",
+    "08ec808a03829ad1fa29c23fcfb43008e91a49edb914b607",
+    "93729fcfb438022f21d5958fed3237d3b8e522fdffd9",
+);
+
+pub(crate) fn jp2() -> Vec<u8> {
+    (JP2.as_bytes().as_chunks::<2>().0.iter())
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn icns_decodes_png_jpeg_2000_and_packed_icons() {
+    let folder = folder("icns");
+    let red = png(RgbaImage::from_pixel(20, 18, Rgba([250, 10, 20, 128])));
+    let tiny = png(RgbaImage::new(2, 2));
+    // 16×16の旧形式。赤10、緑20、青30で、アルファは別要素のマスク。
+    let rle = [10, 20, 30]
+        .map(|value| [0xff, value, 0xfb, value])
+        .concat();
+    let mask = [200; 256];
+    for (name, elements, size, first, last) in [
+        (
+            "png.icns",
+            vec![(b"is32", rle.as_slice()), (b"ic07", &red), (b"s8mk", &mask)],
+            [20, 18],
+            [250, 10, 20, 128],
+            [250, 10, 20, 128],
+        ),
+        (
+            "jp2.icns",
+            vec![(b"icp4", tiny.as_slice()), (b"ic08", &jp2())],
+            [5, 3],
+            [250, 10, 20, 255],
+            [10, 20, 250, 96],
+        ),
+        (
+            "packed.icns",
+            vec![(b"s8mk", mask.as_slice()), (b"is32", &rle)],
+            [16, 16],
+            [10, 20, 30, 200],
+            [10, 20, 30, 200],
+        ),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, icns_file(&elements)).unwrap();
+        let image = decoded(&path);
+        assert_eq!([image.width, image.height], size, "{name}");
+        assert_eq!(pixel(&image, 0, 0), first, "{name}");
+        assert_eq!(pixel(&image, size[0] - 1, size[1] - 1), last, "{name}");
+        let probed = probed(&path).unwrap();
+        assert_eq!([probed.width, probed.height], size, "{name}");
+        assert_eq!(probed.format, "ICNS");
+    }
+    let path = folder.join("png.icns");
+    // 展開の上限は、選んだ1枚の大きさで判定する。
+    assert!(decode_with(&path, 20 * 18 * 4).is_ok());
+    assert_eq!(
+        decode_with(&path, 20 * 18 * 4 - 1).err(),
+        Some(Refused::Limit)
+    );
+    // JPEG 2000は、復号中の作業メモリー（展開後の12倍）を上限と照合する。
+    let jp2 = folder.join("jp2.icns");
+    assert!(decode_with(&jp2, 5 * 3 * 4 * 12).is_ok());
+    assert_eq!(
+        decode_with(&jp2, 5 * 3 * 4 * 12 - 1).err(),
+        Some(Refused::Limit)
+    );
+    // 拡張子が別の形式でも、中身からICNSとして読む。
+    let renamed = folder.join("icns.png");
+    std::fs::copy(&path, &renamed).unwrap();
+    assert_eq!(decoded(&renamed).width, 20);
+    assert_eq!(probed(&renamed).unwrap().format, "ICNS");
+    // 表示できる画像のないICNSと、壊れた画像。
+    let empty = folder.join("empty.icns");
+    std::fs::write(&empty, icns_file(&[(b"TOC ", &[0; 8])])).unwrap();
+    assert_eq!(decode_with(&empty, LIMIT).err(), Some(Refused::Empty));
+    assert_eq!(probed(&empty).err(), Some(Refused::Empty));
+    let broken = folder.join("broken.icns");
+    std::fs::write(&broken, icns_file(&[(b"ic07", &red[..red.len() / 2])])).unwrap();
+    assert!(matches!(
+        decode_with(&broken, LIMIT),
+        Err(Refused::Corrupt(_))
+    ));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn ico_accepts_any_png_and_prefers_bitmap_alpha_to_the_mask() {
+    let folder = folder("ico");
+    // RGBのPNGを入れたICO。imageクレートのICOデコーダーは拒否する。
+    let rgb = ico_file(&[(
+        5,
+        3,
+        24,
+        &png(RgbImage::from_pixel(5, 3, Rgb([250, 10, 20]))),
+    )]);
+    assert!(image::load_from_memory_with_format(&rgb, ImageFormat::Ico).is_err());
+    let path = folder.join("rgb.ico");
+    std::fs::write(&path, &rgb).unwrap();
+    let image = decoded(&path);
+    assert_eq!([image.width, image.height], [5, 3]);
+    assert_eq!(pixel(&image, 4, 2), [250, 10, 20, 255]);
+    let probed_rgb = probed(&path).unwrap();
+    assert_eq!([probed_rgb.width, probed_rgb.height], [5, 3]);
+    assert_eq!(probed_rgb.format, "ICO");
+    // 32bitのBMP。マスクは下の行を透明にするが、アルファがあるのでマスクを使わない。
+    // 画素は下の行から、青・緑・赤・アルファの順。
+    let pixels = [1, 2, 3, 10, 1, 2, 3, 20, 4, 5, 6, 30, 4, 5, 6, 255];
+    let alpha = |name: &str, depth: u16| {
+        let path = folder.join(name);
+        std::fs::write(&path, ico_file(&[(2, 2, depth, &bitmap(depth, &pixels))])).unwrap();
+        let probed = probed(&path).unwrap();
+        assert_eq!([probed.width, probed.height], [2, 2]);
+        let image = decoded(&path);
+        assert_eq!(&pixel(&image, 0, 0)[..3], &[6, 5, 4], "{name}");
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(alpha("alpha.ico", 32), [30, 255, 10, 20]);
+    // 24bitはアルファを持たないので、マスクで透明にする。
+    assert_eq!(alpha("mask.ico", 24), [255, 255, 0, 0]);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// tools/make_jxl_fixtures.py が作る合成画像。
+macro_rules! fixture {
+    ($folder:expr, $name:literal) => {{
+        let path = $folder.join($name);
+        std::fs::write(
+            &path,
+            include_bytes!(concat!("../../../../tests/fixtures/jxl/", $name)),
+        )
+        .unwrap();
+        path
+    }};
+}
+
+#[test]
+fn jxl_decodes_colour_alpha_orientation_and_the_first_frame() {
+    let folder = folder("jxl");
+    // コンテナーなしの可逆。上の行が赤・緑・青、下の行が白・黒・灰。
+    let grid = fixture!(folder, "grid.jxl");
+    let image = decoded(&grid);
+    assert_eq!([image.width, image.height], [3, 2]);
+    for (x, y, colour) in [
+        (0, 0, [255, 0, 0, 255]),
+        (1, 0, [0, 255, 0, 255]),
+        (2, 0, [0, 0, 255, 255]),
+        (0, 1, [255, 255, 255, 255]),
+        (1, 1, [0, 0, 0, 255]),
+        (2, 1, [128, 128, 128, 255]),
+    ] {
+        assert_eq!(pixel(&image, x, y), colour, "({x}, {y})");
+    }
+    let probed_grid = probed(&grid).unwrap();
+    assert_eq!([probed_grid.width, probed_grid.height], [3, 2]);
+    assert_eq!(probed_grid.format, "JPEG XL");
+    // コンテナーに入った画像。アルファは乗算せずに返す。
+    let alpha = fixture!(folder, "alpha.jxl");
+    let image = decoded(&alpha);
+    assert_eq!([image.width, image.height], [2, 1]);
+    assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 64]);
+    assert_eq!(pixel(&image, 1, 0), [0, 0, 255, 255]);
+    // 非可逆（XYB）。左半分が赤、右半分が青。
+    let image = decoded(&fixture!(folder, "lossy.jxl"));
+    assert_eq!([image.width, image.height], [32, 16]);
+    let (left, right) = (pixel(&image, 4, 8), pixel(&image, 27, 8));
+    assert!(left[0] > 215 && left[2] < 40 && left[3] == 255, "{left:?}");
+    assert!(
+        right[2] > 215 && right[0] < 40 && right[3] == 255,
+        "{right:?}"
+    );
+    // ヘッダーの向き（時計回りに90°）を反映する。
+    let turned = fixture!(folder, "turned.jxl");
+    let image = decoded(&turned);
+    assert_eq!([image.width, image.height], [2, 3]);
+    let probed_turned = probed(&turned).unwrap();
+    assert_eq!([probed_turned.width, probed_turned.height], [2, 3]);
+    for (x, y, colour) in [
+        (1, 0, [255, 0, 0, 255]),
+        (1, 1, [0, 255, 0, 255]),
+        (1, 2, [0, 0, 255, 255]),
+        (0, 0, [255, 255, 255, 255]),
+        (0, 2, [128, 128, 128, 255]),
+    ] {
+        assert_eq!(pixel(&image, x, y), colour, "({x}, {y})");
+    }
+    // アニメーションは最初のフレーム（赤）だけを静止画として返す。
+    let image = decoded(&fixture!(folder, "animated.jxl"));
+    assert_eq!(pixel(&image, 1, 1), [255, 0, 0, 255]);
+    // 16bitのグレースケールは8bitのRGBAにする。
+    let image = decoded(&fixture!(folder, "grey16.jxl"));
+    assert_eq!(pixel(&image, 0, 0), [64, 64, 64, 255]);
+    assert_eq!(pixel(&image, 1, 0), [255, 255, 255, 255]);
+    // 拡張子が別の形式でも、中身からJPEG XLとして読む。
+    let renamed = folder.join("jxl.png");
+    std::fs::copy(&grid, &renamed).unwrap();
+    assert_eq!(decoded(&renamed).width, 3);
+    assert_eq!(probed(&renamed).unwrap().format, "JPEG XL");
+    // 途中で切れたファイルと、拡張子だけがJPEG XLのファイルはエラーにする。
+    let bytes = std::fs::read(&grid).unwrap();
+    let cut = folder.join("cut.jxl");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(matches!(decode_with(&cut, LIMIT), Err(Refused::Corrupt(_))));
+    let other = folder.join("other.jxl");
+    std::fs::write(&other, b"not an image").unwrap();
+    assert!(matches!(
+        decode_with(&other, LIMIT),
+        Err(Refused::Corrupt(_))
+    ));
+    assert!(matches!(probed(&other), Err(Refused::Corrupt(_))));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn jxl_limits_the_output_before_decoding() {
+    let folder = folder("jxl-limit");
+    const MIB: u64 = 1024 * 1024;
+    // どちらも1024×1024（展開後は4 MiB）の同じ絵で、どちらも2 KiBに満たない。
+    let flat = fixture!(folder, "flat.jxl");
+    let layers = fixture!(folder, "layers.jxl");
+    let limit = 4 * MIB;
+    let image = decode_with(&flat, limit).unwrap();
+    assert_eq!([image.width, image.height], [1024, 1024]);
+    assert_eq!(pixel(&image, 1023, 1023), [40, 80, 160, 255]);
+    // 展開後の大きさが上限を超える画像は、復号を始めない。ずっと大きい画像は、デコーダーが
+    // ヘッダーを読んだ時点で断る（`sample_limit`）。どちらも上限にする。
+    for limit in [limit - 1, MIB] {
+        assert_eq!(decode_with(&flat, limit).err(), Some(Refused::Limit));
+    }
+    // 参照フレームを4枚残すファイルは、復号中に展開後の何倍も確保する。補助プロセスでは、確保の
+    // 量は資源制限（RLIMIT_DATA）が抑える（ここでは制限していないので読める）。
+    let image = decode_with(&layers, limit).unwrap();
+    assert_eq!(pixel(&image, 1023, 1023), [40, 80, 160, 255]);
+    // 非可逆の4096×4096（展開後は64 MiB）は、展開上限ちょうどで読める。
+    let large = fixture!(folder, "large.jxl");
+    let image = decode_with(&large, 64 * MIB).unwrap();
+    assert_eq!([image.width, image.height], [4096, 4096]);
+    for (value, expected) in pixel(&image, 4095, 4095)
+        .into_iter()
+        .zip([40, 80, 160, 255])
+    {
+        assert!(value.abs_diff(expected) <= 3, "{value} {expected}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn jxl_parallel_work_runs_every_task_once_within_the_parallelism() {
+    use ::jxl::api::JxlParallelRunner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let done: Vec<_> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+    let count = |i: usize| {
+        done[i].fetch_add(1, Ordering::Relaxed);
+        if i == 5 {
+            return Err(::jxl::error::Error::IccTooLarge);
+        }
+        Ok(())
+    };
+    assert!(jxl::Threads(4).run(5, &count).is_ok());
+    assert!(jxl::Threads(4).run(8, &count).is_err());
+    let done: Vec<_> = done
+        .iter()
+        .map(|done| done.load(Ordering::Relaxed))
+        .collect();
+    assert_eq!(done, [2, 2, 2, 2, 2, 1, 1, 1]);
+    // 仕事の数が並列度より多くても、働くスレッドは（呼び出したスレッドを含めて）並列度まで。
+    let workers = std::sync::Mutex::new(std::collections::HashSet::new());
+    let done = AtomicUsize::new(0);
+    let record = |_: usize| {
+        workers.lock().unwrap().insert(std::thread::current().id());
+        done.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        Ok(())
+    };
+    assert!(jxl::Threads(3).run(100, &record).is_ok());
+    assert_eq!(done.load(Ordering::Relaxed), 100);
+    assert!((1..=3).contains(&workers.lock().unwrap().len()));
+}
+
+/// 末尾まで動かした記述子から調べ、もう一度末尾まで動かしてから復号した寸法（調べた寸法と同じ
+/// こと）。本体は「調べる」と「書かせる」に同じファイルの記述（OFD）を渡すので、読む位置は前の要求が
+/// 進めたところにある。
+fn sizes_from_the_end(path: &Path) -> [u32; 2] {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let probed = probe(file.try_clone().unwrap(), &hint(path), LIMIT, &context())
+        .unwrap_or_else(|refused| panic!("{}: {refused:?}", path.display()));
+    file.seek(SeekFrom::End(0)).unwrap();
+    let image = decode(file, &hint(path), LIMIT, &context())
+        .unwrap_or_else(|refused| panic!("{}: {refused:?}", path.display()));
+    assert_eq!(
+        [probed.width, probed.height],
+        [image.width, image.height],
+        "{}",
+        path.display()
+    );
+    [image.width, image.height]
+}
+
+#[test]
+fn decoding_does_not_depend_on_the_position_of_the_shared_description() {
+    // 末尾まで動かした記述子でも、どの形式も先頭から読む（AVIF・HEICは
+    // avif_and_heic_decode_real_encoded_images で確かめる）。
+    let folder = folder("position");
+    let colours = RgbaImage::from_fn(7, 5, |x, y| Rgba([x as u8 * 30, y as u8 * 40, 3, 200]));
+    let mut files = Vec::new();
+    for (name, format) in [
+        ("a.png", ImageFormat::Png),
+        ("a.webp", ImageFormat::WebP),
+        ("a.bmp", ImageFormat::Bmp),
+        ("a.tiff", ImageFormat::Tiff),
+    ] {
+        let path = folder.join(name);
+        colours.save_with_format(&path, format).unwrap();
+        files.push((path, [7, 5]));
+    }
+    let jpeg = folder.join("a.jpg");
+    image::DynamicImage::ImageRgba8(colours.clone())
+        .to_rgb8()
+        .save(&jpeg)
+        .unwrap();
+    files.push((jpeg, [7, 5]));
+    let animated = folder.join("a.gif");
+    gif(
+        &animated,
+        &[([0, 255, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        [7, 5],
+    );
+    files.push((animated, [7, 5]));
+    let pixels = [1, 2, 3, 10, 1, 2, 3, 20, 4, 5, 6, 30, 4, 5, 6, 255];
+    for (name, bytes, size) in [
+        (
+            "png.ico",
+            ico_file(&[(
+                5,
+                3,
+                32,
+                &png(RgbImage::from_pixel(5, 3, Rgb([250, 10, 20]))),
+            )]),
+            [5, 3],
+        ),
+        (
+            "bmp.ico",
+            ico_file(&[(2, 2, 32, &bitmap(32, &pixels))]),
+            [2, 2],
+        ),
+        ("jp2.icns", icns_file(&[(b"ic08", &jp2())]), [5, 3]),
+        (
+            "png.icns",
+            icns_file(&[(
+                b"ic07",
+                &png(RgbaImage::from_pixel(20, 18, Rgba([1, 2, 3, 4]))),
+            )]),
+            [20, 18],
+        ),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        files.push((path, size));
+    }
+    files.push((fixture!(folder, "grid.jxl"), [3, 2]));
+    files.push((fixture!(folder, "animated.jxl"), [2, 2]));
+    for (path, size) in &files {
+        assert_eq!(sizes_from_the_end(path), *size, "{}", path.display());
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}

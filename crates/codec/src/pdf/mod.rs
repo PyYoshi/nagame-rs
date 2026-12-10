@@ -8,17 +8,17 @@ mod helper;
 #[cfg(any(test, feature = "synthetic"))]
 pub mod synthetic;
 
+use crate::{
+    Failure,
+    client::{RoleClient, no_descriptors},
+};
 pub use helper::run as run_helper;
 pub use nagame_helper::Class;
-use nagame_helper::{Band, Error, Exchange, Identity, Lane, Launch, Protocol, Settings};
+use nagame_helper::{Band, Exchange, Launch, Protocol, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
     time::{Duration, Instant},
 };
 
@@ -109,45 +109,6 @@ impl Mode {
     }
 }
 
-/// 開けない・描けない理由。利用者へ示す文言は本体が翻訳する。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// PDFiumが見つからない、または読み込めない。
-    Library,
-    /// 補助プロセスを起動できない（実行できない、準備完了の前に終わった、権限を絞れなかった等）。
-    Startup,
-    /// 利用者パスワードで暗号化されている、または未対応の暗号化。
-    Encrypted,
-    /// PDFとして読めない。
-    Corrupt,
-    /// ページがない。
-    Empty,
-    /// ページを読めない、または描けない。
-    Page,
-    /// 補助プロセスが異常終了した。
-    Crashed,
-    /// 制限時間内に終わらなかった。
-    Timeout,
-    /// ファイルを読めない。
-    Io,
-    /// 呼び出し側が待つのをやめた、または新しい要求に置き換えられた。
-    Cancelled,
-}
-impl From<Error> for Failure {
-    fn from(error: Error) -> Self {
-        match error {
-            Error::Io => Self::Io,
-            Error::Unavailable => Self::Library,
-            Error::Startup => Self::Startup,
-            Error::Crashed => Self::Crashed,
-            Error::Timeout => Self::Timeout,
-            Error::Cancelled => Self::Cancelled,
-            // PDFの仕事が送る記述子は転送バッファーの1つだけで、空の出力は検査で断る。
-            Error::Invalid | Error::Buffer => Self::Page,
-        }
-    }
-}
-
 /// 描いたページ。pixelsの中身はBGRA（型名はRGBA）。
 pub struct Rendered {
     pub pixels: image::RgbaImage,
@@ -220,7 +181,7 @@ impl From<Refused> for Failure {
     fn from(refused: Refused) -> Self {
         match refused {
             Refused::Encrypted => Self::Encrypted,
-            Refused::Corrupt => Self::Corrupt,
+            Refused::Corrupt => Self::Corrupt(None),
             Refused::Empty => Self::Empty,
             Refused::Page => Self::Page,
             Refused::Io => Self::Io,
@@ -239,18 +200,11 @@ impl Protocol for Pdf {
 /// レーンはPDFiumが見つかった最初の要求で作る。破棄すると補助プロセスを止める。
 pub struct Client {
     launch: Launch,
-    settings: Settings,
     /// 1件の処理の制限時間（[`REQUEST_TIMEOUT`]。テストで短くする）。
     timeout: Duration,
-    /// 転送バッファーの大きさ（保持の上限。バイト）。本体がメモリー予算から決める。レーンを作る
-    /// ときに渡す。
-    transfer_limit: AtomicU64,
     /// PDFiumの共有ライブラリーを探す。見つかるまで要求のたびに探す。
     locate: fn() -> Option<PathBuf>,
-    lane: OnceLock<Lane<Pdf>>,
-    /// 補助プロセスを起動できなかった。以後の要求は起動を試みずにStartupを返す（seccompを使えない
-    /// 環境で、要求のたびにfork・execして失敗しない）。forget（F5）で消え、次の要求で試し直す。
-    unstartable: AtomicBool,
+    role: RoleClient<Pdf>,
 }
 impl Client {
     /// launchで起動する補助プロセスを使う。data_limitは補助プロセスのメモリー上限
@@ -268,34 +222,11 @@ impl Client {
     ) -> Self {
         Self {
             launch,
-            settings: settings(data_limit, transfer_limit),
             timeout: REQUEST_TIMEOUT,
-            transfer_limit: AtomicU64::new(transfer_limit),
             locate,
-            lane: OnceLock::new(),
-            unstartable: AtomicBool::new(false),
+            // 補助プロセスがPDFiumを読み込めなければ、準備完了の代わりにそう答える。
+            role: RoleClient::new(ROLE, settings(data_limit, transfer_limit), Failure::Library),
         }
-    }
-
-    /// レーン。PDFiumが見つからなければ、補助プロセスを起動せずにLibraryにする（アプリの起動後に
-    /// 入れたPDFiumも、次の要求で見つけられる）。見つかった後はそのライブラリーを使い続ける。
-    fn lane(&self) -> Result<&Lane<Pdf>, Failure> {
-        if let Some(lane) = self.lane.get() {
-            return Ok(lane);
-        }
-        let library = (self.locate)().ok_or(Failure::Library)?;
-        let launch = self
-            .launch
-            .clone()
-            .env(LIBRARY_ENV, library)
-            .env(HOMES_ENV, encode_paths(&homes()));
-        Ok(self.lane.get_or_init(|| {
-            let settings = Settings {
-                transfer_limit: self.transfer_limit.load(Ordering::Relaxed),
-                ..self.settings
-            };
-            Lane::new("pdf", launch, settings)
-        }))
     }
 
     /// PDFを開き、ページごとの論理寸法を返す。一覧の解決（バックグラウンド）から呼ぶ。
@@ -308,7 +239,7 @@ impl Client {
             Class::Open,
             || false,
             move |exchange| {
-                let (response, fds) = exchange.call(&Request::Open, &[], timeout, OPEN_MESSAGE)?;
+                let (response, fds) = exchange.call(&Request::Open, timeout, OPEN_MESSAGE)?;
                 opened(response, fds)
             },
         )
@@ -334,48 +265,35 @@ impl Client {
     /// 保持しているバッファーより小さくなれば、処理中の描画の後にバッファーを手放して補助プロセスを
     /// 止める（次の描画で起動し直す）。
     pub fn set_transfer_limit(&self, bytes: u64) {
-        self.transfer_limit.store(bytes, Ordering::Relaxed);
-        if let Some(lane) = self.lane.get() {
-            lane.set_transfer_limit(bytes);
-        }
+        self.role.set_transfer_limit(bytes);
     }
 
-    /// 転送バッファーのうち、それまでに使った範囲（バイト。バッファーがなければ0）。本体の画像以外の
-    /// 保持量として数える。
+    /// 転送バッファーのうち、実際に確保されているページの量（バイト。バッファーがなければ0）。
+    /// 本体の画像以外の保持量として数える。
     pub fn transfer_bytes(&self) -> u64 {
-        self.lane.get().map_or(0, Lane::retained_bytes)
+        self.role.transfer_bytes()
     }
 
     /// メモリー逼迫への対応。転送バッファーを手放し、補助プロセスを止める（開いている文書も
     /// 閉じる。次の要求で起動し直す）。
     pub fn trim(&self) {
-        if let Some(lane) = self.lane.get() {
-            lane.trim();
-        }
+        self.role.trim();
     }
 
     /// pathの文書で記録した異常終了・時間切れと、補助プロセスを起動できなかったことを消し、
     /// もう一度試せるようにする（F5）。
     pub fn forget(&self, path: &Path) {
-        self.unstartable.store(false, Ordering::Relaxed);
-        if let Some(lane) = self.lane.get()
-            && let Some(identity) = nagame_helper::open_input(path)
-                .ok()
-                .as_ref()
-                .and_then(Identity::of)
-        {
-            lane.forget(identity);
-        }
+        self.role.forget(path);
     }
 
     /// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。NAGAME_PROFILEのログ用。
     pub fn helper_rss(&self) -> u64 {
-        self.lane.get().map_or(0, Lane::rss)
+        self.role.helper_rss()
     }
 
-    /// pathを対象にした仕事を頼む。workは仲介スレッドで動き、補助プロセスとの会話と応答の検査
-    /// （転送バッファーの読み取りを含む）を、次の仕事の前に済ませる。検査で断った応答は、補助
-    /// プロセスを止めず、失敗にも数えない（移行前と同じ）。
+    /// pathを対象にした仕事を頼む（[`RoleClient::call`]）。レーンを作る前は、PDFiumを探し、
+    /// 見つからなければ補助プロセスを起動せずにLibraryにする（アプリの起動後に入れたPDFiumも、
+    /// 次の要求で見つけられる）。見つかった後はそのライブラリーを使い続ける。
     fn call<T: Send + 'static>(
         &self,
         path: &Path,
@@ -384,23 +302,15 @@ impl Client {
         cancelled: impl Fn() -> bool,
         work: impl FnOnce(&mut Exchange<'_, Pdf>) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
-        if cancelled() {
-            return Err(Failure::Cancelled);
-        }
-        if self.unstartable.load(Ordering::Relaxed) {
-            return Err(Failure::Startup);
-        }
-        let file = nagame_helper::open_input(path).map_err(|_| Failure::Io)?;
-        let lane = self.lane()?;
-        let result = lane
-            .call(file, part, class, work, cancelled)
-            .map_err(Failure::from)
-            .and_then(|reply| reply);
-        // 起動の失敗は、仕事の中の最初のやり取りで返る。
-        if matches!(result, Err(Failure::Startup)) {
-            self.unstartable.store(true, Ordering::Relaxed);
-        }
-        result
+        let launch = || {
+            let library = (self.locate)().ok_or(Failure::Library)?;
+            Ok(self
+                .launch
+                .clone()
+                .env(LIBRARY_ENV, library)
+                .env(HOMES_ENV, encode_paths(&homes())))
+        };
+        self.role.call(path, part, class, cancelled, launch, work)
     }
 }
 
@@ -412,12 +322,8 @@ fn draw(
     mode: Mode,
     timeout: Duration,
 ) -> Result<Rendered, Failure> {
-    let (response, fds) = exchange.call(
-        &Request::Measure { page, mode },
-        &[],
-        timeout,
-        SMALL_MESSAGE,
-    )?;
+    let (response, fds) =
+        exchange.call(&Request::Measure { page, mode }, timeout, SMALL_MESSAGE)?;
     let size = measured(response, fds, mode)?;
     let deadline = exchange.started().unwrap_or_else(Instant::now) + timeout;
     // 補助プロセスが何を書いても、読むのは検査した大きさだけ。
@@ -459,16 +365,6 @@ impl Measured {
     }
 }
 
-/// 補助プロセスの応答は信頼しない（PDFiumの脆弱性で乗っ取られた場合も、本体に過大な確保を
-/// させない）。どの応答にも記述子は付かない（画素は本体が渡した転送バッファーにある）。
-fn no_descriptors(fds: &[OwnedFd]) -> Result<(), Failure> {
-    if fds.is_empty() {
-        Ok(())
-    } else {
-        Err(Failure::Corrupt)
-    }
-}
-
 /// 開く要求の応答を検査する。
 fn opened(response: Response, fds: Vec<OwnedFd>) -> Result<Vec<[f32; 2]>, Failure> {
     no_descriptors(&fds)?;
@@ -483,12 +379,12 @@ fn opened(response: Response, fds: Vec<OwnedFd>) -> Result<Vec<[f32; 2]>, Failur
                     .flatten()
                     .any(|value| !PAGE_SIDE.contains(value))
             {
-                return Err(Failure::Corrupt);
+                return Err(Failure::Corrupt(None));
             }
             Ok(pages)
         }
         Response::Failed(refused) => Err(refused.into()),
-        _ => Err(Failure::Corrupt),
+        _ => Err(Failure::Corrupt(None)),
     }
 }
 
@@ -517,10 +413,11 @@ fn measured(response: Response, fds: Vec<OwnedFd>, mode: Mode) -> Result<Measure
                 } => w == width && h == height,
                 _ => true,
             };
+            if width > MAX_SIDE || height > MAX_SIDE {
+                return Err(Failure::Oversize);
+            }
             if width == 0
                 || height == 0
-                || width > MAX_SIDE
-                || height > MAX_SIDE
                 || size.bytes() > mode.limit().max(4)
                 || !sized
                 || !scale.is_finite()
@@ -531,7 +428,7 @@ fn measured(response: Response, fds: Vec<OwnedFd>, mode: Mode) -> Result<Measure
             Ok(size)
         }
         Response::Failed(refused) => Err(refused.into()),
-        _ => Err(Failure::Corrupt),
+        _ => Err(Failure::Corrupt(None)),
     }
 }
 
@@ -544,7 +441,7 @@ fn written(response: Response, fds: Vec<OwnedFd>, size: &Measured) -> Result<(),
         }
         Response::Rendered { .. } => Err(Failure::Page),
         Response::Failed(refused) => Err(refused.into()),
-        _ => Err(Failure::Corrupt),
+        _ => Err(Failure::Corrupt(None)),
     }
 }
 

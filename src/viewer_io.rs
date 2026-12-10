@@ -34,7 +34,7 @@ fn rgba_pixels(image: &RenderImage, index: usize) -> Result<image::RgbaImage, St
         pixel.swap(0, 2);
     }
     image::RgbaImage::from_raw(u32::from(size.width), u32::from(size.height), bytes)
-        .ok_or(tr!("image-size-invalid"))
+        .ok_or(tr!("dimensions-invalid"))
 }
 fn png(image: &RenderImage) -> Result<Vec<u8>, String> {
     let mut output = Cursor::new(Vec::new());
@@ -79,7 +79,7 @@ fn full_page(path: &Path, page: u32, turns: u8, limit: u64) -> Result<Arc<Render
         crate::pdf::Class::Open,
         || false,
     )
-    .map_err(crate::pdf::message)?;
+    .map_err(crate::failure::message)?;
     let pixels = match turns % 4 {
         1 => image::imageops::rotate90(&rendered.pixels),
         2 => image::imageops::rotate180(&rendered.pixels),

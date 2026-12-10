@@ -11,12 +11,13 @@ mod queue;
 mod strikes;
 
 pub use exchange::Exchange;
+pub use helper::printable;
 #[cfg(test)]
 pub(crate) use helper::{Helper, crowded};
 pub(crate) use queue::{Job, Queue};
 pub(crate) use strikes::Strikebook;
 
-use crate::{Launch, transfer::Retained};
+use crate::{Input, Launch, transfer::Retained};
 use exchange::Service;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -119,6 +120,7 @@ pub struct Identity {
     modified_nanos: i64,
 }
 impl Identity {
+    /// fileの同一性（補助プロセスの中では、受け取った記述子のキャッシュのキー）。
     pub fn of(file: &File) -> Option<Self> {
         let metadata = file.metadata().ok()?;
         Some(Self {
@@ -175,13 +177,13 @@ impl<P: Protocol> Lane<P> {
         }
     }
 
-    /// fileを対象にした仕事を頼み、その結果を返す。workは仲介スレッドで動き、[`Exchange`] で
+    /// file（[`open_input`](crate::open_input) で検査したもの）を対象にした仕事を頼み、その結果を返す。workは仲介スレッドで動き、[`Exchange`] で
     /// 補助プロセスと1回以上やり取りして、応答の検査まで済ませた結果を返す。partは、失敗の記録で
     /// 同じファイルの中の対象を分ける番号（PDFのページ）。cancelledがtrueになったら待つのをやめる
     /// （処理中の補助プロセスは、別の要求が待っていなければ最後まで続ける）。
     pub fn call<T: Send + 'static>(
         &self,
-        file: File,
+        file: Input,
         part: Option<u32>,
         class: Class,
         work: impl FnOnce(&mut Exchange<'_, P>) -> T + Send + 'static,

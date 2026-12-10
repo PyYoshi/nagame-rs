@@ -126,7 +126,7 @@ fn image_reader(
 
 /// 情報画面に出す形式名。中身から判定し、判定できなければ拡張子から決める（HEIF系以外は
 /// 拡張子を大文字にする）。
-#[allow(dead_code)] // decode-benchもこのモジュールを使うが、情報画面は持たない。
+#[allow(dead_code)] // decode-compareもこのモジュールを使うが、情報画面は持たない。
 pub fn format_name(path: &Path) -> Result<String, String> {
     Ok(match sniff(path)? {
         Kind::Heif(name) => name.into(),
@@ -163,7 +163,7 @@ fn limits(max_alloc: u64) -> Limits {
 
 fn limit_error(limit: u64) -> String {
     let limit = limit / (1024 * 1024);
-    tr!("image-limit", limit = limit)
+    tr!("decoded-size-limit", limit = limit)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -216,14 +216,14 @@ fn icon_pixels(icon: icon::Icon<'_>, limit: u64) -> Result<image::RgbaImage, Str
 }
 
 /// 中身から判定したGIFか。中身から判定できない場合だけ拡張子を見る（`decode_limited` と同じ）。
-#[allow(dead_code)] // decode-benchもこのモジュールを使うが、アニメーションは開かない。
+#[allow(dead_code)] // decode-compareもこのモジュールを使うが、アニメーションは開かない。
 pub fn is_gif(path: &Path) -> bool {
     matches!(sniff(path), Ok(Kind::Image(format))
         if format.or_else(|| ImageFormat::from_path(path).ok()) == Some(ImageFormat::Gif))
 }
 
 /// 全フレームを返す。GIFの合計とその他の画像は `DEFAULT_LIMIT` まで。
-/// decode-benchとテストが使う。
+/// decode-compareとテストが使う。
 #[allow(dead_code)]
 pub fn decode(path: &Path, turns: u8) -> Result<Decoded, String> {
     decode_limited(path, turns, DEFAULT_LIMIT, true, || false)
@@ -368,7 +368,7 @@ fn convert(frame: Frame, turns: u8) -> Frame {
 /// 幅か高さが0の画像は、行単位の処理（見開き合成など）で扱えないため拒否する。
 fn check_size(width: u32, height: u32) -> Result<(), String> {
     if width == 0 || height == 0 {
-        return Err(tr!("image-size-invalid"));
+        return Err(tr!("dimensions-invalid"));
     }
     Ok(())
 }
@@ -449,7 +449,7 @@ fn decode_heif(path: &Path, limit: u64) -> Result<image::RgbaImage, String> {
     let (w, h) = (image.width(), image.height());
     check_size(w, h)?;
     if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 > limit {
-        return Err(tr!("image-too-large"));
+        return Err(tr!("too-large"));
     }
     let mut pixels = image::RgbaImage::new(w, h);
     for (destination, source) in pixels
@@ -545,7 +545,7 @@ fn jxl_reader(
     let (width, height) = decoder.basic_info().ok_or(tr!("jxl-incomplete"))?.size;
     match (u32::try_from(width), u32::try_from(height)) {
         (Ok(width), Ok(height)) => Ok((decoder, input, [width, height])),
-        _ => Err(tr!("image-too-large")),
+        _ => Err(tr!("too-large")),
     }
 }
 
@@ -586,7 +586,7 @@ fn decode_jxl(path: &Path, limit: u64, cap: u64) -> Result<image::RgbaImage, Str
                 _ => return Err(tr!("jxl-incomplete")),
             }
         }
-        image::RgbaImage::from_raw(width, height, pixels).ok_or(tr!("image-size-invalid"))
+        image::RgbaImage::from_raw(width, height, pixels).ok_or(tr!("dimensions-invalid"))
     })
 }
 
@@ -861,7 +861,8 @@ mod modern_format_tests {
 }
 
 #[cfg(test)]
-mod icon_tests {
+// helper_equivalenceが使うのでpub(crate)にしている（段階3cでhelper_equivalenceと一緒に戻す）。
+pub(crate) mod icon_tests {
     use super::*;
     use crate::icon::tests::{bitmap, icns_file, ico_file, png};
     use image::{Rgb, RgbImage, Rgba, RgbaImage};
@@ -884,7 +885,8 @@ mod icon_tests {
         "93729fcfb438022f21d5958fed3237d3b8e522fdffd9",
     );
 
-    fn jp2() -> Vec<u8> {
+    // helper_equivalenceが使う（段階3cで戻す）。
+    pub(crate) fn jp2() -> Vec<u8> {
         (JP2.as_bytes().as_chunks::<2>().0.iter())
             .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()

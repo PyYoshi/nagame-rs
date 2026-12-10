@@ -66,6 +66,12 @@ enum Request {
     Spawn(usize),
     /// 自分へSIGCONTを休みなく送り続けるスレッドを作ってから応答する（拒否されても続ける）。
     ContinueSelf,
+    /// 付いていた記述子の同一性（デバイスとiノード）を、付いていた順に返す。最後の記述子が転送
+    /// バッファーなら、大きさtotalの出力（0）の帯bandを書く（[`Exchange::attach_input`] の確認）。
+    Inputs {
+        total: u64,
+        band: Option<Band>,
+    },
 }
 
 /// 転送バッファーの記述子の、バッファー全体の書き込める領域（テスト用の役割が帯の外へ書く）。
@@ -99,6 +105,8 @@ enum Response {
     Allocated(bool),
     /// RLIMIT_DATA（ソフト・ハード）。
     Limit([u64; 2]),
+    /// 付いていた記述子の同一性。
+    Inputs(Vec<(u64, u64)>),
 }
 
 struct Test;
@@ -191,6 +199,29 @@ fn serve() -> i32 {
         };
         let response = match request {
             Request::Echo => Response::Echoed,
+            Request::Inputs { total, band } => {
+                use std::os::unix::fs::MetadataExt;
+                let inputs = fds
+                    .iter()
+                    .map(|fd| {
+                        let metadata = File::from(fd.try_clone().unwrap()).metadata().unwrap();
+                        (metadata.dev(), metadata.ino())
+                    })
+                    .collect();
+                match band {
+                    Some(band) => {
+                        let zero = |target: &mut [u8]| {
+                            target.fill(0);
+                            Ok::<(), ()>(())
+                        };
+                        match outgoing.write(band, fds.pop(), total, zero) {
+                            Ok(Ok(())) => Response::Inputs(inputs),
+                            _ => Response::Refused,
+                        }
+                    }
+                    None => Response::Inputs(inputs),
+                }
+            }
             Request::Hang => {
                 std::thread::sleep(Duration::from_secs(600));
                 Response::Echoed
@@ -414,7 +445,7 @@ fn write(name: &str) -> PathBuf {
 fn exchange(request: Request) -> impl FnOnce(&mut Exchange<'_, Test>) -> Result<Response, Error> {
     move |exchange| {
         exchange
-            .call(&request, &[], TIMEOUT, LIMIT)
+            .call(&request, TIMEOUT, LIMIT)
             .map(|(response, _)| response)
     }
 }
@@ -427,7 +458,7 @@ fn call_part(
     class: Class,
 ) -> Result<Response, Error> {
     lane.call(
-        File::open(path).unwrap(),
+        open_input(path).unwrap(),
         part,
         class,
         exchange(request),
@@ -485,7 +516,7 @@ fn queue_keeps_the_latest_request_of_each_class_in_priority_order() {
         (
             Job::<Test> {
                 class,
-                file: File::open("/proc/self/exe").unwrap(),
+                file: open_input(&write("queued")).unwrap(),
                 part: None,
                 task: Box::new(move |exchange| {
                     let _ = reply.send(exchange.err());
@@ -573,7 +604,7 @@ fn timed_out_files_are_skipped_for_background_requests_until_forgotten() {
         call(&lane, &path, Request::Echo, Class::Open),
         Ok(Response::Echoed)
     ));
-    lane.forget(Identity::of(&File::open(&path).unwrap()).unwrap());
+    lane.forget(open_input(&path).unwrap().identity().unwrap());
     assert!(call(&lane, &path, Request::Echo, Class::Display).is_ok());
 }
 
@@ -587,7 +618,7 @@ fn abandoned_long_requests_yield_to_waiting_ones_without_a_timeout_strike() {
         let (lane, path, stop) = (lane.clone(), abandoned.clone(), stop.clone());
         std::thread::spawn(move || {
             lane.call(
-                File::open(path).unwrap(),
+                open_input(&path).unwrap(),
                 None,
                 Class::Prefetch,
                 exchange(Request::Hang),
@@ -624,13 +655,18 @@ fn helpers_cannot_read_outside_the_allowed_directories_start_processes_or_open_s
     // 本体が作った転送バッファーも渡す。
     let reply = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 let slot = exchange.transfer().unwrap();
                 exchange
-                    .call(&Request::Probe, &[slot.as_fd()], TIMEOUT, LIMIT)
+                    .call_with_descriptors_for_tests(
+                        &Request::Probe,
+                        &[slot.as_fd()],
+                        TIMEOUT,
+                        LIMIT,
+                    )
                     .map(|(response, _)| response)
             },
             || false,
@@ -744,15 +780,15 @@ fn unsolicited_long_and_stalled_responses_stop_the_helper() {
     // 会話の途中で届いた頼んでいない応答は、その仕事の異常終了。
     let midway = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 let first = exchange
-                    .call(&Request::Twice, &[], TIMEOUT, LIMIT)
+                    .call(&Request::Twice, TIMEOUT, LIMIT)
                     .map(|(response, _)| response);
                 let second = exchange
-                    .call(&Request::Pid, &[], TIMEOUT, LIMIT)
+                    .call(&Request::Pid, TIMEOUT, LIMIT)
                     .map(|(response, _)| response);
                 (first, second)
             },
@@ -788,7 +824,7 @@ fn stalled_responses_without_a_waiter_yield_to_waiting_requests() {
         let (lane, path, stop) = (lane.clone(), stalled.clone(), stop.clone());
         std::thread::spawn(move || {
             lane.call(
-                File::open(path).unwrap(),
+                open_input(&path).unwrap(),
                 None,
                 Class::Prefetch,
                 exchange(Request::Stall),
@@ -816,12 +852,14 @@ fn too_many_descriptors_are_refused_before_sending() {
     let extra = File::open(&path).unwrap();
     let result = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             move |exchange| {
                 let fds = [extra.as_fd(), extra.as_fd()];
-                exchange.call(&Request::Echo, &fds, TIMEOUT, LIMIT).err()
+                exchange
+                    .call_with_descriptors_for_tests(&Request::Echo, &fds, TIMEOUT, LIMIT)
+                    .err()
             },
             || false,
         )
@@ -842,13 +880,13 @@ fn panicking_work_does_not_stop_the_lane_and_counts_as_a_crash() {
     let panicking = |ran: Arc<AtomicBool>| {
         move |exchange: &mut Exchange<'_, Test>| {
             ran.store(true, Ordering::Relaxed);
-            let _ = exchange.call(&Request::Echo, &[], TIMEOUT, LIMIT);
+            let _ = exchange.call(&Request::Echo, TIMEOUT, LIMIT);
             panic!("work panicked on purpose");
         }
     };
     for _ in 0..SETTINGS.crash_limit {
         let result = lane.call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Prefetch,
             panicking(ran.clone()),
@@ -859,7 +897,7 @@ fn panicking_work_does_not_stop_the_lane_and_counts_as_a_crash() {
     }
     // 上限まで数えた対象は、仕事を動かさずに断る。
     let result = lane.call(
-        File::open(&path).unwrap(),
+        open_input(&path).unwrap(),
         None,
         Class::Prefetch,
         panicking(ran.clone()),
@@ -879,12 +917,12 @@ fn work_panicking_after_a_crash_counts_once() {
     let lane = lane();
     let path = write("crash-then-panic");
     let result = lane.call(
-        File::open(&path).unwrap(),
+        open_input(&path).unwrap(),
         None,
         Class::Open,
         |exchange| {
             assert_eq!(
-                exchange.call(&Request::Abort, &[], TIMEOUT, LIMIT).err(),
+                exchange.call(&Request::Abort, TIMEOUT, LIMIT).err(),
                 Some(Error::Crashed)
             );
             panic!("work panicked after the crash on purpose");
@@ -902,7 +940,7 @@ fn work_panicking_after_a_crash_counts_once() {
 #[test]
 fn strikes_keep_only_the_newest_records() {
     let mut book = crate::lane::Strikebook::new(3);
-    let identity = Identity::of(&File::open(write("strikes")).unwrap()).unwrap();
+    let identity = open_input(&write("strikes")).unwrap().identity().unwrap();
     for part in 0..5 {
         book.entry((identity, Some(part))).crashes += 1;
     }
@@ -926,8 +964,83 @@ fn only_regular_files_are_passed_to_helpers() {
     assert!(open_input(Path::new("/dev/null")).is_err());
     let file = open_input(&write("regular")).unwrap();
     // SAFETY: 自分が開いた記述子の状態フラグを読むだけ。
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(file.file().as_raw_fd(), libc::F_GETFL) };
     assert_eq!(flags & libc::O_NONBLOCK, 0);
+}
+
+/// カーネルが作る擬似的なファイル（`/proc`・`/sys`）と、magic link（`/proc/self/fd/N`）を経由した
+/// 消したファイル・memfdは、シンボリックリンクの先でも渡さない。`openat2` のない場合の開き方でも
+/// 同じものを断る。通常のファイル、そこへのシンボリックリンク、tmpfsの上のファイルは渡す。
+#[test]
+fn pseudo_and_unlinked_files_are_not_passed_to_helpers() {
+    use crate::files::open_checked;
+    use std::os::{fd::FromRawFd, unix::fs::symlink};
+    let link = |name: &str, target: &Path| {
+        let path = directory().join(name);
+        let _ = std::fs::remove_file(&path);
+        symlink(target, &path).unwrap();
+        path
+    };
+    // SAFETY: 名前はNUL終端の文字列。成功すれば自分だけが持つ記述子を返す。
+    let memory = unsafe { libc::memfd_create(c"nagame-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memory >= 0);
+    // SAFETY: 上で作った、ほかに持ち主のいない記述子。
+    let memory = unsafe { std::os::fd::OwnedFd::from_raw_fd(memory) };
+    let removed = write("removed");
+    let removed_file = File::open(&removed).unwrap();
+    std::fs::remove_file(&removed).unwrap();
+    let refused = [
+        link("mem.png", Path::new("/proc/self/mem")),
+        link("environ.png", Path::new("/proc/self/environ")),
+        link("sys.png", Path::new("/sys/devices/system/cpu/online")),
+        link(
+            "memfd.png",
+            &PathBuf::from(format!("/proc/self/fd/{}", memory.as_raw_fd())),
+        ),
+        link(
+            "removed.png",
+            &PathBuf::from(format!("/proc/self/fd/{}", removed_file.as_raw_fd())),
+        ),
+    ];
+    for path in &refused {
+        assert!(open_input(path).is_err(), "{path:?}");
+        assert!(open_checked(path, false).is_err(), "{path:?}");
+    }
+    // 通常のファイル、そこへのシンボリックリンク、tmpfs（/dev/shm）の上のファイルは渡す。
+    let regular = write("linked");
+    let shared = PathBuf::from(format!("/dev/shm/nagame-test-{}", std::process::id()));
+    std::fs::write(&shared, "shared").unwrap();
+    let accepted = [
+        regular.clone(),
+        link("linked.png", &regular),
+        shared.clone(),
+    ]
+    .map(|path| {
+        let opened = [
+            open_input(&path).is_ok(),
+            open_checked(&path, false).is_ok(),
+        ];
+        (path, opened)
+    });
+    std::fs::remove_file(&shared).unwrap();
+    for (path, opened) in accepted {
+        assert_eq!(opened, [true, true], "{path:?}");
+    }
+    // `openat2` を使えない失敗（ENOSYS・EPERM）だけが、通常の開き方へ戻る。
+    use crate::files::unavailable;
+    for (errno, expected) in [
+        (libc::ENOSYS, true),
+        (libc::EPERM, true),
+        (libc::ELOOP, false),
+        (libc::EACCES, false),
+        (libc::ENOENT, false),
+    ] {
+        assert_eq!(
+            unavailable(&std::io::Error::from_raw_os_error(errno)),
+            expected,
+            "{errno}"
+        );
+    }
 }
 
 #[test]
@@ -961,16 +1074,12 @@ fn conversations_exchange_several_times_and_a_crash_midway_is_not_resent() {
     let path = write("conversation");
     let twice = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
-                let first = exchange
-                    .call(&Request::Echo, &[], TIMEOUT, LIMIT)
-                    .map(|_| ());
-                let second = exchange
-                    .call(&Request::Echo, &[], TIMEOUT, LIMIT)
-                    .map(|_| ());
+                let first = exchange.call(&Request::Echo, TIMEOUT, LIMIT).map(|_| ());
+                let second = exchange.call(&Request::Echo, TIMEOUT, LIMIT).map(|_| ());
                 (first, second)
             },
             || false,
@@ -981,19 +1090,13 @@ fn conversations_exchange_several_times_and_a_crash_midway_is_not_resent() {
     // 同じ失敗にする。
     let midway = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
-                let first = exchange
-                    .call(&Request::Echo, &[], TIMEOUT, LIMIT)
-                    .map(|_| ());
-                let second = exchange
-                    .call(&Request::Abort, &[], TIMEOUT, LIMIT)
-                    .map(|_| ());
-                let third = exchange
-                    .call(&Request::Echo, &[], TIMEOUT, LIMIT)
-                    .map(|_| ());
+                let first = exchange.call(&Request::Echo, TIMEOUT, LIMIT).map(|_| ());
+                let second = exchange.call(&Request::Abort, TIMEOUT, LIMIT).map(|_| ());
+                let third = exchange.call(&Request::Echo, TIMEOUT, LIMIT).map(|_| ());
                 (first, second, third)
             },
             || false,
@@ -1050,7 +1153,7 @@ fn receive(exchange: &mut Exchange<'_, Test>, total: u64, spill: bool) -> Result
 /// pathを対象にした1件の仕事として、totalバイトを受け取る。
 fn fill(lane: &Lane<Test>, path: &Path, total: u64) -> Received {
     lane.call(
-        File::open(path).unwrap(),
+        open_input(path).unwrap(),
         None,
         Class::Open,
         move |exchange| receive(exchange, total, false),
@@ -1126,7 +1229,7 @@ fn outputs_beyond_the_buffer_arrive_in_bands_through_one_fixed_buffer() {
     // 空の出力は送らずに断る。
     let empty = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| receive(exchange, 0, false).err(),
@@ -1141,7 +1244,7 @@ fn outputs_beyond_the_buffer_arrive_in_bands_through_one_fixed_buffer() {
 fn one_band(lane: &Lane<Test>, path: &Path, output: u64, total: u64, offset: u64) -> Response {
     let length = SETTINGS.transfer_limit;
     lane.call(
-        File::open(path).unwrap(),
+        open_input(path).unwrap(),
         None,
         Class::Open,
         move |exchange| {
@@ -1160,7 +1263,7 @@ fn one_band(lane: &Lane<Test>, path: &Path, output: u64, total: u64, offset: u64
                 slow: false,
             };
             exchange
-                .call(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
+                .call_with_descriptors_for_tests(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
                 .map(|(response, _)| response)
         },
         || false,
@@ -1196,7 +1299,7 @@ fn helpers_drop_outputs_of_other_numbers_and_unfinished_receives_stop_them() {
     // ヒープに持ったまま残さない）。断った結果はそのまま返り、対象の失敗には数えない。
     let refused = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             move |exchange| {
@@ -1227,7 +1330,7 @@ fn helpers_drop_outputs_of_other_numbers_and_unfinished_receives_stop_them() {
     // 最後の帯で断ったときは、補助プロセスは出力を持っていないので止めない。
     let last = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             move |exchange| {
@@ -1272,7 +1375,7 @@ fn receives_yield_between_bands_to_waiting_requests_when_nobody_waits() {
         let begun = Instant::now();
         std::thread::spawn(move || {
             lane.call(
-                File::open(&path).unwrap(),
+                open_input(&path).unwrap(),
                 None,
                 Class::Open,
                 move |exchange| {
@@ -1321,12 +1424,12 @@ fn restarted_first_bands_are_resent_with_a_fresh_buffer() {
     // 仕事の最後に、少し後で頼んでいない応答を送る補助プロセス。
     let first = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 let received = receive(exchange, 1000, false).unwrap();
-                exchange.call(&Request::Twice, &[], TIMEOUT, LIMIT).unwrap();
+                exchange.call(&Request::Twice, TIMEOUT, LIMIT).unwrap();
                 received
             },
             || false,
@@ -1336,7 +1439,7 @@ fn restarted_first_bands_are_resent_with_a_fresh_buffer() {
     // 捨てたので、新しいバッファーで要求を作り直して送る。
     let again = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| receive(exchange, 1000, false).unwrap(),
@@ -1356,12 +1459,17 @@ fn helpers_cannot_reseal_or_resize_buffers_and_writes_beyond_a_band_are_not_read
     let size = SETTINGS.transfer_limit;
     let (refused, seals) = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             move |exchange| {
                 let slot = exchange.transfer().unwrap();
-                let response = exchange.call(&Request::Tamper, &[slot.as_fd()], TIMEOUT, LIMIT);
+                let response = exchange.call_with_descriptors_for_tests(
+                    &Request::Tamper,
+                    &[slot.as_fd()],
+                    TIMEOUT,
+                    LIMIT,
+                );
                 let Ok((Response::Tampered(refused), _)) = response else {
                     panic!("not tampered: {response:?}");
                 };
@@ -1381,7 +1489,7 @@ fn helpers_cannot_reseal_or_resize_buffers_and_writes_beyond_a_band_are_not_read
     // 読む。台帳には、補助プロセスが確保させたページ（バッファー全体）を数える。
     let (received, beyond) = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
@@ -1402,7 +1510,7 @@ fn helpers_cannot_reseal_or_resize_buffers_and_writes_beyond_a_band_are_not_read
 /// 補助プロセスに、転送バッファーの先頭bytesバイトのうち0でないバイトの数と、自分のpidを返させる。
 fn peek(lane: &Lane<Test>, path: &Path, bytes: usize) -> (u64, usize, u32) {
     lane.call(
-        File::open(path).unwrap(),
+        open_input(path).unwrap(),
         None,
         Class::Open,
         move |exchange| {
@@ -1411,12 +1519,12 @@ fn peek(lane: &Lane<Test>, path: &Path, bytes: usize) -> (u64, usize, u32) {
                 id: slot.id(),
                 bytes,
             };
-            let response = exchange.call(&request, &[slot.as_fd()], TIMEOUT, LIMIT);
+            let response =
+                exchange.call_with_descriptors_for_tests(&request, &[slot.as_fd()], TIMEOUT, LIMIT);
             let Ok((Response::Nonzero(count), _)) = response else {
                 panic!("no peek: {response:?}");
             };
-            let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, &[], TIMEOUT, LIMIT)
-            else {
+            let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, TIMEOUT, LIMIT) else {
                 panic!("no pid");
             };
             (slot.id(), count, pid)
@@ -1436,7 +1544,7 @@ fn stopped_helpers_are_reaped_and_the_whole_buffer_is_cleared_before_reuse() {
     for request in [Request::Abort, Request::Hang] {
         let spilled = spilling
             .call(
-                File::open(&path).unwrap(),
+                open_input(&path).unwrap(),
                 None,
                 Class::Open,
                 |exchange| receive(exchange, 300_000, true).unwrap(),
@@ -1467,14 +1575,14 @@ fn stopped_helpers_are_reaped_and_the_whole_buffer_is_cleared_before_reuse() {
     fill(&scribbling, &path, 1000);
     let scribbled = scribbling
         .call(
-            File::open(write("scribbling")).unwrap(),
+            open_input(&write("scribbling")).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 let slot = exchange.transfer().unwrap();
                 let request = Request::Scribble { id: slot.id() };
                 exchange
-                    .call(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
+                    .call_with_descriptors_for_tests(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
                     .err()
             },
             || false,
@@ -1541,12 +1649,12 @@ fn conversations_time_out_from_the_first_request_without_the_start() {
     let begun = Instant::now();
     let started = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 assert_eq!(exchange.started(), None);
-                exchange.call(&Request::Echo, &[], TIMEOUT, LIMIT).unwrap();
+                exchange.call(&Request::Echo, TIMEOUT, LIMIT).unwrap();
                 exchange.started().unwrap()
             },
             || false,
@@ -1745,11 +1853,11 @@ fn failures_before_the_first_band_do_not_stop_a_healthy_helper() {
     let path = write("unbuffered");
     let (before, failed) = lane
         .call(
-            File::open(&path).unwrap(),
+            open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
-                let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, &[], TIMEOUT, LIMIT)
+                let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, TIMEOUT, LIMIT)
                 else {
                     panic!("no pid");
                 };
@@ -1796,14 +1904,14 @@ fn threads_created_after_a_reply_are_found_before_pausing_and_unreadable_counts_
 fn allocate(lane: &Lane<Test>, path: &Path, data_limit: Option<u64>, bytes: usize) -> bool {
     let response = lane
         .call(
-            File::open(path).unwrap(),
+            open_input(path).unwrap(),
             None,
             Class::Open,
             move |exchange| {
                 if let Some(limit) = data_limit {
                     exchange.set_data_limit(limit);
                 }
-                exchange.call(&Request::Allocate(bytes), &[], TIMEOUT, LIMIT)
+                exchange.call(&Request::Allocate(bytes), TIMEOUT, LIMIT)
             },
             || false,
         )
@@ -1827,12 +1935,12 @@ fn soft_data_limits_are_set_by_the_host_and_reset_for_the_next_job() {
     ] {
         let limit = lane
             .call(
-                File::open(&path).unwrap(),
+                open_input(&path).unwrap(),
                 None,
                 Class::Open,
                 move |exchange| {
                     exchange.set_data_limit(requested);
-                    exchange.call(&Request::DataLimit, &[], TIMEOUT, LIMIT)
+                    exchange.call(&Request::DataLimit, TIMEOUT, LIMIT)
                 },
                 || false,
             )
@@ -1851,4 +1959,148 @@ fn soft_data_limits_are_set_by_the_host_and_reset_for_the_next_job() {
         Ok(Response::Limit(limit)) => assert_eq!(limit, [hard, hard]),
         other => panic!("no limit: {other:?}"),
     }
+}
+
+/// 調べる要求の後に [`Exchange::attach_input`] を呼ぶと、最初の帯だけに仕事のファイルが（転送
+/// バッファーより前に）もう一度付き、続きの帯には付かない。最初の帯を送る前に失敗しても、印は同じ
+/// 仕事の続くやり取りにも次の仕事にも持ち越されない。
+#[test]
+fn attached_inputs_go_with_the_next_request_only() {
+    use std::os::unix::fs::MetadataExt;
+    let lane = Lane::<Test>::new(
+        "test",
+        launch(),
+        Settings {
+            transfer_limit: 4096,
+            ..SETTINGS
+        },
+    );
+    let path = write("attach");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let file = (metadata.dev(), metadata.ino());
+    let reply = lane.call(
+        open_input(&path).unwrap(),
+        None,
+        Class::Open,
+        |exchange| {
+            let first = match exchange.call(
+                &Request::Inputs {
+                    total: 0,
+                    band: None,
+                },
+                TIMEOUT,
+                4096,
+            )? {
+                (Response::Inputs(inputs), _) => inputs,
+                other => panic!("{other:?}"),
+            };
+            exchange.attach_input();
+            let mut bands = Vec::new();
+            let total = 3 * 4096;
+            exchange.receive(
+                total,
+                Instant::now() + TIMEOUT,
+                4096,
+                |band| Request::Inputs {
+                    total,
+                    band: Some(band),
+                },
+                |response, _| match response {
+                    Response::Inputs(inputs) => {
+                        bands.push(inputs);
+                        Ok::<(), Error>(())
+                    }
+                    other => panic!("{other:?}"),
+                },
+            )?;
+            // 帯の後の要求にも付かない。
+            let after = match exchange.call(
+                &Request::Inputs {
+                    total: 0,
+                    band: None,
+                },
+                TIMEOUT,
+                4096,
+            )? {
+                (Response::Inputs(inputs), _) => inputs,
+                other => panic!("{other:?}"),
+            };
+            Ok::<_, Error>((first, bands, after))
+        },
+        || false,
+    );
+    let (first, bands, after) = reply.unwrap().unwrap();
+    assert_eq!(first, [file]);
+    assert_eq!(bands.len(), 3);
+    assert_eq!(bands[0].len(), 2);
+    assert_eq!(bands[0][0], file);
+    assert_ne!(bands[0][1], file);
+    assert_eq!(bands[1], [bands[0][1]]);
+    assert_eq!(bands[2], [bands[0][1]]);
+    assert!(after.is_empty(), "{after:?}");
+    // 最初の帯を送る前に失敗した（空の出力）印は、同じ仕事の続くやり取りにも、次の仕事にも
+    // 持ち越されない。
+    let failed = lane.call(
+        open_input(&path).unwrap(),
+        None,
+        Class::Open,
+        |exchange| {
+            exchange.call(&Request::Echo, TIMEOUT, 4096)?;
+            exchange.attach_input();
+            let failed = exchange.receive(
+                0,
+                Instant::now() + TIMEOUT,
+                4096,
+                |_| Request::Echo,
+                |_, _| Ok::<(), Error>(()),
+            );
+            let request = Request::Inputs {
+                total: 0,
+                band: None,
+            };
+            Ok::<_, Error>((failed.err(), exchange.call(&request, TIMEOUT, 4096)?))
+        },
+        || false,
+    );
+    match failed.unwrap() {
+        Ok((Some(Error::Invalid), (Response::Inputs(inputs), _))) => {
+            assert!(inputs.is_empty(), "{inputs:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    let next = lane.call(
+        open_input(&path).unwrap(),
+        None,
+        Class::Open,
+        |exchange| {
+            exchange.call(
+                &Request::Inputs {
+                    total: 0,
+                    band: None,
+                },
+                TIMEOUT,
+                4096,
+            )
+        },
+        || false,
+    );
+    match next.unwrap() {
+        Ok((Response::Inputs(inputs), _)) => assert_eq!(inputs, [file]),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 補助プロセスに由来する文字列からは、制御文字・書式の文字（双方向の制御、ゼロ幅、タグ文字）・
+/// 行と段落の区切りを除き、256文字で切る。
+#[test]
+fn printable_text_drops_invisible_characters() {
+    assert_eq!(
+        printable(
+            "a\u{1b}b\u{202e}c\u{200f}d\u{061c}e\u{2028}f\u{2029}g\u{200b}h\u{feff}i\u{e0041}j\u{ad}k\nl"
+        ),
+        "abcdefghijkl"
+    );
+    // 表示できる文字（結合文字・全角・絵文字）は残す。
+    assert_eq!(printable("e\u{301} 画像 🖼"), "e\u{301} 画像 🖼");
+    assert_eq!(printable(&"x".repeat(300)).len(), 256);
 }

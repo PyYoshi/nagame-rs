@@ -1,6 +1,6 @@
 use super::synthetic::{Item, Page, pdf};
 use super::*;
-use nagame_helper::{Connection, Ended, Outgoing, probe, sandbox};
+use nagame_helper::{Connection, Ended, Lane, Outgoing, probe, sandbox};
 use std::{
     fs::File,
     os::fd::{AsFd, OwnedFd},
@@ -221,6 +221,21 @@ const BLUE: [u8; 3] = [0, 0, 255];
 const RED_BGRA: [u8; 4] = [0, 0, 255, 255];
 const WHITE_BGRA: [u8; 4] = [255, 255, 255, 255];
 
+/// カーネルが作る擬似的なファイルへのシンボリックリンクは、補助プロセスへ渡さずに「読めない」に
+/// する（本体の `/proc/self/mem` を渡すと、乗っ取られた補助プロセスが本体のメモリーを読める）。
+#[test]
+fn links_to_pseudo_files_are_not_passed_to_the_helper() {
+    let client = client();
+    let link = write("mem-target.pdf", b"").with_file_name("mem.pdf");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
+    assert_eq!(client.open(&link), Err(Failure::Io));
+    assert_eq!(
+        draw(&client, &link, 0, Mode::Base { limit: LIMIT }).err(),
+        Some(Failure::Io)
+    );
+}
+
 #[test]
 fn page_sizes_reflect_rotation_and_crop_box() {
     let client = client();
@@ -418,11 +433,11 @@ fn unreadable_documents_report_the_reason() {
     let encrypted = write("encrypted.pdf", &pdf(std::slice::from_ref(&page), true));
     assert_eq!(client.open(&encrypted), Err(Failure::Encrypted));
     let corrupt = write("corrupt.pdf", b"%PDF-1.7\nnot a document");
-    assert_eq!(client.open(&corrupt), Err(Failure::Corrupt));
+    assert_eq!(client.open(&corrupt), Err(Failure::Corrupt(None)));
     let empty = write("empty.pdf", &pdf(&[], false));
     assert!(matches!(
         client.open(&empty),
-        Err(Failure::Empty | Failure::Corrupt)
+        Err(Failure::Empty | Failure::Corrupt(None))
     ));
     let valid = write("valid.pdf", &pdf(&[page], false));
     assert_eq!(
@@ -467,7 +482,7 @@ fn helpers_report_a_missing_library() {
     // 見つからなければ、補助プロセスを起動せずにLibraryにする。
     let missing = Client::with_locator(launch(), LIMIT, TRANSFER, || None);
     assert_eq!(missing.open(&path), Err(Failure::Library));
-    assert!(missing.lane.get().is_none());
+    assert!(!missing.role.has_lane());
     // 補助プロセスがPDFiumを読み込めなければ、準備完了の代わりにLibraryを返す。
     let broken = Client::with_locator(launch(), LIMIT, TRANSFER, || {
         Some(PathBuf::from("/nonexistent/libpdfium.so"))
@@ -629,13 +644,13 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
     let path = write("probe.pdf", &pdf(&[page], false));
     let reply = lane
         .call(
-            File::open(&path).unwrap(),
+            nagame_helper::open_input(&path).unwrap(),
             None,
             Class::Open,
             |exchange| {
                 // 本体が作った転送バッファーも渡す。
                 let slot = exchange.transfer().unwrap();
-                exchange.call(
+                exchange.call_with_descriptors_for_tests(
                     &ProbeRequest::Probe,
                     &[slot.as_fd()],
                     REQUEST_TIMEOUT,
@@ -710,7 +725,11 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
         [612., f32::NAN],
         [-1., 792.],
     ] {
-        assert_eq!(open(vec![bad]).err(), Some(Failure::Corrupt), "{bad:?}");
+        assert_eq!(
+            open(vec![bad]).err(),
+            Some(Failure::Corrupt(None)),
+            "{bad:?}"
+        );
     }
     // どの応答にも記述子は付かない（画素は本体が渡した転送バッファーにある）。
     let extra = || -> Vec<OwnedFd> { vec![File::open("/proc/self/exe").unwrap().into()] };
@@ -722,7 +741,7 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
             extra(),
         )
         .err(),
-        Some(Failure::Corrupt)
+        Some(Failure::Corrupt(None))
     );
     let size = |width, height, scale| Response::Measured {
         width,
@@ -736,12 +755,11 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
     assert_eq!(fine.bytes(), 400);
     assert_eq!(
         measured(size(10, 10, 1.), extra(), base).err(),
-        Some(Failure::Corrupt)
+        Some(Failure::Corrupt(None))
     );
     // 寸法の範囲、展開上限、倍率、指定寸法の描き直しは要求と同じ寸法。
     for (response, mode) in [
         (size(0, 10, 1.), base),
-        (size(MAX_SIDE + 1, 1, 1.), Mode::Base { limit: u64::MAX }),
         (size(10, 11, 1.), base),
         (size(10, 10, f32::NAN), base),
         (size(10, 10, 0.), base),
@@ -759,6 +777,16 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
             "{mode:?}"
         );
     }
+    // 1辺の上限を超える寸法は、画像と同じ種類にする。
+    assert_eq!(
+        measured(
+            size(MAX_SIDE + 1, 1, 1.),
+            vec![],
+            Mode::Base { limit: u64::MAX }
+        )
+        .err(),
+        Some(Failure::Oversize)
+    );
     // 書いた寸法は、検査した寸法と同じでなければ読まない。
     let rendered = |width, height| Response::Rendered { width, height };
     assert!(written(rendered(10, 10), vec![], &fine).is_ok());
@@ -768,11 +796,11 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
     );
     assert_eq!(
         written(rendered(10, 10), extra(), &fine).err(),
-        Some(Failure::Corrupt)
+        Some(Failure::Corrupt(None))
     );
     assert_eq!(
         written(Response::Opened { pages: vec![] }, vec![], &fine).err(),
-        Some(Failure::Corrupt)
+        Some(Failure::Corrupt(None))
     );
 }
 
@@ -792,7 +820,7 @@ fn refused_measurements_end_the_conversation_and_the_next_job_proceeds() {
     let path = write("liar.pdf", b"%PDF-1.7");
     let draw = |page| draw(&client, &path, page, Mode::Base { limit: 1 << 30 });
     // 1辺の上限を超える寸法を断り、書かせる要求は送らない。
-    assert_eq!(draw(0).err(), Some(Failure::Page));
+    assert_eq!(draw(0).err(), Some(Failure::Oversize));
     assert_eq!(client.open(&path).unwrap().len(), 1);
     assert_eq!(client.transfer_bytes(), 0);
     // 補助プロセスは次の調べる要求を新しい仕事として受け、断った対象も失敗には数えない。
