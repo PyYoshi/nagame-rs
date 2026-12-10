@@ -180,6 +180,9 @@ struct Viewer {
     /// 実ウィンドウのテストが押す部品の、直前のフレームでの位置（`probe`）。
     #[cfg(feature = "ui-smoke")]
     probes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
+    /// `render` が呼ばれた回数。テストが、要求した再描画が実際に行われたことを確かめる。
+    #[cfg(feature = "ui-smoke")]
+    frames: u64,
 }
 
 impl Viewer {
@@ -263,6 +266,8 @@ impl Viewer {
             pressed_viewport_before: false,
             #[cfg(feature = "ui-smoke")]
             probes: Default::default(),
+            #[cfg(feature = "ui-smoke")]
+            frames: 0,
         };
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_state.record(
@@ -1550,7 +1555,10 @@ impl Viewer {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "ui-smoke")]
-        self.probes.borrow_mut().clear();
+        {
+            self.probes.borrow_mut().clear();
+            self.frames += 1;
+        }
         let area = self.area(window);
         self.view.clamp(self.dimensions, area);
         let scale = self.view.scale(self.dimensions, area);
