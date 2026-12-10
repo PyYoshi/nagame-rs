@@ -94,6 +94,52 @@ fn write_gif(path: &std::path::Path, frames: usize, offset: u8) {
     }
 }
 
+/// 時間切れのときに、何が起きなかったかを切り分けるためのViewerの状態。
+fn describe(v: &Viewer) -> String {
+    format!(
+        "loading={} image={} compare={} pending_compare={:?} generation={} compare_generation={} notice={:?} error={:?} path={:?} info_visible={} menu_open={} settings_open={} selector_open={} pressure_level={}",
+        v.loading,
+        v.image.is_some(),
+        v.compare.is_some(),
+        v.pending_compare,
+        v.generation,
+        v.compare_generation
+            .load(std::sync::atomic::Ordering::Relaxed),
+        v.notice,
+        v.error,
+        v.album.entries.get(v.album.index).map(|entry| &entry.path),
+        v.info_visible,
+        v.active_menu.is_some(),
+        v.settings_draft.is_some(),
+        v.settings_selector.is_some(),
+        v.pressure_level,
+    )
+}
+
+/// 再描画を要求し、その後に描画が実際に行われるまで最大5秒待つ。`probes` はその描画で記録し直される
+/// ので、返ったあとに読めば前のフレームの古い記録ではない。
+async fn next_frame(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    let before = handle
+        .update(cx, |v, window, cx| {
+            cx.notify();
+            window.refresh();
+            v.frames
+        })
+        .unwrap();
+    for _ in 0..500 {
+        executor.timer(Duration::from_millis(10)).await;
+        if handle.read_with(cx, |v, _| v.frames > before).unwrap() {
+            return;
+        }
+    }
+    let state = handle.read_with(cx, |v, _| describe(v)).unwrap();
+    panic!("Timed out waiting for a frame to be drawn: {state}");
+}
+
 /// predicateが成り立つまで最大5秒待つ。whatはタイムアウト時のメッセージに使う。
 async fn wait_for(
     handle: WindowHandle<Viewer>,
@@ -108,7 +154,8 @@ async fn wait_for(
             return;
         }
     }
-    panic!("Timed out waiting for {what}");
+    let state = handle.read_with(cx, |v, _| describe(v)).unwrap();
+    panic!("Timed out waiting for {what}: {state}");
 }
 
 /// 画面に出ているフレームをdurationの間調べ、表示された異なるフレームの数を返す。
@@ -809,7 +856,7 @@ async fn compare_bar_check(
     };
     // 次のフレームを描かせてから、部品の位置を読む。
     let probe = async |cx: &mut AsyncApp, name: &str| {
-        executor.timer(Duration::from_millis(100)).await;
+        next_frame(handle, cx, executor).await;
         handle
             .read_with(cx, |v, _| v.probes.borrow().get(name).copied())
             .unwrap()
@@ -843,7 +890,7 @@ async fn compare_bar_check(
     // クリックと同じ処理を呼ぶ。
     let press = async |cx: &mut AsyncApp, command: Command| {
         let all = buttons(cx);
-        executor.timer(Duration::from_millis(100)).await;
+        next_frame(handle, cx, executor).await;
         let (bar, button, others) = handle
             .read_with(cx, |v, _| {
                 let probes = v.probes.borrow();
@@ -1987,7 +2034,7 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
         {
             key(handle, cx, "down");
         }
-        executor.timer(Duration::from_millis(100)).await;
+        next_frame(handle, cx, &executor).await;
         handle
             .read_with(cx, |v, _| {
                 assert!(f32::from(v.settings_scroll.max_offset().height) > 0.);
@@ -2110,29 +2157,44 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
             }
         }
         eprintln!("PASS: language draft, cancel, Japanese/English apply and persistence");
-        for algorithm in [crate::resample::Algorithm::Linear,crate::resample::Algorithm::Cubic,crate::resample::Algorithm::Lanczos3] {
-            let old=handle.read_with(cx,|v,_|v.resampling.ready_id()).unwrap();
-            handle.update(cx,|v,_,cx| {
-                v.settings.shrink_algorithm=algorithm;
-                v.settings.enlarge_algorithm=algorithm;
-                cx.notify();
-            }).unwrap();
-            for _ in 0..200 {
-                executor.timer(Duration::from_millis(10)).await;
-                if handle.read_with(cx,|v,_|v.resampling.ready_id().is_some() && v.resampling.ready_id()!=old).unwrap(){break;}
-            }
-            handle.read_with(cx,|v,_| {
-                assert_ne!(v.resampling.ready_id(),old,"{algorithm:?} did not finish");
-                let image=v.resampling.ready_image().expect("filtered display image missing");
-                let pixels=image.as_bytes(0).unwrap().as_chunks::<4>().0;
-                assert!(pixels.iter().all(|p|p[3]==255),"{algorithm:?}: opaque image lost alpha");
-                assert!(pixels.iter().any(|p|p[0]>200 || p[2]>200),"{algorithm:?}: image lost color");
-            }).unwrap();
-            executor.timer(Duration::from_millis(100)).await;
-            eprintln!("PASS: {algorithm:?} filtered display preserves opacity and color");
-            if std::env::var_os("NAGAME_UI_FILTER_SNAPSHOT").is_some() {
-                eprintln!("SNAPSHOT: {algorithm:?}");
-                executor.timer(Duration::from_secs(3)).await;
+        // 補間の確認。物理の表示倍率を縮小（0.5）と拡大（1.5）にする。表示倍率は拡大率で割って決めるので、
+        // どの画面の拡大率でも等倍にならず、縮小と拡大の両方の補間を確かめる。
+        let device_scale = handle
+            .update(cx, |_, window, _| window.scale_factor())
+            .unwrap();
+        for physical in [0.5, 1.5] {
+            for algorithm in [crate::resample::Algorithm::Linear,crate::resample::Algorithm::Cubic,crate::resample::Algorithm::Lanczos3] {
+                let old=handle.read_with(cx,|v,_|v.resampling.ready_id()).unwrap();
+                handle.update(cx,|v,_,cx| {
+                    v.view.fit=false;
+                    v.view.zoom=physical / device_scale;
+                    v.settings.shrink_algorithm=algorithm;
+                    v.settings.enlarge_algorithm=algorithm;
+                    cx.notify();
+                }).unwrap();
+                for _ in 0..200 {
+                    executor.timer(Duration::from_millis(10)).await;
+                    if handle.read_with(cx,|v,_|v.resampling.ready_id().is_some() && v.resampling.ready_id()!=old).unwrap(){break;}
+                }
+                handle.read_with(cx,|v,_| {
+                    assert_ne!(v.resampling.ready_id(),old,"{algorithm:?} at {physical}x did not finish: {}",describe(v));
+                    let image=v.resampling.ready_image().expect("filtered display image missing");
+                    // 補間後の寸法は、元の寸法に物理の倍率を掛けたもの（丸めで1画素までずれうる）。
+                    let size=image.size(0);
+                    for (actual,source) in [(i32::from(size.width),v.dimensions[0]),(i32::from(size.height),v.dimensions[1])] {
+                        let expected=source*physical;
+                        assert!((actual as f32-expected).abs()<=1.,"{algorithm:?} at {physical}x: size {actual} is not {expected}");
+                    }
+                    let pixels=image.as_bytes(0).unwrap().as_chunks::<4>().0;
+                    assert!(pixels.iter().all(|p|p[3]==255),"{algorithm:?} at {physical}x: opaque image lost alpha");
+                    assert!(pixels.iter().any(|p|p[0]>200 || p[2]>200),"{algorithm:?} at {physical}x: image lost color");
+                }).unwrap();
+                executor.timer(Duration::from_millis(100)).await;
+                eprintln!("PASS: {algorithm:?} at {physical}x filtered display preserves opacity and color");
+                if std::env::var_os("NAGAME_UI_FILTER_SNAPSHOT").is_some() {
+                    eprintln!("SNAPSHOT: {algorithm:?} {physical}x");
+                    executor.timer(Duration::from_secs(3)).await;
+                }
             }
         }
         let any: AnyWindowHandle = handle.into();

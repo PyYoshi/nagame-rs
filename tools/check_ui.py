@@ -5,7 +5,9 @@
 
 先にビルド: cargo build --locked --features ui-smoke
 実行: python3 tools/check_ui.py [target/debug/nagame]
-表示できるデスクトップ環境が必要。デスクトップ全体への入力は送らない。
+既定では、画面に出さない表示環境（tools/headless.py）の中で実行する。利用者のデスクトップには
+ウィンドウを開かず、利用者の入力も届かない。--visible を付けたときだけ、今のセッションの画面で実行する
+（実行中はキーボードとマウスに触れないこと）。デスクトップ全体への入力は送らない。
 """
 import os
 import argparse
@@ -15,6 +17,9 @@ import subprocess
 import sys
 import tempfile
 import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headless
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,8 +43,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', nargs='?', default='target/debug/nagame')
     parser.add_argument('--window-state-only', action='store_true', help='ウィンドウの大きさ・位置・最大化の保存と復元だけを確かめる')
-    parser.add_argument('--wayland', action='store_true', help='X11ではなく現在のWaylandセッションを使う')
+    parser.add_argument('--wayland', action='store_true',
+                        help='X11ではなくWaylandで実行する（ヘッドレスでは、その中のKWinのWayland）')
+    parser.add_argument('--visible', action='store_true',
+                        help='画面に出さず実行する代わりに、今のセッションの画面で実行する（実行中は入力に触れず、ウィンドウを最小化・覆わない）')
+    parser.add_argument('--size', type=headless.parse_size, metavar='幅x高さ',
+                        help='ヘッドレスの仮想画面の大きさ（既定: %d×%d）' % headless.DEFAULT_SIZE)
     args = parser.parse_args()
+    if args.visible and args.size:
+        parser.error('--size only applies to the headless run')
+    if not args.visible and not headless.inside():
+        # 画面に出さない表示環境の中で、自分自身を実行し直す。
+        sys.exit(headless.run([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                              args.size or headless.DEFAULT_SIZE))
     binary = Path(args.binary).resolve()
     with tempfile.TemporaryDirectory(prefix='nagame-window-check-') as temporary:
         root = Path(temporary)

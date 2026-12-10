@@ -45,6 +45,6 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked
 ```
 
-描画・入力・設定の回帰確認には、表示環境がある場合に `cargo build --locked --features ui-smoke` と `python3 tools/check_ui.py` を使う。最後に `cargo build --locked` で通常バイナリへ戻す。テストの範囲と手動確認項目は [開発・検証](docs/development.md) を参照する。
+描画・入力・設定の回帰確認には、`cargo build --locked --features ui-smoke` と `python3 tools/check_ui.py` を使う（既定は画面に出さない実行）。最後に `cargo build --locked` で通常バイナリへ戻す。実画面にウィンドウを開く実行（`--visible`、`target/debug/nagame` の直接の起動、実ウィンドウでの計測、`tools/stress_navigation.py`、配布物のホストでの検査など）をエージェントは行わない。必要なら `python3 tools/headless.py コマンド...` で包む。テストの範囲と手動確認項目は [開発・検証](docs/development.md) を参照する。
 
 設計・コマンド・重要な制限を変更したら、`README.md`・該当する開発文書を現在の状態に更新する。
