@@ -1,10 +1,17 @@
 //! PDFの補助プロセスのクライアント（`nagame_codec::pdf`）を使う本体側の層。
 //! PDFiumは補助プロセスだけがロードし、本体はページ数・寸法と、検査済みのBGRAの画素だけを
-//! 受け取る。失敗の種類の翻訳と、補助プロセスのメモリー上限の決定を受け持つ。
+//! 受け取る。失敗の種類の翻訳と、補助プロセスのメモリー上限・転送バッファーを保持する上限の
+//! 決定を受け持つ。
 
 use crate::i18n::tr;
 use nagame_codec::{Launch, pdf::Client};
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[cfg(any(test, feature = "ui-smoke"))]
 pub use nagame_codec::pdf::synthetic;
@@ -42,11 +49,11 @@ pub fn render(
     client().render(path, page, mode, class, cancelled)
 }
 
-/// メモリー逼迫への対応。aggressiveでなければ開いている文書を閉じさせ、aggressiveなら
-/// 補助プロセスを停止させる（次の要求で起動し直す）。PDFを開く前はクライアントを作らない。
-pub fn trim(aggressive: bool) {
+/// メモリー逼迫への対応。転送バッファーを手放し、補助プロセスを止める（次の要求で起動し直す）。
+/// PDFを開く前はクライアントを作らない。
+pub fn trim() {
     if let Some(client) = CLIENT.get() {
-        client.trim(aggressive);
+        client.trim();
     }
 }
 
@@ -57,6 +64,21 @@ pub fn forget(path: &Path) {
     }
 }
 
+/// 転送バッファーの大きさ（保持の上限。`memory::Budget::transfer`）。予算を求め直すたびに
+/// 呼ぶ。保持しているバッファーより小さくなれば、手放して補助プロセスを止める。PDFを開く前は値だけを
+/// 覚える。
+pub fn set_transfer_limit(bytes: u64) {
+    TRANSFER_LIMIT.store(bytes, Ordering::Relaxed);
+    if let Some(client) = CLIENT.get() {
+        client.set_transfer_limit(bytes);
+    }
+}
+
+/// 転送バッファーのうち、それまでに使った範囲（バイト）。台帳の画像以外の保持量に数える。
+pub fn transfer_bytes() -> u64 {
+    CLIENT.get().map_or(0, Client::transfer_bytes)
+}
+
 /// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。NAGAME_PROFILEのログ用。
 pub fn helper_rss() -> u64 {
     CLIENT.get().map_or(0, Client::helper_rss)
@@ -65,9 +87,17 @@ pub fn helper_rss() -> u64 {
 /// アプリが使うクライアント。最初のPDFで作る。テストもこの1つを共有する（同じ種類の要求は
 /// 最新の1件に置き換わるので、先読み・表示解像度の種類を使うテストを足すときは干渉に注意する）。
 static CLIENT: OnceLock<Client> = OnceLock::new();
+/// クライアントを作る前に受け取った、転送バッファーの大きさ。
+static TRANSFER_LIMIT: AtomicU64 = AtomicU64::new(32 * crate::memory::MIB);
 
 fn client() -> &'static Client {
-    CLIENT.get_or_init(|| Client::new(launch(), helper_limit()))
+    CLIENT.get_or_init(|| {
+        Client::new(
+            launch(),
+            helper_limit(),
+            TRANSFER_LIMIT.load(Ordering::Relaxed),
+        )
+    })
 }
 
 /// 補助プロセスのメモリー上限（RLIMIT_DATA）。RAMの1/4を1〜4 GiBに収める。

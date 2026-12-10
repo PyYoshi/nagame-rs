@@ -55,6 +55,10 @@ impl<P: Protocol> Queue<P> {
             .or_else(|| self.display.take())
             .or_else(|| self.prefetch.take())
     }
+    /// 先読みより上位の種類の仕事が待っている。
+    pub(super) fn has_above_prefetch(&self) -> bool {
+        !self.opens.is_empty() || self.current.is_some() || self.display.is_some()
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.opens.is_empty()
             && self.current.is_none()

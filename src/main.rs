@@ -381,10 +381,12 @@ impl Viewer {
         self.live_dirty = false;
         let images: Vec<_> = self.live_images().collect();
         self.ledger.replace(memory::Holder::Viewer, images);
+        // 画像以外の保持量: 比較モードの不一致度と、PDFの補助プロセスとの転送バッファー。
         self.ledger.set_other(
             self.compare
                 .as_ref()
-                .map_or(0, compare::Session::other_bytes),
+                .map_or(0, compare::Session::other_bytes)
+                + pdf::transfer_bytes(),
         );
         // 画面に残る画像を台帳へ反映してから、キャッシュを削る（例えば逐次デコードへ
         // 移ったばかりのGIFは、先頭と現在のチャンクだけを持つ）。
@@ -396,6 +398,7 @@ impl Viewer {
     fn refresh_budget(&mut self) {
         self.budget = memory::current(self.ledger.held());
         self.budget_at = Instant::now();
+        pdf::set_transfer_limit(self.budget.transfer);
     }
 
     /// メモリー逼迫の通知に段階的に応じ、逼迫が収まったら戻す。
@@ -420,9 +423,10 @@ impl Viewer {
                     session.reduce(&mut self.retired);
                 }
             }
-            // PDFの補助プロセスは、段階1で開いている文書を閉じ、段階2で停止して内部の
-            // メモリーを返す（次の要求で起動し直す）。
-            pdf::trim(self.pressure_level >= 2);
+            // PDFの補助プロセスは、転送バッファーを手放して停止し、内部のメモリーを返す（次の
+            // 要求で起動し直す。手放したバッファーのマッピングを持ち続けさせないため、段階1でも
+            // 止める）。
+            pdf::trim();
             self.notice = Some(tr!("memory-reduced"));
             self.live_dirty = true;
             self.release_at = Some(Instant::now() + Duration::from_millis(500));
@@ -904,7 +908,7 @@ impl Viewer {
         if self.release_at.is_some_and(|at| Instant::now() >= at) {
             self.release_at = None;
             cx.background_executor()
-                .spawn(async { memory::release_free_memory() })
+                .spawn(async { nagame_helper::release_free_memory() })
                 .detach();
         }
         if self.slide
@@ -1950,7 +1954,7 @@ fn main() {
     if let Some(code) = nagame_codec::helper_main() {
         std::process::exit(code);
     }
-    memory::tune_allocator();
+    nagame_helper::tune_allocator();
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if paths
         .first()

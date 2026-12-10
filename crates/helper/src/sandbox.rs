@@ -4,10 +4,14 @@
 //!   書き込み・実行・作成とTCP・UDPの接続・待ち受け、外部へのシグナルを禁止する。入力は本体が
 //!   開いた記述子で受け取るため、パスで開く必要がない。読み取りを許すディレクトリーが0件でも掛ける。
 //! - seccomp（拒否リスト）: プロセスの生成・プログラムの実行・新しいソケット・カーネル管理系に加えて、
-//!   Landlockが制御しない操作（他のプロセスの資源制限・優先度・CPUの割り当て、自分以外への
-//!   シグナル、ファイルの属性の変更、書き込み用に開くこと、ioctl、共有メモリーの作成、
-//!   本体の終了後に残るためのprctl、ファイルの監視・ロック、非同期入出力（AIO）、カーネルの
-//!   ログ）を拒否する。スレッドの作成は許す（役割が足す項目で拒否できる）。
+//!   Landlockが制御しない操作（資源制限の変更（自分のものも。本体が外から設定する）、他のプロセスの
+//!   資源制限の読み取り・優先度・CPUの割り当て、自分以外への
+//!   シグナル、ファイルの属性と大きさの変更、書き込み用に開くこと、ioctl、共有メモリー（memfdを
+//!   含む。転送バッファーは本体が作って渡す）の作成、待機中に止めた補助プロセスが自分で動き出す
+//!   経路（SIGCONTを送るPOSIXタイマーと、自分宛てのSIGCONTの送信（止めるシグナルと競合させる）。
+//!   SIGCONTの処理関数の登録の拒否は、念のための備え）、本体の終了後に残るためのprctl、ファイルの
+//!   監視・ロック、非同期入出力（AIO）、カーネルのログ）を拒否する。スレッドの作成は許す（役割が
+//!   足す項目で拒否できる）。
 //!
 //! どちらも、カーネルが対応していれば全スレッドへ掛ける（seccompのTSYNC、LandlockのABI 8以降の
 //! TSYNC）。対応していなくても効くよう、掛ける前にスレッドが1本であることを確かめる。
@@ -204,7 +208,8 @@ const JGE: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
 const RET: u16 = 0x06; // BPF_RET | BPF_K
 /// struct seccomp_dataの位置。引数は64ビットで、リトルエンディアンの下位の語を読む
-/// （intの引数はカーネルが32ビットに切り詰めるので、下位の語だけを比べれば足りる）。
+/// （intの引数はカーネルが32ビットに切り詰めるので、下位の語だけを比べれば足りる）。ポインターが
+/// NULLであることは、上位の語（4バイト後）も読んで確かめる。
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0: u32 = 16;
@@ -250,8 +255,10 @@ pub struct Rule {
 enum Check {
     /// 拒否する（errnoを返す）。
     Deny(i32),
-    /// 各引数の下位32ビットが、それぞれの許す値のどれかなら許す。そうでなければEPERM。
-    Allow(Vec<(u32, Vec<u32>)>),
+    /// struct seccomp_dataの各位置の32ビット（引数の下位または上位の語）が、それぞれの許す値の
+    /// どれかで（1つ目）、かつ2つ目の各位置の32ビットがどれも拒否する値でなければ許す。そうでなければ
+    /// EPERM（許す値の検査を通っても、拒否する値なら拒否する）。
+    Allow(Vec<(u32, Vec<u32>)>, Vec<(u32, Vec<u32>)>),
     /// 引数の下位32ビットが、masksのどれとも共通のビットを持てば拒否する（errnoを返す）。
     DenyBits {
         arg: u32,
@@ -274,15 +281,35 @@ impl Rule {
         Self { call, check }
     }
 
+    /// 各引数の下位32ビットが、それぞれの許す値のどれかなら許す（intの引数）。
     fn allow(call: libc::c_long, args: &[(u32, &[u32])]) -> Self {
         Self::new(
             call,
             Check::Allow(
                 args.iter()
-                    .map(|(arg, values)| (*arg, values.to_vec()))
+                    .map(|(arg, values)| (low(*arg), values.to_vec()))
                     .collect(),
+                Vec::new(),
             ),
         )
+    }
+
+    /// allowに加えて、intの引数argの下位32ビットがvaluesのどれかなら拒否する（上位の語は見ない。
+    /// カーネルが32ビットに切り詰める）。
+    fn except(mut self, arg: u32, values: &[u32]) -> Self {
+        if let Check::Allow(_, except) = &mut self.check {
+            except.push((low(arg), values.to_vec()));
+        }
+        self
+    }
+
+    /// allowに加えて、ポインターの引数argがNULL（上位・下位の語とも0）であることを求める。
+    fn null(mut self, arg: u32) -> Self {
+        if let Check::Allow(words, _) = &mut self.check {
+            words.push((low(arg), vec![0]));
+            words.push((low(arg) + 4, vec![0]));
+        }
+        self
     }
 
     /// 1つのシステムコールの命令列。累積器にシステムコールの番号がある状態で始まり、番号が
@@ -290,13 +317,17 @@ impl Rule {
     fn compile(&self) -> Vec<Filter> {
         let body = match &self.check {
             Check::Deny(errno) => vec![deny(*errno)],
-            Check::Allow(args) => {
-                let length: usize = args.iter().map(|(_, values)| 1 + values.len().max(1)).sum();
+            Check::Allow(args, except) => {
+                let length: usize = args
+                    .iter()
+                    .map(|(_, values)| 1 + values.len().max(1))
+                    .chain(except.iter().map(|(_, values)| 1 + values.len()))
+                    .sum();
                 let (allow, refuse) = (length, length + 1);
                 let mut body = Vec::new();
-                for (arg, values) in args {
+                for (offset, values) in args {
                     let next = body.len() + 1 + values.len().max(1);
-                    body.push(load(OFFSET_ARG0 + 8 * arg));
+                    body.push(load(*offset));
                     // 許す値が1つもなければ、必ず拒否する。
                     if values.is_empty() {
                         let at = body.len();
@@ -311,6 +342,14 @@ impl Rule {
                             0
                         };
                         body.push(op(JEQ, *value, jump(next - at - 1), jf));
+                    }
+                }
+                // 拒否する値なら拒否し、どれでもなければ次の位置へ（最後なら許す）。
+                for (offset, values) in except {
+                    body.push(load(*offset));
+                    for value in values {
+                        let at = body.len();
+                        body.push(op(JEQ, *value, jump(refuse - at - 1), 0));
                     }
                 }
                 body.extend([op(RET, ALLOW, 0, 0), deny(libc::EPERM)]);
@@ -359,6 +398,11 @@ fn load(offset: u32) -> Filter {
     op(LOAD, offset, 0, 0)
 }
 
+/// 引数argの下位の語の位置（リトルエンディアン。上位の語は4バイト後）。
+fn low(arg: u32) -> u32 {
+    OFFSET_ARG0 + 8 * arg
+}
+
 fn deny(errno: i32) -> Filter {
     op(RET, ERRNO | errno as u32, 0, 0)
 }
@@ -384,9 +428,15 @@ const IOPRIO_WHO_PROCESS: u32 = 1;
 /// 常に拒否するシステムコール。プロセスの生成と実行、デバッグと他のプロセスの操作（pidfdで本体の
 /// 記述子を取り出すことを含む）、新しいソケット、名前空間・マウント・モジュール・カーネル機能の
 /// 操作、io_uringとAIO、自分以外へのシグナル、ファイルの属性の変更とファイルシステムを変える
-/// 呼び出し、ファイルの監視、共有メモリーとメッセージキュー、カーネルのログ。
+/// 呼び出し、ファイルの監視、共有メモリーとメッセージキュー、カーネルのログ、資源制限の変更。
 fn denied() -> Vec<libc::c_long> {
     let mut calls = vec![
+        // 資源制限の変更（RLIMIT_DATAのソフトリミットは本体が外から設定する。prlimit64は新しい値を
+        // 渡さないときだけ許す）。
+        libc::SYS_setrlimit,
+        // POSIXタイマー（待機中にSIGSTOPで止めた補助プロセスが自分で動き出す経路の1つ。SIGCONTを
+        // 送るタイマー）。
+        libc::SYS_timer_create,
         libc::SYS_execve,
         libc::SYS_execveat,
         libc::SYS_ptrace,
@@ -483,7 +533,13 @@ fn denied() -> Vec<libc::c_long> {
         libc::SYS_linkat,
         libc::SYS_symlinkat,
         libc::SYS_truncate,
-        // RLIMIT_DATAの外でメモリーを使える共有メモリーとメッセージキュー。
+        // 大きさを変えること（転送バッファーは本体が作って封印する）。fallocateは補助プロセスでは
+        // 使わない（PDFの全経路を監査ログ付きで動かして確かめた）。
+        libc::SYS_ftruncate,
+        libc::SYS_fallocate,
+        // RLIMIT_DATAの外でメモリーを使える共有メモリーとメッセージキュー（転送バッファーは本体が
+        // 作って渡す）。
+        libc::SYS_memfd_create,
         libc::SYS_memfd_secret,
         libc::SYS_shmget,
         libc::SYS_shmat,
@@ -561,8 +617,9 @@ fn rules(me: u32) -> Vec<Rule> {
             },
         ),
         // 他のプロセスの資源制限・優先度・CPUの割り当て・スケジューラー・メモリーの配置
-        // （対象が0か自分のときだけ許す。glibcはスレッドの作成で自分の制限を読む）。
-        Rule::allow(SYS_prlimit64, &[(0, me_or_self)]),
+        // （対象が0か自分のときだけ許す）。資源制限は読むだけ（新しい値のポインターがNULL）を許す
+        // （glibcはスレッドの作成で自分の制限を読む。上限は本体が外から設定する）。
+        Rule::allow(SYS_prlimit64, &[(0, me_or_self)]).null(2),
         Rule::allow(SYS_setpriority, &[(0, &[PRIO_PROCESS]), (1, me_or_self)]),
         Rule::allow(SYS_sched_setaffinity, &[(0, me_or_self)]),
         Rule::allow(SYS_sched_setscheduler, &[(0, me_or_self)]),
@@ -575,9 +632,11 @@ fn rules(me: u32) -> Vec<Rule> {
         Rule::allow(SYS_migrate_pages, &[(0, me_or_self)]),
         Rule::allow(SYS_move_pages, &[(0, me_or_self)]),
         // シグナルは自分宛てだけ（kill(0)はプロセスグループ、kill(-1)は全プロセス）。
-        Rule::allow(SYS_kill, &[(0, &[me])]),
-        Rule::allow(SYS_tgkill, &[(0, &[me])]),
-        Rule::allow(SYS_rt_tgsigqueueinfo, &[(0, &[me])]),
+        // 自分宛てでもSIGCONTは送れない（本体が待機中に送ったSIGSTOPが保留中のうちにSIGCONTを
+        // 送ると、カーネルは保留中の停止を捨てる）。
+        Rule::allow(SYS_kill, &[(0, &[me])]).except(1, &[SIGCONT as u32]),
+        Rule::allow(SYS_tgkill, &[(0, &[me])]).except(2, &[SIGCONT as u32]),
+        Rule::allow(SYS_rt_tgsigqueueinfo, &[(0, &[me])]).except(2, &[SIGCONT as u32]),
         // 他のスレッドのrobust futexの一覧（本体のアドレスの手掛かり）。
         Rule::allow(SYS_get_robust_list, &[(0, me_or_self)]),
         // シグナルの送り先の設定、リース、記録ロック（入力のファイルへのロックで、他のアプリの
@@ -608,6 +667,15 @@ fn rules(me: u32) -> Vec<Rule> {
                 arg: 3,
                 masks: vec![MAP_SHARED as u32, MAP_ANONYMOUS as u32],
                 errno: EPERM,
+            },
+        ),
+        // SIGCONTの処理関数（念のための備え。自分で動き出す経路はタイマーと自分宛てのSIGCONTの送信で、
+        // どちらも拒否している。読み取りも拒否）。
+        Rule::new(
+            SYS_rt_sigaction,
+            Check::DenyValues {
+                arg: 0,
+                values: vec![SIGCONT as u32],
             },
         ),
         // 本体の終了後に残ること、制限を緩めること。
@@ -740,40 +808,72 @@ impl Rule {
         let refuse = |errno: i32| ERRNO | errno as u32;
         match &self.check {
             Check::Deny(errno) => vec![([0; 6], refuse(*errno)), ([u64::MAX; 6], refuse(*errno))],
-            Check::Allow(args) => {
+            Check::Allow(words, except) => {
+                // 位置ごとの32ビットの値の組（引数の下位・上位の語）。
+                let at = |pairs: &[(u32, u32)]| {
+                    let mut args = [0u64; 6];
+                    for (offset, value) in pairs {
+                        let index = ((offset - OFFSET_ARG0) / 8) as usize;
+                        let shift = (offset - OFFSET_ARG0) % 8 * 8;
+                        args[index] |= u64::from(*value) << shift;
+                    }
+                    args
+                };
                 let mut cases = Vec::new();
-                // 許す値のどれでもない値（上位の語を立てても、下位の語で比べる）。
+                // 許す値のどれでもない値。
                 let outside = |values: &[u32]| {
                     [me.wrapping_add(1), 1, 0xdead_beef]
                         .into_iter()
                         .find(|value| !values.contains(value))
                         .expect("a value outside the list")
                 };
-                if args.iter().all(|(_, values)| !values.is_empty()) {
-                    let allowed: Vec<(u32, u64)> = args
+                if words.iter().all(|(_, values)| !values.is_empty()) {
+                    let allowed: Vec<(u32, u32)> = words
                         .iter()
-                        .map(|(arg, values)| (*arg, u64::from(values[0])))
+                        .map(|(offset, values)| (*offset, values[0]))
                         .collect();
-                    cases.push((with(&allowed), ALLOW));
-                    let high: Vec<(u32, u64)> = allowed
+                    cases.push((at(&allowed), ALLOW));
+                    // 調べない語（intの引数の上位の語）を立てても許す。
+                    let noise: Vec<(u32, u32)> = words
                         .iter()
-                        .map(|(arg, value)| (*arg, value | 1 << 32))
+                        .chain(except)
+                        .map(|(offset, _)| offset ^ 4)
+                        .filter(|other| words.iter().all(|(offset, _)| offset != other))
+                        .map(|other| (other, 1))
                         .collect();
-                    cases.push((with(&high), ALLOW));
-                    for (index, (arg, values)) in args.iter().enumerate() {
-                        let other = u64::from(outside(values));
-                        for value in [other, other | 1 << 32] {
-                            let mut pairs = allowed.clone();
-                            pairs[index] = (*arg, value);
-                            cases.push((with(&pairs), refuse(libc::EPERM)));
+                    let noisy: Vec<(u32, u32)> = allowed.iter().chain(&noise).copied().collect();
+                    cases.push((at(&noisy), ALLOW));
+                    for (index, (offset, values)) in words.iter().enumerate() {
+                        for base in [&allowed, &noisy] {
+                            let mut pairs = base.clone();
+                            pairs[index] = (*offset, outside(values));
+                            cases.push((at(&pairs), refuse(libc::EPERM)));
+                        }
+                    }
+                    // 許す値でも、拒否する値（上位の語にごみがあっても）なら拒否する。拒否する値の
+                    // どれでもなければ許す。
+                    for (offset, values) in except {
+                        assert!(!values.contains(&0), "0 is the value of the other cases");
+                        for base in [&allowed, &noisy] {
+                            for value in values {
+                                let pairs: Vec<_> =
+                                    base.iter().copied().chain([(*offset, *value)]).collect();
+                                cases.push((at(&pairs), refuse(libc::EPERM)));
+                            }
+                            let pairs: Vec<_> = base
+                                .iter()
+                                .copied()
+                                .chain([(*offset, outside(values))])
+                                .collect();
+                            cases.push((at(&pairs), ALLOW));
                         }
                     }
                 } else {
-                    let pairs: Vec<(u32, u64)> = args
+                    let pairs: Vec<(u32, u32)> = words
                         .iter()
-                        .map(|(arg, values)| (*arg, u64::from(outside(values))))
+                        .map(|(offset, values)| (*offset, outside(values)))
                         .collect();
-                    cases.push((with(&pairs), refuse(libc::EPERM)));
+                    cases.push((at(&pairs), refuse(libc::EPERM)));
                 }
                 cases
             }
@@ -909,6 +1009,67 @@ mod tests {
         assert_eq!(verdict(libc::SYS_setpriority, [user, 0, 5, 0, 0, 0]), EPERM);
         // 資源制限・robust futexの一覧は、0（自分）と自分のpidだけ。
         assert_eq!(verdict(libc::SYS_prlimit64, [0, 7, 0, 0, 0, 0]), ALLOW);
+        // 資源制限は読むだけ（新しい値のポインターがNULL。上位の語だけを立てても拒否する）。
+        let data = libc::RLIMIT_DATA as u64;
+        for new in [0x7ffd_0000, 1 << 32, u64::MAX] {
+            assert_eq!(
+                verdict(libc::SYS_prlimit64, [0, data, new, 0x7ffd_0000, 0, 0]),
+                EPERM,
+                "{new:#x}"
+            );
+        }
+        assert_eq!(
+            verdict(libc::SYS_prlimit64, [ME.into(), data, 0, 0x7ffd_0000, 0, 0]),
+            ALLOW
+        );
+        assert_eq!(
+            verdict(libc::SYS_setrlimit, [data, 0x7ffd_0000, 0, 0, 0, 0]),
+            EPERM
+        );
+        // 待機中に止めた補助プロセスが自分を動かす手掛かり（タイマー、SIGCONTの処理関数）。ほかの
+        // シグナルの処理関数は登録できる。
+        assert_eq!(verdict(libc::SYS_timer_create, [1, 0, 0, 0, 0, 0]), EPERM);
+        // 自分宛てでもSIGCONTは送れない（上位の語にごみがあっても）。ほかのシグナル（abortの
+        // SIGABRT）は自分宛てなら送れ、他人宛ては何でも送れない。
+        let me = u64::from(ME);
+        let other = me + 1;
+        let cont = libc::SIGCONT as u64;
+        let abort = libc::SIGABRT as u64;
+        for (call, signal) in [
+            (libc::SYS_kill, 1),
+            (libc::SYS_tgkill, 2),
+            (libc::SYS_rt_tgsigqueueinfo, 2),
+        ] {
+            let args = |target: u64, value: u64| {
+                let mut args = [target, me, me, 0, 0, 0];
+                args[signal] = value;
+                args
+            };
+            for (target, value, expected) in [
+                (me, cont, EPERM),
+                (me, cont | 0xffff_0000 << 32, EPERM),
+                (me, abort, ALLOW),
+                (me | 1 << 32, abort | 1 << 32, ALLOW),
+                (other, cont, EPERM),
+                (other, abort, EPERM),
+            ] {
+                assert_eq!(
+                    verdict(call, args(target, value)),
+                    expected,
+                    "{call} {target:#x} {value:#x}"
+                );
+            }
+        }
+        let sigcont = libc::SIGCONT as u64;
+        assert_eq!(
+            verdict(libc::SYS_rt_sigaction, [sigcont, 0, 1, 8, 0, 0]),
+            EPERM
+        );
+        let sigsegv = libc::SIGSEGV as u64;
+        assert_eq!(
+            verdict(libc::SYS_rt_sigaction, [sigsegv, 1, 1, 8, 0, 0]),
+            ALLOW
+        );
         assert_eq!(verdict(libc::SYS_get_robust_list, [0; 6]), ALLOW);
         assert_eq!(
             verdict(

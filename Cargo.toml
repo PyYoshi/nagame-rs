@@ -32,6 +32,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # PDFの補助プロセスと、本体が使うクライアント（crates/codec）。
 nagame-codec = { path = "crates/codec" }
+# 補助プロセスと同じglibcのアロケーター設定（tune_allocator）。
+nagame-helper = { path = "crates/helper" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。

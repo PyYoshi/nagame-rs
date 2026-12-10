@@ -1592,11 +1592,21 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
         })
         .unwrap();
     eprintln!(
-        "PASS: 200 PDF page turns in {:?}, rss {} MiB, PDF helper {} MiB",
+        "PASS: 200 PDF page turns in {:?}, rss {} MiB, PDF helper {} MiB, transfer {} MiB",
         start.elapsed(),
         rss_mib(),
-        crate::pdf::helper_rss() / crate::memory::MIB
+        crate::pdf::helper_rss() / crate::memory::MIB,
+        crate::pdf::transfer_bytes() / crate::memory::MIB
     );
+    // PDFの補助プロセスとの転送バッファーは、画像以外の保持量として台帳に数える。
+    handle
+        .update(cx, |v, _, _| {
+            v.publish_live();
+            let transfer = crate::pdf::transfer_bytes();
+            assert!(transfer > 0 && transfer <= v.budget.transfer);
+            assert_eq!(v.ledger.other(), transfer);
+        })
+        .unwrap();
     handle
         .update(cx, |v, _, cx| {
             v.settings.manga = true;
@@ -1626,9 +1636,20 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
         !v.loading && v.pages == 1
     })
     .await;
-    // 2回の逼迫で補助プロセスを止めても、次のページは起動し直した補助プロセスで描く。
+    // 逼迫の段階1で転送バッファーを手放し、台帳からも外す。手放したバッファーのマッピングを
+    // 持ち続けさせないよう、補助プロセスも止める。段階2を経ても、次のページは起動し直した補助
+    // プロセスで描く。
     crate::memory::signal_pressure();
-    executor.timer(Duration::from_millis(100)).await;
+    wait_for(handle, cx, executor, "the released transfer buffer", |v| {
+        v.pressure_level == 1 && crate::pdf::transfer_bytes() == 0 && crate::pdf::helper_rss() == 0
+    })
+    .await;
+    handle
+        .update(cx, |v, _, _| {
+            v.publish_live();
+            assert_eq!(v.ledger.other(), 0);
+        })
+        .unwrap();
     crate::memory::signal_pressure();
     wait_for(handle, cx, executor, "the stopped PDF helper", |v| {
         v.pressure_level == 2 && crate::pdf::helper_rss() == 0

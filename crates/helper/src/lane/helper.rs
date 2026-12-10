@@ -26,12 +26,17 @@ pub(super) enum CallError {
     Broken(String),
 }
 
-/// 動いている補助プロセス。破棄すると停止させ、別のスレッドで回収する。
+/// 動いている補助プロセス。破棄すると停止させ、別のスレッドで回収する（終了を確かめるなら
+/// [`Helper::stop`]）。
 pub(crate) struct Helper {
     child: Option<Child>,
     pub(super) socket: OwnedFd,
     /// 最後に送った要求の番号（握手は0）。
     sequence: u64,
+    /// 最後に設定したRLIMIT_DATAのソフトリミット（実際に設定した値。起動時はハードリミットと同じ値）。
+    data_limit: u64,
+    /// 待機中でSIGSTOPで止めてある。
+    paused: bool,
 }
 impl Helper {
     /// launchの補助プロセスを起動し、準備完了の応答を待つ。nameは診断の出力に使う名前。
@@ -100,6 +105,8 @@ impl Helper {
             child: Some(child),
             socket,
             sequence: 0,
+            data_limit: settings.data_limit,
+            paused: false,
         };
         let deadline = Some(Instant::now() + settings.start_timeout);
         let payload = match ipc::recv(&helper.socket, Some(0), SMALL_MESSAGE, deadline, None) {
@@ -170,6 +177,88 @@ impl Helper {
         Ok((response, fds))
     }
 
+    /// 止めて、withinの間に終了を確かめられたら（回収できたら）true。確かめられなければ、回収は
+    /// 別のスレッドで待ってfalse。SIGKILLの後、短い間隔で確かめる。
+    pub(super) fn stop(mut self, within: Duration) -> bool {
+        let Some(mut child) = self.child.take() else {
+            return true;
+        };
+        let _ = child.kill();
+        let deadline = Instant::now() + within;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                reap(child);
+                return false;
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+        }
+    }
+
+    /// RLIMIT_DATAのソフトリミットを、本体から（`prlimit64`）bytesにする。起動時のハードリミットを
+    /// 超える値はハードリミットにする。最後に設定した値と同じなら何もしない。補助プロセスは回収する
+    /// までゾンビとして残るので、pidが別のプロセスを指すことはない。
+    pub(crate) fn set_data_limit(&mut self, bytes: u64) -> std::io::Result<()> {
+        if bytes == self.data_limit {
+            return Ok(());
+        }
+        let pid = self.pid() as libc::pid_t;
+        if pid == 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: 自分の子の資源制限を読み（limitへ書くだけ）、設定する（limitを読むだけ）。
+        unsafe {
+            if libc::prlimit(pid, libc::RLIMIT_DATA, std::ptr::null(), &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = bytes.min(limit.rlim_max);
+            if libc::prlimit(pid, libc::RLIMIT_DATA, &limit, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        self.data_limit = limit.rlim_cur;
+        Ok(())
+    }
+
+    /// 待機に入った補助プロセスをSIGSTOPで止める（待機中は何もできない。スレッドも作れず、CPUも
+    /// 使わない）。止めた後も、SIGKILLでの停止と回収はそのまま効く。
+    pub(super) fn pause(&mut self) {
+        if !self.paused && self.signal(libc::SIGSTOP) {
+            self.paused = true;
+        }
+    }
+
+    /// 止めてあればSIGCONTで動かす（仕事の最初の要求の前）。
+    pub(super) fn resume(&mut self) {
+        if self.paused {
+            self.signal(libc::SIGCONT);
+            self.paused = false;
+        }
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// 止まっている（/proc/PID/statの状態がT）。読めなければfalse。
+    pub(super) fn stopped(&self) -> bool {
+        state(self.pid()) == Some('T')
+    }
+
+    /// 回収していない自分の子へシグナルを送る（pidは別のプロセスを指さない）。
+    fn signal(&self, signal: libc::c_int) -> bool {
+        let pid = self.pid() as libc::pid_t;
+        // SAFETY: 自分の子へシグナルを送るだけ。
+        pid != 0 && unsafe { libc::kill(pid, signal) } == 0
+    }
+
     /// 補助プロセスが既に終わっている。
     pub(super) fn exited(&mut self) -> bool {
         self.child
@@ -177,7 +266,6 @@ impl Helper {
             .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
     }
 
-    #[cfg(test)]
     pub(crate) fn pid(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
     }
@@ -200,21 +288,54 @@ impl Drop for Helper {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            // 入出力で止まったプロセスはSIGKILLでもすぐには終わらない。仲介スレッドを
-            // 止めないよう、回収は別のスレッドで待つ。
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+            reap(child);
         }
     }
 }
 
-/// 準備完了とtrimの応答の長さの上限。
-pub(super) const SMALL_MESSAGE: usize = 4096;
+/// 止めた子を別のスレッドで回収する。入出力で止まったプロセスはSIGKILLでもすぐには終わらない
+/// ので、仲介スレッドを止めない。
+fn reap(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// /proc/PID/statのプロセスの状態（commに空白や括弧が入り得るので、最後の `)` の後から読む）。
+/// 読めなければNone。
+fn state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].trim_start().chars().next()
+}
+
+/// /proc/PID/statusのスレッド数。読めなければNone。
+fn threads(pid: u32) -> Option<usize> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// スレッド数の上限limitがあり、pidのスレッドがそれを超えている、または数を読めない（監視できない
+/// ので止める）。そのときは理由を返す。
+pub(crate) fn crowded(limit: Option<usize>, pid: u32) -> Option<String> {
+    let limit = limit?;
+    match threads(pid) {
+        Some(count) if count <= limit => None,
+        Some(count) => Some(format!("too many threads: {count}")),
+        None => Some("thread count unreadable".into()),
+    }
+}
+
+/// 準備完了の応答の長さの上限。
+const SMALL_MESSAGE: usize = 4096;
 
 /// 補助プロセスを起動できなかった。原因（本体が決めた固定の文字列。補助プロセスに由来する文字列は
 /// 含めない）を、プロセス全体で1回だけ標準エラーへ知らせる。
-fn not_started(name: &str, cause: &str) -> Error {
+pub(super) fn not_started(name: &str, cause: &str) -> Error {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         eprintln!("{name} helper failed to start: {cause}");

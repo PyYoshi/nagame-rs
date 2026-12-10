@@ -319,7 +319,7 @@ impl Cache {
             self.entries.iter().flat_map(|(_, loaded)| loaded.images()),
         );
         if before.saturating_sub(self.bytes()) >= 32 * memory::MIB {
-            memory::release_free_memory();
+            nagame_helper::release_free_memory();
         }
     }
     /// 入れた項目を残し、容量と項目数に収まるまで他の項目を追い出す。容量を超える画像は入れない。

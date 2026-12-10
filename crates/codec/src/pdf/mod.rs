@@ -1,6 +1,7 @@
 //! PDFのページを描く補助プロセスと、本体が使うクライアント。
 //! PDFiumは補助プロセス（`nagame --helper pdf`）だけがロードする。本体はページ数・寸法と、
-//! 描いたBGRAの画素だけを受け取る。設計と選定理由はdocs/pdf-support.mdを参照。
+//! 描いたBGRAの画素だけを受け取る。画素は本体が作る転送バッファーで、収まらないページは帯に分けて
+//! 運ぶ。設計と選定理由はdocs/pdf-support.mdを参照。
 
 mod fonts;
 mod helper;
@@ -9,16 +10,16 @@ pub mod synthetic;
 
 pub use helper::run as run_helper;
 pub use nagame_helper::Class;
-use nagame_helper::{Error, Identity, Lane, Launch, Protocol, Settings};
+use nagame_helper::{Band, Error, Exchange, Identity, Lane, Launch, Protocol, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
-    os::{fd::OwnedFd, unix::fs::FileExt},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// 文字・図形を含むページの基準解像度（DPI）。
@@ -33,8 +34,16 @@ const LIBRARY_ENV: &str = "NAGAME_PDFIUM_LIBRARY";
 /// ディレクトリーからこれらと祖先を除く。
 const HOMES_ENV: &str = "NAGAME_HELPER_PDF_HOMES";
 /// 補助プロセスの起動と1件の処理の制限時間。超えたら停止させて起動し直す。
+/// 描画は、調べる要求と書かせる要求（帯ごと）を合わせて1件の制限時間に収める。1件の制限時間は、
+/// 最初の要求を送った時点から数える（補助プロセスの起動を含まない）。
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// 止めた補助プロセスの終了を確かめるまで待つ時間。過ぎたら転送バッファーを作り直す。
+const REAP_TIMEOUT: Duration = Duration::from_millis(100);
+/// 仕事の後、次の要求が来ないまま補助プロセスを止める（SIGSTOP）までの時間と、止めている間に
+/// 止まったままであることを確かめる間隔。
+const IDLE_AFTER: Duration = Duration::from_millis(100);
+const WATCH: Duration = Duration::from_secs(1);
 /// 同じページでこの回数だけ異常終了（時間切れ）したら、再試行しない。
 const CRASH_LIMIT: u8 = 2;
 /// 待つ人がいなくなった描画を、別の要求のために止めるまでの時間。
@@ -53,16 +62,23 @@ const OPEN_MESSAGE: usize = MAX_PAGES * 34 + 1024;
 /// ほかの応答の長さの上限。
 const SMALL_MESSAGE: usize = 4096;
 
-/// PDFのレーンの設定値。data_limitは補助プロセスのメモリー上限（RLIMIT_DATA。バイト）。
-fn settings(data_limit: u64) -> Settings {
+/// PDFのレーンの設定値。data_limitは補助プロセスのメモリー上限（RLIMIT_DATA。バイト）、
+/// transfer_limitは転送バッファーの大きさ（保持の上限。バイト）。
+fn settings(data_limit: u64, transfer_limit: u64) -> Settings {
     Settings {
         start_timeout: START_TIMEOUT,
-        trim_timeout: REQUEST_TIMEOUT,
+        reap_timeout: REAP_TIMEOUT,
+        idle_after: IDLE_AFTER,
+        watch: WATCH,
         abandon_after: ABANDON_AFTER,
+        // 移行前と同じく、待つ人がいる描画は止めない。PDFiumはスレッドを作れない（seccomp）。
+        preempt_prefetch: false,
+        max_threads: None,
         poll: POLL,
         cancel_check: CANCEL_CHECK,
         crash_limit: CRASH_LIMIT,
         data_limit,
+        transfer_limit,
     }
 }
 
@@ -126,8 +142,8 @@ impl From<Error> for Failure {
             Error::Crashed => Self::Crashed,
             Error::Timeout => Self::Timeout,
             Error::Cancelled => Self::Cancelled,
-            // PDFの仕事は追加の記述子を送らない。
-            Error::Invalid => Self::Page,
+            // PDFの仕事が送る記述子は転送バッファーの1つだけで、空の出力は検査で断る。
+            Error::Invalid | Error::Buffer => Self::Page,
         }
     }
 }
@@ -144,15 +160,28 @@ pub struct Rendered {
 }
 
 /// 補助プロセスへの要求。ハンドルを含まない平文のデータで、PDFは記述子で渡す。
+///
+/// ページの描画は1件の仕事の中の会話で、[`Request::Measure`]（PDFの記述子を付ける）で描く寸法を
+/// 調べ、本体が検査してから [`Request::Render`]（転送バッファーの記述子を付ける）で帯ごとに書かせる。
+/// 本体は検査で断ったら書かせる要求を送らずに会話を終える（補助プロセスは次の要求を新しい仕事と
+/// して受ける）。帯の途中で会話を終えるときは、本体が補助プロセスを止める。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Request {
     Open,
-    Render {
+    /// pageをmodeで描く寸法と倍率・分類を調べる。
+    Measure {
         page: u32,
         mode: Mode,
     },
-    /// 開いている文書を閉じる。
-    Trim,
+    /// 同じ仕事の調べる要求で開いた文書のpageをwidth×heightのBGRAで描いた出力の、帯bandを
+    /// 転送バッファーの先頭へ書く。`offset` が0の帯で描き、続きの帯は描いた出力から写す
+    /// （[`Band`]）。
+    Render {
+        page: u32,
+        width: u32,
+        height: u32,
+        band: Band,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -161,15 +190,19 @@ enum Response {
     Opened {
         pages: Vec<[f32; 2]>,
     },
-    /// 画素は付けたmemfdにある（幅×4バイトの行が高さ分）。
-    Rendered {
+    /// 描く寸法と倍率・分類。
+    Measured {
         width: u32,
         height: u32,
         scale: f32,
         vector: bool,
         limited: bool,
     },
-    Trimmed,
+    /// 転送バッファーへ帯を書いた出力の寸法（幅×4バイトの行が高さ分）。
+    Rendered {
+        width: u32,
+        height: u32,
+    },
     Failed(Refused),
 }
 
@@ -200,12 +233,6 @@ struct Pdf;
 impl Protocol for Pdf {
     type Request = Request;
     type Response = Response;
-    fn trim() -> Request {
-        Request::Trim
-    }
-    fn trimmed(response: &Response) -> bool {
-        matches!(response, Response::Trimmed)
-    }
 }
 
 /// PDFの補助プロセスのクライアント。1本の仲介スレッド（レーン）と、最大1つの補助プロセスを持つ。
@@ -213,6 +240,11 @@ impl Protocol for Pdf {
 pub struct Client {
     launch: Launch,
     settings: Settings,
+    /// 1件の処理の制限時間（[`REQUEST_TIMEOUT`]。テストで短くする）。
+    timeout: Duration,
+    /// 転送バッファーの大きさ（保持の上限。バイト）。本体がメモリー予算から決める。レーンを作る
+    /// ときに渡す。
+    transfer_limit: AtomicU64,
     /// PDFiumの共有ライブラリーを探す。見つかるまで要求のたびに探す。
     locate: fn() -> Option<PathBuf>,
     lane: OnceLock<Lane<Pdf>>,
@@ -222,15 +254,23 @@ pub struct Client {
 }
 impl Client {
     /// launchで起動する補助プロセスを使う。data_limitは補助プロセスのメモリー上限
-    /// （RLIMIT_DATA。バイト）で、本体がメモリーの量から決める。
-    pub fn new(launch: Launch, data_limit: u64) -> Self {
-        Self::with_locator(launch, data_limit, library)
+    /// （RLIMIT_DATA。バイト）で、本体がメモリーの量から決める。transfer_limitは転送バッファーの
+    /// 大きさ（保持の上限。[`Client::set_transfer_limit`]）。
+    pub fn new(launch: Launch, data_limit: u64, transfer_limit: u64) -> Self {
+        Self::with_locator(launch, data_limit, transfer_limit, library)
     }
 
-    fn with_locator(launch: Launch, data_limit: u64, locate: fn() -> Option<PathBuf>) -> Self {
+    fn with_locator(
+        launch: Launch,
+        data_limit: u64,
+        transfer_limit: u64,
+        locate: fn() -> Option<PathBuf>,
+    ) -> Self {
         Self {
             launch,
-            settings: settings(data_limit),
+            settings: settings(data_limit, transfer_limit),
+            timeout: REQUEST_TIMEOUT,
+            transfer_limit: AtomicU64::new(transfer_limit),
             locate,
             lane: OnceLock::new(),
             unstartable: AtomicBool::new(false),
@@ -249,17 +289,29 @@ impl Client {
             .clone()
             .env(LIBRARY_ENV, library)
             .env(HOMES_ENV, encode_paths(&homes()));
-        Ok(self
-            .lane
-            .get_or_init(|| Lane::new("pdf", launch, self.settings)))
+        Ok(self.lane.get_or_init(|| {
+            let settings = Settings {
+                transfer_limit: self.transfer_limit.load(Ordering::Relaxed),
+                ..self.settings
+            };
+            Lane::new("pdf", launch, settings)
+        }))
     }
 
     /// PDFを開き、ページごとの論理寸法を返す。一覧の解決（バックグラウンド）から呼ぶ。
     pub fn open(&self, path: &Path) -> Result<Vec<[f32; 2]>, Failure> {
-        match self.call(path, Request::Open, Class::Open, || false)? {
-            Reply::Opened(pages) => Ok(pages),
-            _ => Err(Failure::Corrupt),
-        }
+        // 異常終了・時間切れは、開く要求では文書ごとに記録する。
+        let timeout = self.timeout;
+        self.call(
+            path,
+            None,
+            Class::Open,
+            || false,
+            move |exchange| {
+                let (response, fds) = exchange.call(&Request::Open, &[], timeout, OPEN_MESSAGE)?;
+                opened(response, fds)
+            },
+        )
     }
 
     /// pageを描く。cancelledがtrueになったら待つのをやめる（描画中の処理は最後まで続く）。
@@ -271,17 +323,34 @@ impl Client {
         class: Class,
         cancelled: impl Fn() -> bool,
     ) -> Result<Rendered, Failure> {
-        match self.call(path, Request::Render { page, mode }, class, cancelled)? {
-            Reply::Rendered(rendered) => Ok(rendered),
-            _ => Err(Failure::Corrupt),
+        let timeout = self.timeout;
+        // 異常終了・時間切れは、描画ではページごとに記録する。
+        self.call(path, Some(page), class, cancelled, move |exchange| {
+            draw(exchange, page, mode, timeout)
+        })
+    }
+
+    /// 転送バッファーの大きさ（保持の上限。バイト）を変える。これを超えるページは帯に分けて運ぶ。
+    /// 保持しているバッファーより小さくなれば、処理中の描画の後にバッファーを手放して補助プロセスを
+    /// 止める（次の描画で起動し直す）。
+    pub fn set_transfer_limit(&self, bytes: u64) {
+        self.transfer_limit.store(bytes, Ordering::Relaxed);
+        if let Some(lane) = self.lane.get() {
+            lane.set_transfer_limit(bytes);
         }
     }
 
-    /// メモリー逼迫への対応。aggressiveでなければ開いている文書を閉じさせ、aggressiveなら
-    /// 補助プロセスを停止させる（次の要求で起動し直す）。
-    pub fn trim(&self, aggressive: bool) {
+    /// 転送バッファーのうち、それまでに使った範囲（バイト。バッファーがなければ0）。本体の画像以外の
+    /// 保持量として数える。
+    pub fn transfer_bytes(&self) -> u64 {
+        self.lane.get().map_or(0, Lane::retained_bytes)
+    }
+
+    /// メモリー逼迫への対応。転送バッファーを手放し、補助プロセスを止める（開いている文書も
+    /// 閉じる。次の要求で起動し直す）。
+    pub fn trim(&self) {
         if let Some(lane) = self.lane.get() {
-            lane.trim(aggressive);
+            lane.trim();
         }
     }
 
@@ -304,13 +373,17 @@ impl Client {
         self.lane.get().map_or(0, Lane::rss)
     }
 
-    fn call(
+    /// pathを対象にした仕事を頼む。workは仲介スレッドで動き、補助プロセスとの会話と応答の検査
+    /// （転送バッファーの読み取りを含む）を、次の仕事の前に済ませる。検査で断った応答は、補助
+    /// プロセスを止めず、失敗にも数えない（移行前と同じ）。
+    fn call<T: Send + 'static>(
         &self,
         path: &Path,
-        request: Request,
+        part: Option<u32>,
         class: Class,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Reply, Failure> {
+        work: impl FnOnce(&mut Exchange<'_, Pdf>) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
         if cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -319,28 +392,8 @@ impl Client {
         }
         let file = nagame_helper::open_input(path).map_err(|_| Failure::Io)?;
         let lane = self.lane()?;
-        // 異常終了・時間切れは、ページ（開く要求は文書）ごとに記録する。
-        let page = match request {
-            Request::Render { page, .. } => Some(page),
-            _ => None,
-        };
-        // 応答の検査（memfdの読み取りを含む）は、仲介スレッドが次の仕事の前に済ませる。
-        // 検査で断った応答は、補助プロセスを止めず、失敗にも数えない（移行前と同じ）。
         let result = lane
-            .call(
-                file,
-                page,
-                class,
-                move |exchange| {
-                    let limit = match request {
-                        Request::Open => OPEN_MESSAGE,
-                        _ => SMALL_MESSAGE,
-                    };
-                    let (response, fds) = exchange.call(&request, &[], REQUEST_TIMEOUT, limit)?;
-                    decode(response, fds, &request)
-                },
-                cancelled,
-            )
+            .call(file, part, class, work, cancelled)
             .map_err(Failure::from)
             .and_then(|reply| reply);
         // 起動の失敗は、仕事の中の最初のやり取りで返る。
@@ -351,21 +404,76 @@ impl Client {
     }
 }
 
-enum Reply {
-    Opened(Vec<[f32; 2]>),
-    Rendered(Rendered),
+/// pageを描く会話。描く寸法を調べ、検査してから転送バッファーへ帯ごとに書かせて読む。すべての
+/// やり取りを合わせて、最初の要求を送った時点からtimeoutに収める（補助プロセスの起動を含まない）。
+fn draw(
+    exchange: &mut Exchange<'_, Pdf>,
+    page: u32,
+    mode: Mode,
+    timeout: Duration,
+) -> Result<Rendered, Failure> {
+    let (response, fds) = exchange.call(
+        &Request::Measure { page, mode },
+        &[],
+        timeout,
+        SMALL_MESSAGE,
+    )?;
+    let size = measured(response, fds, mode)?;
+    let deadline = exchange.started().unwrap_or_else(Instant::now) + timeout;
+    // 補助プロセスが何を書いても、読むのは検査した大きさだけ。
+    let pixels = exchange.receive(
+        size.bytes(),
+        deadline,
+        SMALL_MESSAGE,
+        |band| Request::Render {
+            page,
+            width: size.width,
+            height: size.height,
+            band,
+        },
+        |response, fds| written(response, fds, &size),
+    )?;
+    let pixels =
+        image::RgbaImage::from_raw(size.width, size.height, pixels).ok_or(Failure::Page)?;
+    Ok(Rendered {
+        pixels,
+        scale: size.scale,
+        vector: size.vector,
+        limited: size.limited,
+    })
 }
 
-/// 補助プロセスの応答を検査して、本体の値にする。補助プロセスは信頼しない
-/// （PDFiumの脆弱性で乗っ取られた場合も、本体に過大な確保をさせない）。
-fn decode(response: Response, fds: Vec<OwnedFd>, request: &Request) -> Result<Reply, Failure> {
-    // 記述子を付けてよいのは、描いたページの応答（memfd 1つ）だけ。
-    let expected = usize::from(matches!(response, Response::Rendered { .. }));
-    if fds.len() != expected {
-        return Err(Failure::Corrupt);
+/// 検査した、描く寸法と倍率・分類。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Measured {
+    width: u32,
+    height: u32,
+    scale: f32,
+    vector: bool,
+    limited: bool,
+}
+impl Measured {
+    /// 画素データの大きさ（BGRA）。
+    fn bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
     }
-    match (response, request) {
-        (Response::Opened { pages }, Request::Open) => {
+}
+
+/// 補助プロセスの応答は信頼しない（PDFiumの脆弱性で乗っ取られた場合も、本体に過大な確保を
+/// させない）。どの応答にも記述子は付かない（画素は本体が渡した転送バッファーにある）。
+fn no_descriptors(fds: &[OwnedFd]) -> Result<(), Failure> {
+    if fds.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Corrupt)
+    }
+}
+
+/// 開く要求の応答を検査する。
+fn opened(response: Response, fds: Vec<OwnedFd>) -> Result<Vec<[f32; 2]>, Failure> {
+    no_descriptors(&fds)?;
+    match response {
+        Response::Opened { pages } => {
             if pages.is_empty() {
                 return Err(Failure::Empty);
             }
@@ -377,20 +485,32 @@ fn decode(response: Response, fds: Vec<OwnedFd>, request: &Request) -> Result<Re
             {
                 return Err(Failure::Corrupt);
             }
-            Ok(Reply::Opened(pages))
+            Ok(pages)
         }
-        (
-            Response::Rendered {
+        Response::Failed(refused) => Err(refused.into()),
+        _ => Err(Failure::Corrupt),
+    }
+}
+
+/// 調べる要求の応答を検査する（1辺の範囲、modeの展開上限、指定寸法の描き直しは要求と同じ寸法）。
+fn measured(response: Response, fds: Vec<OwnedFd>, mode: Mode) -> Result<Measured, Failure> {
+    no_descriptors(&fds)?;
+    match response {
+        Response::Measured {
+            width,
+            height,
+            scale,
+            vector,
+            limited,
+        } => {
+            let size = Measured {
                 width,
                 height,
                 scale,
                 vector,
                 limited,
-            },
-            Request::Render { mode, .. },
-        ) => {
-            let bytes = u64::from(width) * u64::from(height) * 4;
-            let sized = match *mode {
+            };
+            let sized = match mode {
                 Mode::Size {
                     width: w,
                     height: h,
@@ -401,34 +521,29 @@ fn decode(response: Response, fds: Vec<OwnedFd>, request: &Request) -> Result<Re
                 || height == 0
                 || width > MAX_SIDE
                 || height > MAX_SIDE
-                || bytes > mode.limit().max(4)
+                || size.bytes() > mode.limit().max(4)
                 || !sized
                 || !scale.is_finite()
                 || scale <= 0.
             {
                 return Err(Failure::Page);
             }
-            let memory = fds
-                .into_iter()
-                .next()
-                .and_then(nagame_helper::shared_memory)
-                .ok_or(Failure::Page)?;
-            if memory.metadata().map_err(|_| Failure::Page)?.len() < bytes {
-                return Err(Failure::Page);
-            }
-            let mut pixels = vec![0; bytes as usize];
-            memory
-                .read_exact_at(&mut pixels, 0)
-                .map_err(|_| Failure::Page)?;
-            let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or(Failure::Page)?;
-            Ok(Reply::Rendered(Rendered {
-                pixels,
-                scale,
-                vector,
-                limited,
-            }))
+            Ok(size)
         }
-        (Response::Failed(refused), _) => Err(refused.into()),
+        Response::Failed(refused) => Err(refused.into()),
+        _ => Err(Failure::Corrupt),
+    }
+}
+
+/// 書かせる要求の応答を検査する（書いた寸法が、検査した寸法と同じ）。
+fn written(response: Response, fds: Vec<OwnedFd>, size: &Measured) -> Result<(), Failure> {
+    no_descriptors(&fds)?;
+    match response {
+        Response::Rendered { width, height } if width == size.width && height == size.height => {
+            Ok(())
+        }
+        Response::Rendered { .. } => Err(Failure::Page),
+        Response::Failed(refused) => Err(refused.into()),
         _ => Err(Failure::Corrupt),
     }
 }

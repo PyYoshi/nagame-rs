@@ -1,14 +1,25 @@
 use super::synthetic::{Item, Page, pdf};
 use super::*;
-use nagame_helper::{Connection, Ended, probe, sandbox};
-use std::{fs::File, os::fd::AsFd};
+use nagame_helper::{Connection, Ended, Outgoing, probe, sandbox};
+use std::{
+    fs::File,
+    os::fd::{AsFd, OwnedFd},
+    time::Instant,
+};
 
 /// テスト用の補助プロセスとして起動されたことを示す環境変数（値は役割の名前）。
 const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
 /// 制限を確かめるテスト用の役割の名前。
 const PROBE_ROLE: &str = "pdf-probe";
+/// 寸法を偽るテスト用の役割の名前（PDFiumを使わずに、PDFの役割のやり取りに応える）。
+const LIAR_ROLE: &str = "pdf-liar";
+/// 寸法を偽る役割が、準備完了の前と、書かせる要求に応える前に待つ時間（ミリ秒。`start,render`）。
+/// 設定したときは、上限を超える寸法を返さない。
+const LIAR_DELAY_ENV: &str = "NAGAME_TEST_LIAR_DELAY";
 /// 補助プロセスのメモリー上限。
 const LIMIT: u64 = 2 << 30;
+/// 転送バッファーを保持する上限。
+const TRANSFER: u64 = 32 << 20;
 
 /// 補助プロセスとして起動されたときだけ処理を行う。通常のテスト実行では何もしない。
 #[test]
@@ -19,6 +30,8 @@ fn helper_process() {
         sandbox::allow_threads();
         std::process::exit(if role == PROBE_ROLE {
             probe_role()
+        } else if role == LIAR_ROLE {
+            liar_role()
         } else {
             crate::run_helper(&role)
         });
@@ -29,7 +42,6 @@ fn helper_process() {
 #[derive(Debug, Serialize, Deserialize)]
 enum ProbeRequest {
     Probe,
-    Trim,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,19 +51,12 @@ enum ProbeResponse {
         /// 読み取りを許したディレクトリーにフォントのファイルがあった（probe.read_allowedで確かめた）。
         font: bool,
     },
-    Trimmed,
 }
 
 struct ProbeRole;
 impl Protocol for ProbeRole {
     type Request = ProbeRequest;
     type Response = ProbeResponse;
-    fn trim() -> ProbeRequest {
-        ProbeRequest::Trim
-    }
-    fn trimmed(response: &ProbeResponse) -> bool {
-        matches!(response, ProbeResponse::Trimmed)
-    }
 }
 
 fn probe_role() -> i32 {
@@ -64,17 +69,92 @@ fn probe_role() -> i32 {
     loop {
         let response = match connection.recv::<ProbeRequest>() {
             Ok((ProbeRequest::Probe, fds)) => {
-                let Some(received) = fds.first() else {
+                let (Some(received), Some(memory)) = (fds.first(), fds.get(1)) else {
                     return 1;
                 };
                 let font = readable.iter().find_map(|directory| file_in(directory, 3));
                 let allowed = font.clone().unwrap_or_default();
                 ProbeResponse::Probe {
-                    probe: Box::new(probe::probe(report, &allowed, received.as_fd())),
+                    probe: Box::new(probe::probe(
+                        report,
+                        &allowed,
+                        received.as_fd(),
+                        memory.as_fd(),
+                    )),
                     font: font.is_some(),
                 }
             }
-            Ok((ProbeRequest::Trim, _)) => ProbeResponse::Trimmed,
+            Err(Ended::Closed) => return 0,
+            Err(Ended::Invalid) => return 1,
+        };
+        if connection.reply(&response, &[]).is_err() {
+            return 0;
+        }
+    }
+}
+
+/// 寸法を偽る補助プロセス。最初の調べる要求には上限を超える寸法を返し（[`LIAR_DELAY_ENV`] を
+/// 設定したときを除く）、以後は2×2を返す。
+/// ページ7を書かせる要求には、書いた寸法を偽る。開く要求には、受けた書かせる要求の数＋1ページを
+/// 返す（本体が検査で断った後に、書かせる要求を送らなかったことを確かめる）。
+fn liar_role() -> i32 {
+    let Some(connection) = Connection::accept() else {
+        return 2;
+    };
+    let delay = |index: usize| {
+        let delays = std::env::var(LIAR_DELAY_ENV).unwrap_or_default();
+        let milliseconds = delays.split(',').nth(index).and_then(|ms| ms.parse().ok());
+        std::thread::sleep(Duration::from_millis(milliseconds.unwrap_or(0)));
+    };
+    delay(0);
+    let Ok(report) = connection.restrict(&[], &helper::rules()) else {
+        return 1;
+    };
+    if connection.ready(report).is_err() {
+        return 1;
+    }
+    let mut outgoing = Outgoing::default();
+    let (mut lie, mut renders) = (std::env::var_os(LIAR_DELAY_ENV).is_none(), 0);
+    loop {
+        let response = match connection.recv::<Request>() {
+            Ok((Request::Open, _)) => Response::Opened {
+                pages: vec![[100., 100.]; renders + 1],
+            },
+            Ok((Request::Measure { .. }, _)) => Response::Measured {
+                width: if std::mem::take(&mut lie) {
+                    MAX_SIDE + 1
+                } else {
+                    2
+                },
+                height: 2,
+                scale: 1.,
+                vector: true,
+                limited: false,
+            },
+            Ok((
+                Request::Render {
+                    page,
+                    width,
+                    height,
+                    band,
+                },
+                fds,
+            )) => {
+                renders += usize::from(band.offset == 0);
+                delay(1);
+                let total = u64::from(width) * u64::from(height) * 4;
+                let fill = |target: &mut [u8]| {
+                    target.fill(0xab);
+                    Ok::<(), ()>(())
+                };
+                let Ok(Ok(())) = outgoing.write(band, fds.into_iter().next(), total, fill) else {
+                    return 1;
+                };
+                Response::Rendered {
+                    width: if page == 7 { width + 1 } else { width },
+                    height,
+                }
+            }
             Err(Ended::Closed) => return 0,
             Err(Ended::Invalid) => return 1,
         };
@@ -116,7 +196,7 @@ fn launch() -> Launch {
 
 /// テストごとに別の補助プロセスを使う。
 fn client() -> Client {
-    Client::new(launch(), LIMIT)
+    Client::new(launch(), LIMIT, TRANSFER)
 }
 
 fn write(name: &str, bytes: &[u8]) -> PathBuf {
@@ -385,18 +465,19 @@ fn helpers_report_a_missing_library() {
     };
     let path = write("library.pdf", &pdf(&[page], false));
     // 見つからなければ、補助プロセスを起動せずにLibraryにする。
-    let missing = Client::with_locator(launch(), LIMIT, || None);
+    let missing = Client::with_locator(launch(), LIMIT, TRANSFER, || None);
     assert_eq!(missing.open(&path), Err(Failure::Library));
     assert!(missing.lane.get().is_none());
     // 補助プロセスがPDFiumを読み込めなければ、準備完了の代わりにLibraryを返す。
-    let broken = Client::with_locator(launch(), LIMIT, || {
+    let broken = Client::with_locator(launch(), LIMIT, TRANSFER, || {
         Some(PathBuf::from("/nonexistent/libpdfium.so"))
     });
     assert_eq!(broken.open(&path), Err(Failure::Library));
     // 補助プロセスを起動できなければ、PDFiumがないこととは分けて返す。
-    let unstartable = Client::with_locator(Launch::new("/nonexistent/nagame"), LIMIT, || {
-        Some(PathBuf::from("/nonexistent/libpdfium.so"))
-    });
+    let unstartable =
+        Client::with_locator(Launch::new("/nonexistent/nagame"), LIMIT, TRANSFER, || {
+            Some(PathBuf::from("/nonexistent/libpdfium.so"))
+        });
     assert_eq!(unstartable.open(&path), Err(Failure::Startup));
 }
 
@@ -411,7 +492,7 @@ fn clients_remember_that_the_helper_could_not_start_until_forgotten() {
     let attempts = write("attempts.txt", b"");
     let launch =
         Launch::new("/bin/sh").args(["-c".into(), format!("echo >> '{}'", attempts.display())]);
-    let client = Client::with_locator(launch, LIMIT, || {
+    let client = Client::with_locator(launch, LIMIT, TRANSFER, || {
         Some(PathBuf::from("/nonexistent/libpdfium.so"))
     });
     let tried = || std::fs::read_to_string(&attempts).unwrap().lines().count();
@@ -498,7 +579,7 @@ fn clients_pass_the_home_candidates_to_the_helper() {
         "-c".into(),
         format!("printf %s \"${HOMES_ENV}\" > '{}'", received.display()),
     ]);
-    let client = Client::with_locator(launch, LIMIT, || {
+    let client = Client::with_locator(launch, LIMIT, TRANSFER, || {
         Some(PathBuf::from("/nonexistent/libpdfium.so"))
     });
     assert_eq!(client.open(&path), Err(Failure::Startup));
@@ -540,7 +621,7 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
         ])
         .env(ROLE_ENV, PROBE_ROLE)
         .env(LIBRARY_ENV, library().expect("PDFium (just pdfium)"));
-    let lane = Lane::<ProbeRole>::new("pdf-probe", launch, settings(LIMIT));
+    let lane = Lane::<ProbeRole>::new("pdf-probe", launch, settings(LIMIT, TRANSFER));
     let page = Page {
         size: [100., 100.],
         ..Page::default()
@@ -552,9 +633,11 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
             None,
             Class::Open,
             |exchange| {
+                // 本体が作った転送バッファーも渡す。
+                let slot = exchange.transfer().unwrap();
                 exchange.call(
                     &ProbeRequest::Probe,
-                    &[],
+                    &[slot.as_fd()],
                     REQUEST_TIMEOUT,
                     SMALL_MESSAGE * 4,
                 )
@@ -579,9 +662,12 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
     }
     // 製品と同じ準備を通った後の、PDFの役割の制限（項目の意味は基盤のテストを参照）。
     assert_eq!(probe.descriptors[..4], [0, 1, 2, 3], "{probe:?}");
-    assert_eq!(probe.descriptors.len(), 5, "{probe:?}");
+    assert_eq!(probe.descriptors.len(), 6, "{probe:?}");
     assert!(probe.session_leader && probe.self_allowed, "{probe:?}");
+    assert_eq!(probe.limits_kept, [true; 2], "{probe:?}");
     assert_eq!(probe.parent_denied, [true; 4], "{probe:?}");
+    assert!(probe.continue_denied, "{probe:?}");
+    assert_eq!(probe.wakeup_denied, [true; 2], "{probe:?}");
     assert_eq!(probe.attributes_denied, [true; 4], "{probe:?}");
     assert!(
         probe.write_open_denied && probe.read_open_allowed,
@@ -590,6 +676,8 @@ fn helpers_cannot_read_outside_fonts_start_processes_or_open_sockets() {
     assert_eq!(probe.terminal_denied, [true; 2], "{probe:?}");
     assert!(probe.pdeathsig_kept, "{probe:?}");
     assert_eq!(probe.shared_denied, [true; 2], "{probe:?}");
+    // 転送バッファーは本体が作るので、memfdを作ること・大きさを変えることは拒否する。
+    assert_eq!(probe.memfd_denied, [true; 3], "{probe:?}");
     assert_eq!(probe.kernel_denied, [true; 4], "{probe:?}");
     // PDFの役割はスレッドを作れない。
     assert!(probe.thread_denied, "{probe:?}");
@@ -603,16 +691,18 @@ fn helpers_cannot_claim_failures_that_only_the_host_decides() {
         let json = format!(r#"{{"Failed":"{claim}"}}"#);
         assert!(serde_json::from_str::<Response>(&json).is_err(), "{claim}");
     }
-    let page = serde_json::from_str::<Response>(r#"{"Failed":"Page"}"#).unwrap();
-    assert_eq!(
-        decode(page, vec![], &Request::Open).err(),
-        Some(Failure::Page)
-    );
+    let page = || serde_json::from_str::<Response>(r#"{"Failed":"Page"}"#).unwrap();
+    assert_eq!(opened(page(), vec![]).err(), Some(Failure::Page));
+    let size = Mode::Size {
+        width: 1,
+        height: 1,
+    };
+    assert_eq!(measured(page(), vec![], size).err(), Some(Failure::Page));
 }
 
 #[test]
 fn responses_with_bad_sizes_or_descriptors_are_refused() {
-    let open = |pages: Vec<[f32; 2]>| decode(Response::Opened { pages }, vec![], &Request::Open);
+    let open = |pages: Vec<[f32; 2]>| opened(Response::Opened { pages }, vec![]);
     assert!(open(vec![[612., 792.]]).is_ok());
     for bad in [
         [f32::MAX, 792.],
@@ -622,43 +712,194 @@ fn responses_with_bad_sizes_or_descriptors_are_refused() {
     ] {
         assert_eq!(open(vec![bad]).err(), Some(Failure::Corrupt), "{bad:?}");
     }
-    // 開く応答に記述子が付いていたら断る。
-    let extra: OwnedFd = File::open("/proc/self/exe").unwrap().into();
+    // どの応答にも記述子は付かない（画素は本体が渡した転送バッファーにある）。
+    let extra = || -> Vec<OwnedFd> { vec![File::open("/proc/self/exe").unwrap().into()] };
     assert_eq!(
-        decode(
+        opened(
             Response::Opened {
                 pages: vec![[612., 792.]]
             },
-            vec![extra],
-            &Request::Open
+            extra(),
         )
         .err(),
         Some(Failure::Corrupt)
     );
-    // 描いたページの記述子は、memfdでなければ読まない（tmpfsにないファイルで確かめる）。
-    let rendered = || Response::Rendered {
-        width: 1,
-        height: 1,
-        scale: 1.,
+    let size = |width, height, scale| Response::Measured {
+        width,
+        height,
+        scale,
         vector: true,
         limited: false,
     };
-    let request = Request::Render {
-        page: 0,
-        mode: Mode::Size {
-            width: 1,
-            height: 1,
-        },
-    };
-    let file: OwnedFd = File::open("/proc/self/exe").unwrap().into();
+    let base = Mode::Base { limit: 400 };
+    let fine = measured(size(10, 10, 1.), vec![], base).unwrap();
+    assert_eq!(fine.bytes(), 400);
     assert_eq!(
-        decode(rendered(), vec![file], &request).err(),
+        measured(size(10, 10, 1.), extra(), base).err(),
+        Some(Failure::Corrupt)
+    );
+    // 寸法の範囲、展開上限、倍率、指定寸法の描き直しは要求と同じ寸法。
+    for (response, mode) in [
+        (size(0, 10, 1.), base),
+        (size(MAX_SIDE + 1, 1, 1.), Mode::Base { limit: u64::MAX }),
+        (size(10, 11, 1.), base),
+        (size(10, 10, f32::NAN), base),
+        (size(10, 10, 0.), base),
+        (
+            size(10, 10, 1.),
+            Mode::Size {
+                width: 10,
+                height: 9,
+            },
+        ),
+    ] {
+        assert_eq!(
+            measured(response, vec![], mode).err(),
+            Some(Failure::Page),
+            "{mode:?}"
+        );
+    }
+    // 書いた寸法は、検査した寸法と同じでなければ読まない。
+    let rendered = |width, height| Response::Rendered { width, height };
+    assert!(written(rendered(10, 10), vec![], &fine).is_ok());
+    assert_eq!(
+        written(rendered(10, 11), vec![], &fine).err(),
         Some(Failure::Page)
     );
     assert_eq!(
-        decode(rendered(), vec![], &request).err(),
+        written(rendered(10, 10), extra(), &fine).err(),
         Some(Failure::Corrupt)
     );
+    assert_eq!(
+        written(Response::Opened { pages: vec![] }, vec![], &fine).err(),
+        Some(Failure::Corrupt)
+    );
+}
+
+#[test]
+fn refused_measurements_end_the_conversation_and_the_next_job_proceeds() {
+    let launch = Launch::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "pdf::tests::helper_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ROLE_ENV, LIAR_ROLE);
+    let client = Client::with_locator(launch, LIMIT, TRANSFER, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    let path = write("liar.pdf", b"%PDF-1.7");
+    let draw = |page| draw(&client, &path, page, Mode::Base { limit: 1 << 30 });
+    // 1辺の上限を超える寸法を断り、書かせる要求は送らない。
+    assert_eq!(draw(0).err(), Some(Failure::Page));
+    assert_eq!(client.open(&path).unwrap().len(), 1);
+    assert_eq!(client.transfer_bytes(), 0);
+    // 補助プロセスは次の調べる要求を新しい仕事として受け、断った対象も失敗には数えない。
+    let page = draw(0).unwrap();
+    assert_eq!(page.pixels.dimensions(), (2, 2));
+    assert!(page.pixels.pixels().all(|pixel| pixel.0 == [0xab; 4]));
+    assert_eq!(client.open(&path).unwrap().len(), 2);
+    // 台帳に数えるのは確保されたページ（16バイトでも1ページ）。
+    assert_eq!(client.transfer_bytes(), 4096);
+    // 書いた寸法を偽れば、読まずに断る。
+    assert_eq!(draw(7).err(), Some(Failure::Page));
+    assert!(draw(0).is_ok());
+}
+
+#[test]
+fn pages_beyond_the_transfer_buffer_arrive_in_bands_and_trim_releases_it() {
+    let path = write(
+        "transfer.pdf",
+        &pdf(
+            &[Page {
+                size: [100., 50.],
+                items: vec![
+                    Item::Rect {
+                        rgb: RED,
+                        rect: [0., 0., 50., 25.],
+                    },
+                    Item::Rect {
+                        rgb: BLUE,
+                        rect: [50., 25., 100., 50.],
+                    },
+                ],
+                ..Page::default()
+            }],
+            false,
+        ),
+    );
+    let size = |width, height| Mode::Size { width, height };
+    // 1回で運んだページを基準にする。
+    let reference = client();
+    let whole = |width, height| {
+        draw(&reference, &path, 0, size(width, height))
+            .unwrap()
+            .pixels
+    };
+    // 転送バッファー（256×64のページちょうど。大きさはページの倍数）より大きいページは帯に分けて
+    // 運ぶ。
+    let retain = 256 * 64 * 4;
+    let client = Client::new(launch(), LIMIT, retain);
+    assert_eq!(client.transfer_bytes(), 0);
+    for (width, height) in [(256, 64), (257, 64), (400, 200), (333, 177)] {
+        let page = draw(&client, &path, 0, size(width, height)).unwrap();
+        assert_eq!(page.pixels, whole(width, height), "{width}×{height}");
+        assert_eq!(pixel(&page, width / 4, height * 3 / 4), RED_BGRA);
+        // 確保されたページは、転送バッファーの大きさまで。
+        assert_eq!(client.transfer_bytes(), retain);
+    }
+    // メモリー逼迫で手放し、補助プロセスも止める。次のページは起動し直して描く。
+    client.trim();
+    let start = Instant::now();
+    while (client.transfer_bytes() != 0 || client.helper_rss() != 0)
+        && start.elapsed() < REQUEST_TIMEOUT
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(client.transfer_bytes(), 0);
+    assert_eq!(client.helper_rss(), 0);
+    let small = draw(&client, &path, 0, size(20, 10)).unwrap();
+    assert_eq!(small.pixels, whole(20, 10));
+    assert_eq!(client.transfer_bytes(), 4096);
+    // 保持の上限を下げても手放す（1ページの小さいバッファーで帯に分けて運ぶ）。
+    client.set_transfer_limit(1000);
+    let start = Instant::now();
+    while client.transfer_bytes() != 0 && start.elapsed() < REQUEST_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(client.transfer_bytes(), 0);
+    let banded = draw(&client, &path, 0, size(400, 200)).unwrap();
+    assert_eq!(banded.pixels, whole(400, 200));
+    assert_eq!(client.transfer_bytes(), 4096);
+}
+
+#[test]
+fn slow_starts_leave_the_whole_time_limit_for_drawing() {
+    // 準備完了まで1.5秒、書かせる要求に1秒掛かる補助プロセス。時間制限（2秒）を仕事の開始から
+    // 数えると超えるが、最初の要求を送った時点から数えるので収まる。
+    let launch = Launch::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "pdf::tests::helper_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ROLE_ENV, LIAR_ROLE)
+        .env(LIAR_DELAY_ENV, "1500,1000");
+    let mut client = Client::with_locator(launch, LIMIT, TRANSFER, || {
+        Some(PathBuf::from("/nonexistent/libpdfium.so"))
+    });
+    client.timeout = Duration::from_secs(2);
+    let path = write("slow.pdf", b"%PDF-1.7");
+    let start = Instant::now();
+    let page = draw(&client, &path, 0, Mode::Base { limit: 1 << 30 }).unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(2400),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(page.pixels.dimensions(), (2, 2));
 }
 
 #[test]

@@ -1,16 +1,16 @@
 //! 補助プロセスの処理。PDFiumを読み込み、本体から受け取った記述子のPDFを開いて、
-//! ページをmemfdへBGRAで描く。PDFiumを呼ぶのはこのプロセスの1本のスレッドだけ。
+//! ページをBGRAで描いて、本体が頼んだ帯を転送バッファーへ書く。PDFiumを呼ぶのはこのプロセスの1本の
+//! スレッドだけ。
 
 use super::{
     BASE_DPI, HOMES_ENV, LIBRARY_ENV, MAX_SIDE, Mode, PAGE_SIDE, Refused, Request, Response,
     decode_paths,
 };
-use nagame_helper::{Connection, Ended, Identity, sandbox};
+use nagame_helper::{Connection, Ended, Identity, Outgoing, sandbox};
 use pdfium_render::prelude::*;
 use std::{
     collections::VecDeque,
     fs::File,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
@@ -127,37 +127,48 @@ pub fn run() -> i32 {
         return 1;
     };
     let mut documents: VecDeque<(Identity, PdfDocument<'static>)> = VecDeque::new();
+    let mut outgoing = Outgoing::default();
     loop {
         let (request, fds) = match connection.recv::<Request>() {
             Ok(received) => received,
             Err(Ended::Closed) => return 0,
             Err(Ended::Invalid) => return 1,
         };
-        let file = fds.into_iter().next().map(File::from);
-        let (response, memory) = match request {
-            Request::Open => match file.map(|file| document(pdfium, &mut documents, file)) {
-                Some(Ok(document)) => (pages(document), None),
-                Some(Err(failure)) => (Response::Failed(failure), None),
-                None => (Response::Failed(Refused::Io), None),
-            },
-            Request::Render { page, mode } => {
+        let response = match request {
+            Request::Open | Request::Measure { .. } => {
+                let file = fds.into_iter().next().map(File::from);
                 match file.map(|file| document(pdfium, &mut documents, file)) {
-                    Some(Ok(document)) => match render(document, page, mode) {
-                        Ok((response, memory)) => (response, Some(memory)),
-                        Err(failure) => (Response::Failed(failure), None),
+                    Some(Ok(document)) => match request {
+                        Request::Measure { page, mode } => {
+                            measure(document, page, mode).unwrap_or_else(Response::Failed)
+                        }
+                        _ => pages(document),
                     },
-                    Some(Err(failure)) => (Response::Failed(failure), None),
-                    None => (Response::Failed(Refused::Io), None),
+                    Some(Err(failure)) => Response::Failed(failure),
+                    None => Response::Failed(Refused::Io),
                 }
             }
-            Request::Trim => {
-                documents.clear();
-                nagame_helper::release_free_memory();
-                (Response::Trimmed, None)
+            // 調べる要求で開いた文書は、先頭にある（document()が先頭へ移す）。描くのは最初の帯
+            // だけで、続きの帯は描いた出力から写す。
+            Request::Render {
+                page,
+                width,
+                height,
+                band,
+            } => {
+                let total = u64::from(width) * u64::from(height) * 4;
+                let draw = |target: &mut [u8]| match documents.front() {
+                    Some((_, document)) => write(document, page, width, height, target),
+                    None => Err(Refused::Io),
+                };
+                match outgoing.write(band, fds.into_iter().next(), total, draw) {
+                    Ok(Ok(())) => Response::Rendered { width, height },
+                    Ok(Err(failure)) => Response::Failed(failure),
+                    Err(_) => Response::Failed(Refused::Page),
+                }
             }
         };
-        let fds: Vec<&OwnedFd> = memory.iter().collect();
-        if connection.reply(&response, &fds).is_err() {
+        if connection.reply(&response, &[]).is_err() {
             return 0;
         }
     }
@@ -368,10 +379,9 @@ fn fit(size: [f32; 2], scale: f32, limit: u64) -> (u32, u32, f32, bool) {
     (width, height, scale, limited)
 }
 
-fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, OwnedFd), Refused> {
-    let pages = document.pages();
-    let index = i32::try_from(index).map_err(|_| Refused::Page)?;
-    let page = pages.get(index).map_err(|_| Refused::Page)?;
+/// indexのページをmodeで描く寸法と倍率・分類を調べる。
+fn measure(document: &PdfDocument, index: u32, mode: Mode) -> Result<Response, Refused> {
+    let page = page(document, index)?;
     let size = [page.width().value, page.height().value];
     if !size.iter().all(|value| value.is_finite() && *value > 0.) {
         return Err(Refused::Page);
@@ -387,90 +397,46 @@ fn render(document: &PdfDocument, index: u32, mode: Mode) -> Result<(Response, O
             (width, height, width as f32 / size[0], false)
         }
     };
-    let bytes = width as usize * height as usize * 4;
-    let memory = memfd(bytes).map_err(|_| Refused::Page)?;
-    {
-        let mut mapping = Mapping::new(&memory, bytes).map_err(|_| Refused::Page)?;
-        // BGRAは1画素4バイトなので、PDFiumの行の長さ（4バイト単位へ切り上げ）は幅×4と一致し、
-        // 本体は行の詰め物なしで読める。
-        let mut bitmap = PdfBitmap::from_bytes(
-            width as i32,
-            height as i32,
-            PdfBitmapFormat::BGRA,
-            mapping.as_mut(),
-        )
-        .map_err(|_| Refused::Page)?;
-        let config = PdfRenderConfig::new()
-            .set_fixed_size(width as i32, height as i32)
-            .set_format(PdfBitmapFormat::BGRA)
-            .set_reverse_byte_order(false)
-            .set_clear_color(PdfColor::WHITE)
-            .render_annotations(true)
-            .render_form_data(true)
-            .limit_render_image_cache_size(true);
-        page.render_into_bitmap_with_config(&mut bitmap, &config)
+    Ok(Response::Measured {
+        width,
+        height,
+        scale,
+        vector: kind.vector,
+        limited,
+    })
+}
+
+fn page<'a>(document: &'a PdfDocument, index: u32) -> Result<PdfPage<'a>, Refused> {
+    let index = i32::try_from(index).map_err(|_| Refused::Page)?;
+    document.pages().get(index).map_err(|_| Refused::Page)
+}
+
+/// indexのページをwidth×heightでtarget（幅×高さ×4バイト。転送バッファーの先頭か、帯に分けて運ぶ
+/// 出力）へ描く。
+fn write(
+    document: &PdfDocument,
+    index: u32,
+    width: u32,
+    height: u32,
+    target: &mut [u8],
+) -> Result<(), Refused> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(Refused::Page);
+    }
+    let page = page(document, index)?;
+    // BGRAは1画素4バイトなので、PDFiumの行の長さ（4バイト単位へ切り上げ）は幅×4と一致し、
+    // 本体は行の詰め物なしで読める。
+    let mut bitmap =
+        PdfBitmap::from_bytes(width as i32, height as i32, PdfBitmapFormat::BGRA, target)
             .map_err(|_| Refused::Page)?;
-    }
-    Ok((
-        Response::Rendered {
-            width,
-            height,
-            scale,
-            vector: kind.vector,
-            limited,
-        },
-        memory,
-    ))
-}
-
-fn memfd(bytes: usize) -> std::io::Result<OwnedFd> {
-    // SAFETY: 名前はNUL終端の定数。成功時は新しい記述子を返す。
-    let fd = unsafe { libc::memfd_create(c"nagame-pdf".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: memfd_createが返した記述子の所有者になる。
-    let memory = unsafe { OwnedFd::from_raw_fd(fd) };
-    File::from(memory.try_clone()?).set_len(bytes as u64)?;
-    Ok(memory)
-}
-
-/// memfdを読み書きできるように割り当てた領域。破棄すると割り当てを外す。
-struct Mapping {
-    pointer: *mut u8,
-    length: usize,
-}
-impl Mapping {
-    fn new(memory: &OwnedFd, length: usize) -> std::io::Result<Self> {
-        // SAFETY: lengthはset_lenした大きさ以下で、共有の読み書き可能な割り当てを作る。
-        let pointer = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                memory.as_raw_fd(),
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            pointer: pointer.cast(),
-            length,
-        })
-    }
-    fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: mmapが返したlengthバイトの領域で、このMappingだけが参照する。
-        unsafe { std::slice::from_raw_parts_mut(self.pointer, self.length) }
-    }
-}
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: newで割り当てた領域を一度だけ外す。
-        unsafe {
-            libc::munmap(self.pointer.cast(), self.length);
-        }
-    }
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(width as i32, height as i32)
+        .set_format(PdfBitmapFormat::BGRA)
+        .set_reverse_byte_order(false)
+        .set_clear_color(PdfColor::WHITE)
+        .render_annotations(true)
+        .render_form_data(true)
+        .limit_render_image_cache_size(true);
+    page.render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(|_| Refused::Page)
 }

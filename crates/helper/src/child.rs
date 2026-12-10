@@ -6,8 +6,11 @@
 //! 1. 本体が終了したら終わるようにし（PR_SET_PDEATHSIG）、親が本体であることを確かめる。
 //!    `setsid` で本体とセッション・プロセスグループを分ける。
 //! 2. 通信用のソケットと標準入出力のほかに残っている記述子を閉じる。
-//! 3. コアダンプを作らない（RLIMIT_COREを0、PR_SET_DUMPABLEを0）。
-//! 4. メモリーの上限（RLIMIT_DATA）を設定する。
+//! 3. メモリーが尽きたときに本体より先に止められるよう、OOMの優先度を最大にする
+//!    （`/proc/self/oom_score_adj` に1000）。コアダンプを作らない（RLIMIT_COREを0、
+//!    PR_SET_DUMPABLEを0。DUMPABLEを0にすると `/proc/self` の所有者がrootになるので、その前に書く）。
+//! 4. メモリーの上限（RLIMIT_DATA）を設定し、glibcのアロケーターを本体と同じ設定にする。以後の
+//!    ソフトリミットは本体が外から設定し、補助プロセス自身は変えられない（seccomp）。
 //! 5. 役割の準備（ライブラリーと設定の読み込み）。
 //! 6. 残りの資源制限（RLIMIT_MEMLOCK・RLIMIT_MSGQUEUEを0、RLIMIT_NOFILEを小さく）。
 //! 7. 権限を絞る（スレッドが1本であることを確かめてから。seccompを掛けられなければ断る。
@@ -23,7 +26,7 @@ use std::{
 };
 
 /// 補助プロセスが開いておける記述子の数。PDFの補助プロセスが同時に開くのは、標準入出力・
-/// ソケット・開いた文書（2件）・描画先のmemfdと、要求に付いた記述子（2件まで）で10未満
+/// ソケット・開いた文書（2件）・転送バッファーと、要求に付いた記述子（2件まで）で10未満
 /// （計測で7）。フォントはパスごとに読み込んで閉じる。余裕を見て64にする。
 const OPEN_FILES: u64 = 64;
 
@@ -76,20 +79,23 @@ impl Connection {
         unsafe {
             libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        // 3. コアダンプを作らない（利用者の画像の中身を残さず、上限に当たって中止するたびに
+        // 3. メモリーが尽きたら本体より先に止められる（上げるのに特権は要らない。失敗しても続ける）。
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        //    コアダンプを作らない（利用者の画像の中身を残さず、上限に当たって中止するたびに
         //    ダンプを書く時間も掛けない）。
         set_limit(libc::RLIMIT_CORE, 0);
         // SAFETY: 自分のプロセスの属性を変えるだけ。
         unsafe {
             libc::prctl(libc::PR_SET_DUMPABLE, 0);
         }
-        // 4. メモリーの上限。
+        // 4. メモリーの上限と、アロケーターの設定。
         if let Some(limit) = std::env::var(LIMIT_ENV)
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
         {
             set_limit(libc::RLIMIT_DATA, limit);
         }
+        tune_allocator();
         Some(Self {
             socket,
             sequence: Cell::new(0),
@@ -182,7 +188,20 @@ fn set_limit(resource: libc::__rlimit_resource_t, value: u64) {
     }
 }
 
-/// 解放済みのヒープの空きをOSへ返す（メモリー逼迫への対応）。
+/// glibcは大きなブロックの解放後にmmapの閾値を最大32 MiBまで引き上げるため、以後の大きな確保が
+/// ヒープから行われ、解放してもRSSが下がらない。閾値を固定して、1 MiB以上のブロックを解放時に
+/// OSへ返す。本体は起動直後に、補助プロセスは準備の4で呼ぶ（ソフトリミットを下げた直後に、前の
+/// 仕事の残りで確保が失敗しないように）。
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: 起動直後、他のスレッドが確保を始める前に一度だけ呼ぶ。
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
+/// 解放済みのヒープの空き（1 MiB未満のブロックが残したもの）をOSへ返す。本体はメモリー逼迫への
+/// 対応と画像を手放した後に呼ぶ。
 pub fn release_free_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trimに前提条件はない。

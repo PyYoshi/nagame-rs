@@ -3,10 +3,14 @@
 
 use super::*;
 use crate::lane::{Helper, Job, Queue};
+use crate::transfer::Mapped;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    os::fd::{AsFd, AsRawFd},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::FileExt,
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,7 +27,6 @@ enum Request {
     Hang,
     Abort,
     Probe,
-    Trim,
     /// 応答を返した後、少し待ってから別の応答（Extra）を送る（頼んでいない応答）。
     Twice,
     /// 補助プロセスのpidを返す（起動し直したかを確かめる）。
@@ -32,29 +35,76 @@ enum Request {
     Long,
     /// 応答の途中で止まる。
     Stall,
+    /// 大きさtotalの出力（模様）の帯bandを転送バッファーへ書き（[`Outgoing`]。最後に付いた記述子）、
+    /// claimを書いた大きさとして名乗る。spillなら、帯の後ろからバッファーの終わりまでも0xEEで埋める。
+    /// slowなら、応答の前に20 ms待つ。
+    Fill {
+        total: u64,
+        band: Band,
+        claim: u64,
+        spill: bool,
+        slow: bool,
+    },
+    /// 転送バッファー（IDがid。最後に付いた記述子）の全体を0xEEで埋めてから止まる。
+    Scribble {
+        id: u64,
+    },
+    /// bytesバイトを確保して触れられるか（RLIMIT_DATAの内側か）。
+    Allocate(usize),
+    /// 転送バッファー（最後に付いた記述子）に、封印を足す・切り詰める・終端の先へ書くことを試す。
+    Tamper,
+    /// 転送バッファー（IDがid。最後に付いた記述子）の先頭bytesバイトのうち、0でないバイトの数を返す。
+    Peek {
+        id: u64,
+        bytes: usize,
+    },
+    /// RLIMIT_DATA（ソフト・ハード）を返す。
+    DataLimit,
+    /// スレッドを作って止まる。
+    Threads(usize),
+    /// 応答を返した後に、止まったスレッドを作る（待機中に作る）。
+    Spawn(usize),
+    /// 自分へSIGCONTを休みなく送り続けるスレッドを作ってから応答する（拒否されても続ける）。
+    ContinueSelf,
+}
+
+/// 転送バッファーの記述子の、バッファー全体の書き込める領域（テスト用の役割が帯の外へ書く）。
+fn whole(mapped: &mut Mapped, id: u64, fd: std::os::fd::OwnedFd) -> &mut [u8] {
+    let size = File::from(fd.try_clone().unwrap())
+        .metadata()
+        .unwrap()
+        .len() as usize;
+    mapped.get(id, Some(fd), size).unwrap()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
     Echoed,
-    Trimmed,
     Probe(Box<probe::Probe>),
     Long(String),
     /// 頼んでいない応答。
     Extra,
     Pid(u32),
+    /// 書いたと名乗る大きさ。
+    Filled {
+        claim: u64,
+    },
+    /// 帯を書けなかった（出力の外、続きの帯なのに出力がない等）。
+    Refused,
+    /// 封印を足す・切り詰める・終端の先へ書くことが、それぞれ拒否された。
+    Tampered([bool; 3]),
+    /// 0でないバイトの数。
+    Nonzero(usize),
+    /// 確保できたか。
+    Allocated(bool),
+    /// RLIMIT_DATA（ソフト・ハード）。
+    Limit([u64; 2]),
 }
 
 struct Test;
 impl Protocol for Test {
     type Request = Request;
     type Response = Response;
-    fn trim() -> Request {
-        Request::Trim
-    }
-    fn trimmed(response: &Response) -> bool {
-        matches!(response, Response::Trimmed)
-    }
 }
 
 /// テスト用の役割として起動されたことを示す環境変数と、読み取りを許すディレクトリー。値はtest、
@@ -62,6 +112,8 @@ impl Protocol for Test {
 /// できないと答える）、unrestricted（seccompが掛かっていないと名乗る）。
 const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
 const READABLE_ENV: &str = "NAGAME_TEST_READABLE";
+/// 準備完了を返す前に待つ時間（ミリ秒。起動が遅い補助プロセス）。
+const SLOW_START_ENV: &str = "NAGAME_TEST_SLOW_START";
 /// 読み取りを許すディレクトリーの中で、読めることを確かめるファイル。
 const ALLOWED: &str = "allowed";
 /// 応答の長さの上限（テスト用の役割の応答は小さい）。
@@ -72,12 +124,17 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 
 const SETTINGS: Settings = Settings {
     start_timeout: Duration::from_secs(10),
-    trim_timeout: TIMEOUT,
+    reap_timeout: Duration::from_millis(100),
+    idle_after: Duration::from_millis(100),
+    watch: Duration::from_millis(300),
     abandon_after: Duration::from_secs(1),
+    preempt_prefetch: false,
+    max_threads: None,
     poll: Duration::from_millis(50),
     cancel_check: Duration::from_millis(10),
     crash_limit: 2,
     data_limit: 1 << 30,
+    transfer_limit: 1 << 20,
 };
 
 /// 補助プロセスとして起動されたときだけ処理を行う。通常のテスト実行では何もしない。
@@ -112,14 +169,22 @@ fn serve() -> i32 {
         .into_iter()
         .collect();
     let paths: Vec<&Path> = readable.iter().map(PathBuf::as_path).collect();
+    if let Some(delay) = std::env::var(SLOW_START_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
     let Ok(report) = connection.restrict(&paths, &[]) else {
         return 1;
     };
     if connection.ready(report).is_err() {
         return 1;
     }
+    let mut outgoing = Outgoing::default();
+    let mut peeked = Mapped::default();
     loop {
-        let (request, fds) = match connection.recv::<Request>() {
+        let (request, mut fds) = match connection.recv::<Request>() {
             Ok(received) => received,
             Err(Ended::Closed) => return 0,
             Err(Ended::Invalid) => return 1,
@@ -135,12 +200,127 @@ fn serve() -> i32 {
                 let allowed = readable
                     .first()
                     .map_or_else(PathBuf::new, |directory| directory.join(ALLOWED));
-                let Some(received) = fds.first() else {
+                let (Some(received), Some(memory)) = (fds.first(), fds.get(1)) else {
                     return 1;
                 };
-                Response::Probe(Box::new(probe::probe(report, &allowed, received.as_fd())))
+                Response::Probe(Box::new(probe::probe(
+                    report,
+                    &allowed,
+                    received.as_fd(),
+                    memory.as_fd(),
+                )))
             }
-            Request::Trim => Response::Trimmed,
+            Request::Fill {
+                total,
+                band,
+                claim,
+                spill,
+                slow,
+            } => {
+                if slow {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // 仕事の最初の要求では、対象のファイルの後に付いている。
+                let fd = fds.pop();
+                let copy = fd
+                    .as_ref()
+                    .filter(|_| spill)
+                    .map(|fd| fd.try_clone().unwrap());
+                let make = |target: &mut [u8]| {
+                    for (at, byte) in target.iter_mut().enumerate() {
+                        *byte = pattern(at);
+                    }
+                    Ok::<(), ()>(())
+                };
+                match outgoing.write(band, fd, total, make) {
+                    Ok(Ok(())) => {
+                        if let Some(copy) = copy {
+                            // 帯の後ろも書く（本体が読まないことを確かめる）。
+                            let mut extra = Mapped::default();
+                            whole(&mut extra, band.buffer, copy)[band.length as usize..].fill(0xee);
+                        }
+                        Response::Filled { claim }
+                    }
+                    _ => Response::Refused,
+                }
+            }
+            Request::Scribble { id } => {
+                let Some(fd) = fds.pop() else {
+                    return 1;
+                };
+                let mut extra = Mapped::default();
+                whole(&mut extra, id, fd).fill(0xee);
+                std::thread::sleep(Duration::from_secs(600));
+                Response::Echoed
+            }
+            Request::Allocate(bytes) => {
+                let mut block = Vec::<u8>::new();
+                let allocated = block.try_reserve_exact(bytes).is_ok();
+                if allocated {
+                    block.resize(bytes, 1);
+                }
+                Response::Allocated(allocated && block.iter().step_by(4096).all(|byte| *byte == 1))
+            }
+            Request::Peek { id, bytes } => match peeked.get(id, fds.pop(), bytes) {
+                Ok(target) => Response::Nonzero(target.iter().filter(|byte| **byte != 0).count()),
+                Err(_) => Response::Refused,
+            },
+            Request::Tamper => {
+                let Some(memory) = fds.last() else {
+                    return 1;
+                };
+                let fd = memory.as_raw_fd();
+                let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: 渡されたmemfdを調べ、変えようとするだけ（本体の封印で拒否されるはず）。
+                let refused = unsafe {
+                    libc::fstat(fd, status.as_mut_ptr());
+                    let size = status.assume_init().st_size;
+                    [
+                        libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_WRITE) < 0,
+                        libc::ftruncate(fd, size / 2) < 0,
+                        libc::pwrite(fd, b"x".as_ptr().cast(), 1, size) < 0,
+                    ]
+                };
+                Response::Tampered(refused)
+            }
+            Request::DataLimit => {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: getrlimitはlimitへ書くだけ。
+                unsafe {
+                    libc::getrlimit(libc::RLIMIT_DATA, &mut limit);
+                }
+                Response::Limit([limit.rlim_cur, limit.rlim_max])
+            }
+            Request::ContinueSelf => {
+                std::thread::spawn(|| {
+                    loop {
+                        // SAFETY: 自分へシグナルを送ろうとするだけ（seccompが拒否する）。
+                        unsafe {
+                            libc::kill(libc::getpid(), libc::SIGCONT);
+                        }
+                    }
+                });
+                Response::Echoed
+            }
+            Request::Spawn(count) => {
+                if connection.reply(&Response::Echoed, &[]).is_err() {
+                    return 0;
+                }
+                for _ in 0..count {
+                    std::thread::spawn(|| std::thread::sleep(Duration::from_secs(600)));
+                }
+                continue;
+            }
+            Request::Threads(count) => {
+                for _ in 0..count {
+                    std::thread::spawn(|| std::thread::sleep(Duration::from_secs(600)));
+                }
+                std::thread::sleep(Duration::from_secs(600));
+                Response::Echoed
+            }
             Request::Twice => {
                 let _ = connection.reply(&Response::Echoed, &[]);
                 // 本体が次の要求を送った後に届くよう待つ（送る前の検査では見つからない）。
@@ -164,6 +344,11 @@ fn serve() -> i32 {
             return 0;
         }
     }
+}
+
+/// 転送バッファーのatバイト目に書く模様。
+fn pattern(at: usize) -> u8 {
+    (at * 7 + (at >> 13)) as u8
 }
 
 /// ソケットへそのまま書く（応答の途中で止まる送り手を作る）。
@@ -192,6 +377,16 @@ fn launch() -> Launch {
 
 fn lane() -> Lane<Test> {
     Lane::new("test", launch(), SETTINGS)
+}
+
+/// 止めた補助プロセスの回収を十分に待つレーン（同じバッファーを使い回すことを確かめるテストが、
+/// 負荷で回収に間に合わずにバッファーを作り直して揺れないように）。
+fn patient_lane() -> Lane<Test> {
+    let patient = Settings {
+        reap_timeout: Duration::from_secs(1),
+        ..SETTINGS
+    };
+    Lane::new("test", launch(), patient)
 }
 
 /// 補助プロセスのpid。
@@ -426,7 +621,21 @@ fn helpers_cannot_read_outside_the_allowed_directories_start_processes_or_open_s
     assert!(leaked >= 0);
     let lane = Lane::<Test>::new("test", launch().env(READABLE_ENV, &readable), SETTINGS);
     let path = write("probe");
-    let reply = call(&lane, &path, Request::Probe, Class::Open);
+    // 本体が作った転送バッファーも渡す。
+    let reply = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                let slot = exchange.transfer().unwrap();
+                exchange
+                    .call(&Request::Probe, &[slot.as_fd()], TIMEOUT, LIMIT)
+                    .map(|(response, _)| response)
+            },
+            || false,
+        )
+        .unwrap();
     // SAFETY: 上で開いた記述子を閉じる。
     unsafe {
         libc::close(leaked);
@@ -444,12 +653,16 @@ fn helpers_cannot_read_outside_the_allowed_directories_start_processes_or_open_s
     if probe.report.landlock.is_some() {
         assert!(probe.read_denied, "{probe:?}");
     }
-    // 標準入出力・ソケット（3）と、要求に付いた記述子だけ。
-    assert_eq!(probe.descriptors.len(), 5, "{probe:?}");
+    // 標準入出力・ソケット（3）と、要求に付いた記述子（対象と転送バッファー）だけ。
+    assert_eq!(probe.descriptors.len(), 6, "{probe:?}");
     assert_eq!(probe.descriptors[..4], [0, 1, 2, 3], "{probe:?}");
     assert!(probe.session_leader, "{probe:?}");
     assert_eq!(probe.parent_denied, [true; 4], "{probe:?}");
+    assert!(probe.continue_denied, "{probe:?}");
+    assert_eq!(probe.wakeup_denied, [true; 2], "{probe:?}");
     assert!(probe.self_allowed, "{probe:?}");
+    // 自分の資源制限は変えられない（本体が外から設定する）。
+    assert_eq!(probe.limits_kept, [true; 2], "{probe:?}");
     assert_eq!(probe.attributes_denied, [true; 4], "{probe:?}");
     assert!(
         probe.write_open_denied && probe.read_open_allowed,
@@ -458,6 +671,8 @@ fn helpers_cannot_read_outside_the_allowed_directories_start_processes_or_open_s
     assert_eq!(probe.terminal_denied, [true; 2], "{probe:?}");
     assert!(probe.pdeathsig_kept, "{probe:?}");
     assert_eq!(probe.shared_denied, [true; 2], "{probe:?}");
+    // memfdを作ること、大きさを変えることは拒否する（転送バッファーは本体が作る）。
+    assert_eq!(probe.memfd_denied, [true; 3], "{probe:?}");
     assert_eq!(probe.kernel_denied, [true; 4], "{probe:?}");
     // 基本の項目はスレッドの作成を許す（役割が拒否する）。
     assert!(!probe.thread_denied, "{probe:?}");
@@ -482,6 +697,9 @@ fn every_thread_is_restricted_and_the_parent_can_still_read_the_status() {
     let helper = Helper::start("test", &launch(), &SETTINGS).unwrap();
     // コアダンプを止めた（PR_SET_DUMPABLE=0）後も、本体は常駐メモリーとスレッドの状態を読める。
     assert!(helper.rss() > 0);
+    // メモリーが尽きたら本体より先に止められる。
+    let adjust = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", helper.pid())).unwrap();
+    assert_eq!(adjust.trim(), "1000");
     let tasks = task_statuses(helper.pid());
     // テストの補助プロセスにはlibtestのメインスレッドも残るが、seccompはTSYNCで全スレッドに掛かる。
     assert!(tasks.len() >= 2, "{tasks:#?}");
@@ -713,20 +931,6 @@ fn only_regular_files_are_passed_to_helpers() {
 }
 
 #[test]
-fn only_memfds_are_read_as_shared_memory() {
-    // テストバイナリー（tmpfsでないファイルシステムにある）とパイプは共有メモリーではない。
-    assert!(shared_memory(File::open("/proc/self/exe").unwrap().into()).is_none());
-    let (pipe, _) = std::io::pipe().unwrap();
-    assert!(shared_memory(pipe.into()).is_none());
-    // SAFETY: 名前はNUL終端の定数。
-    let fd = unsafe { libc::memfd_create(c"nagame-test".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(fd >= 0);
-    // SAFETY: memfd_createが返した記述子の所有者になる。
-    let memory = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-    assert!(shared_memory(memory).is_some());
-}
-
-#[test]
 fn crashes_are_recorded_per_part_of_a_file() {
     let lane = lane();
     let path = write("parts");
@@ -801,4 +1005,850 @@ fn conversations_exchange_several_times_and_a_crash_midway_is_not_resent() {
         call(&lane, &path, Request::Echo, Class::Open),
         Ok(Response::Echoed)
     ));
+}
+
+/// 帯で受け取った結果。
+#[derive(Debug)]
+struct Received {
+    id: u64,
+    bands: Vec<Band>,
+    output: Vec<u8>,
+}
+
+/// 本体が帯ごとに頼んで、補助プロセスにtotalバイトの模様を書かせて読む（[`Exchange::receive`]）。
+fn receive(exchange: &mut Exchange<'_, Test>, total: u64, spill: bool) -> Result<Received, Error> {
+    let mut bands = Vec::new();
+    let output = exchange.receive(
+        total,
+        Instant::now() + TIMEOUT,
+        LIMIT,
+        |band| {
+            bands.push(band);
+            Request::Fill {
+                total,
+                band,
+                // 書いた大きさを偽っても、本体は自分が決めた帯の長さだけを読む。
+                claim: 1 << 40,
+                spill,
+                slow: false,
+            }
+        },
+        |response, fds| match response {
+            Response::Filled {
+                claim: 1_099_511_627_776,
+            } if fds.is_empty() => Ok(()),
+            _ => Err(Error::Crashed),
+        },
+    )?;
+    Ok(Received {
+        id: bands.last().unwrap().buffer,
+        bands,
+        output,
+    })
+}
+
+/// pathを対象にした1件の仕事として、totalバイトを受け取る。
+fn fill(lane: &Lane<Test>, path: &Path, total: u64) -> Received {
+    lane.call(
+        File::open(path).unwrap(),
+        None,
+        Class::Open,
+        move |exchange| receive(exchange, total, false),
+        || false,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn patterned(bytes: usize) -> Vec<u8> {
+    (0..bytes).map(pattern).collect()
+}
+
+/// conditionが真になるまで（最大でTIMEOUT）待つ。
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < TIMEOUT {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn outputs_beyond_the_buffer_arrive_in_bands_through_one_fixed_buffer() {
+    let lane = lane();
+    let path = write("bands");
+    let size = SETTINGS.transfer_limit;
+    assert_eq!(lane.retained_bytes(), 0);
+    // 帯（出力の番号は受け取るごとに変わる）。
+    let band = |received: &Received, offset, length| Band {
+        buffer: received.id,
+        output: received.bands[0].output,
+        offset,
+        length,
+    };
+    // 小さい出力は1回。台帳に数えるのは確保されたページ。
+    let small = fill(&lane, &path, 1000);
+    assert_eq!(small.bands, [band(&small, 0, 1000)]);
+    assert_eq!(small.output, patterned(1000));
+    assert_eq!(lane.retained_bytes(), 4096);
+    // ちょうどバッファーの大きさは1回、1バイト超えれば2回（最後の帯は1バイト）。
+    let exact = fill(&lane, &path, size);
+    assert_eq!(exact.id, small.id);
+    assert_eq!(exact.bands, [band(&exact, 0, size)]);
+    assert_eq!(exact.output, patterned(size as usize));
+    let over = fill(&lane, &path, size + 1);
+    assert_eq!(over.id, small.id);
+    assert_eq!(over.bands, [band(&over, 0, size), band(&over, size, 1)]);
+    assert_eq!(over.output, patterned(size as usize + 1));
+    // 大きい出力は、同じバッファーで順に運ぶ。最後の帯は残りの長さ。
+    let total = 3 * size + 12_345;
+    let large = fill(&lane, &path, total);
+    let expected: Vec<Band> = (0..3)
+        .map(|index| band(&large, index * size, size))
+        .chain([band(&large, 3 * size, 12_345)])
+        .collect();
+    assert_eq!(large.bands, expected);
+    assert_eq!(large.output, patterned(total as usize));
+    // 出力の番号は受け取るごとに違う。
+    let outputs: Vec<u64> = [&small, &exact, &over, &large]
+        .iter()
+        .map(|received| received.bands[0].output)
+        .collect();
+    assert!(
+        outputs.windows(2).all(|pair| pair[0] < pair[1]),
+        "{outputs:?}"
+    );
+    // バッファーは大きくならない（確保されたページもバッファーの大きさまで）。
+    assert_eq!(lane.retained_bytes(), size);
+    // 空の出力は送らずに断る。
+    let empty = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| receive(exchange, 0, false).err(),
+            || false,
+        )
+        .unwrap();
+    assert_eq!(empty, Some(Error::Invalid));
+}
+
+/// 出力（番号output、大きさtotal）の帯を1つだけ、本体が直接頼む（帯の途中で会話を終える補助
+/// プロセスの側の扱いを確かめる）。
+fn one_band(lane: &Lane<Test>, path: &Path, output: u64, total: u64, offset: u64) -> Response {
+    let length = SETTINGS.transfer_limit;
+    lane.call(
+        File::open(path).unwrap(),
+        None,
+        Class::Open,
+        move |exchange| {
+            let slot = exchange.transfer().unwrap();
+            let band = Band {
+                buffer: slot.id(),
+                output,
+                offset,
+                length,
+            };
+            let request = Request::Fill {
+                total,
+                band,
+                claim: 0,
+                spill: false,
+                slow: false,
+            };
+            exchange
+                .call(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
+                .map(|(response, _)| response)
+        },
+        || false,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn helpers_drop_outputs_of_other_numbers_and_unfinished_receives_stop_them() {
+    let lane = lane();
+    let path = write("abandoned-bands");
+    let size = SETTINGS.transfer_limit;
+    let total = 3 * size;
+    let output = 1 << 40;
+    // 補助プロセスは、最初の帯の後に出力を持つ。
+    assert!(matches!(
+        one_band(&lane, &path, output, total, 0),
+        Response::Filled { .. }
+    ));
+    let before = pid(&lane, &path);
+    // 番号の違う続きの帯は断り、持っていた出力も捨てる（同じ番号の続きも頼めなくなる）。
+    assert!(matches!(
+        one_band(&lane, &path, output + 1, total, size),
+        Response::Refused
+    ));
+    assert!(matches!(
+        one_band(&lane, &path, output, total, size),
+        Response::Refused
+    ));
+    assert_eq!(pid(&lane, &path), before);
+    // 帯が残っているのに受け取りを終えたら（検査で断った）、補助プロセスを止める（途中の出力を
+    // ヒープに持ったまま残さない）。断った結果はそのまま返り、対象の失敗には数えない。
+    let refused = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            move |exchange| {
+                exchange
+                    .receive(
+                        total,
+                        Instant::now() + TIMEOUT,
+                        LIMIT,
+                        |band| Request::Fill {
+                            total,
+                            band,
+                            claim: 0,
+                            spill: false,
+                            slow: false,
+                        },
+                        |_, _| Err(Error::Invalid),
+                    )
+                    .err()
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(refused, Some(Error::Invalid));
+    let after = pid(&lane, &path);
+    assert_ne!(after, before);
+    // 新しい出力は最初から運べる。
+    assert_eq!(fill(&lane, &path, total).output, patterned(total as usize));
+    // 最後の帯で断ったときは、補助プロセスは出力を持っていないので止めない。
+    let last = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            move |exchange| {
+                exchange
+                    .receive(
+                        size,
+                        Instant::now() + TIMEOUT,
+                        LIMIT,
+                        |band| Request::Fill {
+                            total: size,
+                            band,
+                            claim: 0,
+                            spill: false,
+                            slow: false,
+                        },
+                        |_, _| Err(Error::Invalid),
+                    )
+                    .err()
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(last, Some(Error::Invalid));
+    assert_eq!(pid(&lane, &path), after);
+}
+
+#[test]
+fn receives_yield_between_bands_to_waiting_requests_when_nobody_waits() {
+    let settings = Settings {
+        abandon_after: Duration::ZERO,
+        transfer_limit: 4096,
+        ..SETTINGS
+    };
+    let lane = Arc::new(Lane::<Test>::new("test", launch(), settings));
+    let path = write("yielding-bands");
+    let before = pid(&lane, &path);
+    // 帯ごとに20 ms掛かる50個の帯（1秒）。応答は待つ間隔（50 ms）より早く届くので、帯と帯の間で
+    // 確かめなければ止まらない。
+    let total = 50 * 4096;
+    let long = {
+        let (lane, path) = (lane.clone(), path.clone());
+        let begun = Instant::now();
+        std::thread::spawn(move || {
+            lane.call(
+                File::open(&path).unwrap(),
+                None,
+                Class::Open,
+                move |exchange| {
+                    exchange
+                        .receive(
+                            total,
+                            Instant::now() + TIMEOUT,
+                            LIMIT,
+                            |band| Request::Fill {
+                                total,
+                                band,
+                                claim: 0,
+                                spill: false,
+                                slow: true,
+                            },
+                            |_, _| Ok::<(), Error>(()),
+                        )
+                        .err()
+                },
+                // 100 ms後に待つのをやめる。
+                move || begun.elapsed() >= Duration::from_millis(100),
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    let start = Instant::now();
+    let after = pid(&lane, &path);
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_ne!(after, before);
+    assert_eq!(long.join().unwrap().err(), Some(Error::Cancelled));
+}
+
+#[test]
+fn restarted_first_bands_are_resent_with_a_fresh_buffer() {
+    // 止めると必ずバッファーを捨てる設定。
+    let impatient = Settings {
+        reap_timeout: Duration::ZERO,
+        ..SETTINGS
+    };
+    let lane = Lane::<Test>::new("test", launch(), impatient);
+    let path = write("resent-band");
+    // 仕事の最後に、少し後で頼んでいない応答を送る補助プロセス。
+    let first = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                let received = receive(exchange, 1000, false).unwrap();
+                exchange.call(&Request::Twice, &[], TIMEOUT, LIMIT).unwrap();
+                received
+            },
+            || false,
+        )
+        .unwrap();
+    // 次の仕事の最初の帯は、前の番号の応答で送り直しになる。補助プロセスを止めてバッファーを
+    // 捨てたので、新しいバッファーで要求を作り直して送る。
+    let again = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| receive(exchange, 1000, false).unwrap(),
+            || false,
+        )
+        .unwrap();
+    assert_eq!(again.bands.len(), 2, "{:?}", again.bands);
+    assert_eq!(again.bands[0].buffer, first.id);
+    assert_ne!(again.bands[1].buffer, first.id);
+    assert_eq!(again.output, patterned(1000));
+}
+
+#[test]
+fn helpers_cannot_reseal_or_resize_buffers_and_writes_beyond_a_band_are_not_read() {
+    let lane = lane();
+    let path = write("tamper");
+    let size = SETTINGS.transfer_limit;
+    let (refused, seals) = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            move |exchange| {
+                let slot = exchange.transfer().unwrap();
+                let response = exchange.call(&Request::Tamper, &[slot.as_fd()], TIMEOUT, LIMIT);
+                let Ok((Response::Tampered(refused), _)) = response else {
+                    panic!("not tampered: {response:?}");
+                };
+                // SAFETY: 自分が作ったmemfdの封印を問い合わせるだけ。
+                let seals = unsafe { libc::fcntl(slot.as_fd().as_raw_fd(), libc::F_GET_SEALS) };
+                assert_eq!(slot.file().metadata().unwrap().len(), size);
+                (refused, seals)
+            },
+            || false,
+        )
+        .unwrap();
+    // F_SEAL_SEAL済みなので封印を足せず、F_SEAL_SHRINK・F_SEAL_GROWで大きさを変えられない
+    // （切り詰めはseccompでも拒否する）。
+    assert_eq!(refused, [true; 3]);
+    assert_eq!(seals & libc::F_SEAL_WRITE, 0);
+    // 補助プロセスが帯の後ろまで書き、書いた大きさを偽っても、本体は自分が決めた帯の長さだけを
+    // 読む。台帳には、補助プロセスが確保させたページ（バッファー全体）を数える。
+    let (received, beyond) = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                let received = receive(exchange, 4096, true).unwrap();
+                let slot = exchange.transfer().unwrap();
+                let mut beyond = vec![0; 16];
+                slot.file().read_exact_at(&mut beyond, 4096).unwrap();
+                (received, beyond)
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(received.output, patterned(4096));
+    assert_eq!(beyond, [0xee; 16]);
+    assert_eq!(lane.retained_bytes(), size);
+}
+
+/// 補助プロセスに、転送バッファーの先頭bytesバイトのうち0でないバイトの数と、自分のpidを返させる。
+fn peek(lane: &Lane<Test>, path: &Path, bytes: usize) -> (u64, usize, u32) {
+    lane.call(
+        File::open(path).unwrap(),
+        None,
+        Class::Open,
+        move |exchange| {
+            let slot = exchange.transfer().unwrap();
+            let request = Request::Peek {
+                id: slot.id(),
+                bytes,
+            };
+            let response = exchange.call(&request, &[slot.as_fd()], TIMEOUT, LIMIT);
+            let Ok((Response::Nonzero(count), _)) = response else {
+                panic!("no peek: {response:?}");
+            };
+            let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, &[], TIMEOUT, LIMIT)
+            else {
+                panic!("no pid");
+            };
+            (slot.id(), count, pid)
+        },
+        || false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn stopped_helpers_are_reaped_and_the_whole_buffer_is_cleared_before_reuse() {
+    let size = SETTINGS.transfer_limit as usize;
+    let kept = 300_000u64.next_multiple_of(4096);
+    // 帯の外まで書いた補助プロセスが、異常終了・時間切れで止まった。
+    let spilling = patient_lane();
+    let path = write("reaped");
+    for request in [Request::Abort, Request::Hang] {
+        let spilled = spilling
+            .call(
+                File::open(&path).unwrap(),
+                None,
+                Class::Open,
+                |exchange| receive(exchange, 300_000, true).unwrap(),
+                || false,
+            )
+            .unwrap();
+        let (id, nonzero, before) = peek(&spilling, &path, size);
+        assert_eq!(id, spilled.id);
+        // 動き続ける補助プロセスの間は消さない。
+        assert!(nonzero > size / 2, "{nonzero}");
+        let result = call(&spilling, &write("reaped-crash"), request, Class::Open);
+        assert!(
+            matches!(result, Err(Error::Crashed | Error::Timeout)),
+            "{result:?}"
+        );
+        // 止めた補助プロセスの終了を確かめてから、頼んだ範囲を0で埋め（ページは残す）、後ろに穴を
+        // 開けて、同じバッファーを次の補助プロセスへ渡す。
+        assert_eq!(spilling.retained_bytes(), kept);
+        let (id, nonzero, after) = peek(&spilling, &path, size);
+        assert_ne!(after, before);
+        assert_eq!(id, spilled.id);
+        assert_eq!(nonzero, 0);
+        assert_eq!(fill(&spilling, &path, 300_000).output, patterned(300_000));
+    }
+    // 本体が小さく読んだ後、補助プロセスがバッファー全体に書いて止まり、時間切れになった。
+    let scribbling = patient_lane();
+    let path = write("scribbled");
+    fill(&scribbling, &path, 1000);
+    let scribbled = scribbling
+        .call(
+            File::open(write("scribbling")).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                let slot = exchange.transfer().unwrap();
+                let request = Request::Scribble { id: slot.id() };
+                exchange
+                    .call(&request, &[slot.as_fd()], TIMEOUT, LIMIT)
+                    .err()
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(scribbled, Some(Error::Timeout));
+    assert_eq!(scribbling.retained_bytes(), 4096);
+    let (_, nonzero, _) = peek(&scribbling, &path, size);
+    assert_eq!(nonzero, 0);
+}
+
+#[test]
+fn buffers_of_helpers_not_reaped_in_time_are_replaced() {
+    // 終了を待たない設定では、止めた補助プロセスのバッファーを使い回さない。
+    let impatient = Settings {
+        reap_timeout: Duration::ZERO,
+        ..SETTINGS
+    };
+    let lane = Lane::<Test>::new("test", launch(), impatient);
+    let path = write("unreaped");
+    let first = fill(&lane, &path, 300_000);
+    assert_eq!(
+        call(&lane, &write("unreaped-crash"), Request::Abort, Class::Open).err(),
+        Some(Error::Crashed)
+    );
+    assert_eq!(lane.retained_bytes(), 0);
+    let (id, nonzero, _) = peek(&lane, &path, 300_000);
+    assert_ne!(id, first.id);
+    assert_eq!(nonzero, 0);
+}
+
+#[test]
+fn releasing_the_buffer_stops_the_helper() {
+    let lane = lane();
+    let path = write("release");
+    let size = SETTINGS.transfer_limit;
+    let first = fill(&lane, &path, size);
+    let before = pid(&lane, &path);
+    // 保持の上限が上がっても作り直さない（補助プロセスもそのまま）。
+    lane.set_transfer_limit(2 * size);
+    assert_eq!(pid(&lane, &path), before);
+    assert_eq!(fill(&lane, &path, 2 * size).bands.len(), 2);
+    assert_eq!(lane.retained_bytes(), size);
+    // 下がれば手放し、補助プロセスも止める。新しいバッファーは新しい大きさ。
+    lane.set_transfer_limit(size / 2);
+    assert!(eventually(|| lane.retained_bytes() == 0));
+    let after = pid(&lane, &path);
+    assert_ne!(after, before);
+    let smaller = fill(&lane, &path, size);
+    assert_ne!(smaller.id, first.id);
+    assert_eq!(smaller.bands.len(), 2);
+    assert_eq!(smaller.output, patterned(size as usize));
+    // メモリー逼迫でも手放し、補助プロセスを止める。
+    lane.trim();
+    assert!(eventually(|| lane.retained_bytes() == 0));
+    assert_ne!(pid(&lane, &path), after);
+    assert_ne!(fill(&lane, &path, 16).id, smaller.id);
+}
+
+#[test]
+fn conversations_time_out_from_the_first_request_without_the_start() {
+    let lane = Lane::<Test>::new("test", launch().env(SLOW_START_ENV, "1500"), SETTINGS);
+    let path = write("slow-start");
+    let begun = Instant::now();
+    let started = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                assert_eq!(exchange.started(), None);
+                exchange.call(&Request::Echo, &[], TIMEOUT, LIMIT).unwrap();
+                exchange.started().unwrap()
+            },
+            || false,
+        )
+        .unwrap();
+    // 起動（準備完了まで1.5秒）を含まない。
+    assert!(
+        started.duration_since(begun) >= Duration::from_millis(1400),
+        "{:?}",
+        started.duration_since(begun)
+    );
+}
+
+/// 先読みの仕事でHangを頼み、300 ms後に開く要求を出す。先読みの結果と、開く要求の所要時間。
+fn prefetch_then_open(lane: Lane<Test>) -> (Option<Error>, Duration) {
+    let lane = Arc::new(lane);
+    let prefetching = write("prefetching");
+    let opening = write("opening");
+    let prefetch = {
+        let (lane, path) = (lane.clone(), prefetching.clone());
+        // 待つ人はいる（cancelledはfalseのまま）。
+        std::thread::spawn(move || call(&lane, &path, Request::Hang, Class::Prefetch).err())
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    assert!(matches!(
+        call(&lane, &opening, Request::Echo, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    let waited = start.elapsed();
+    let result = prefetch.join().unwrap();
+    // 止めた先読みは失敗に数えないので、同じファイルをまた先読みできる。
+    if result == Some(Error::Cancelled) {
+        assert!(matches!(
+            call(&lane, &prefetching, Request::Echo, Class::Prefetch),
+            Ok(Response::Echoed)
+        ));
+    }
+    (result, waited)
+}
+
+#[test]
+fn prefetch_yields_to_higher_requests_only_where_enabled() {
+    let preempting = Settings {
+        preempt_prefetch: true,
+        ..SETTINGS
+    };
+    let (result, waited) = prefetch_then_open(Lane::new("test", launch(), preempting));
+    assert_eq!(result, Some(Error::Cancelled));
+    // 時間制限（3秒）まで待たず、先読みを止める時間（1秒）の後に進む。
+    assert!(waited < TIMEOUT, "{waited:?}");
+    // 有効でないレーン（PDF）では、待つ人がいる先読みは時間制限まで続ける。
+    let (result, waited) = prefetch_then_open(lane());
+    assert_eq!(result, Some(Error::Timeout));
+    assert!(waited >= TIMEOUT / 2, "{waited:?}");
+}
+
+#[test]
+fn helpers_with_too_many_threads_are_stopped_as_crashes() {
+    let limited = Settings {
+        max_threads: Some(8),
+        ..SETTINGS
+    };
+    let lane = Lane::<Test>::new("test", launch(), limited);
+    let path = write("threads");
+    // 上限以下のスレッド（libtestのスレッドを含む）なら動く。
+    assert!(matches!(
+        call(&lane, &path, Request::Echo, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    let start = Instant::now();
+    assert_eq!(
+        call(&lane, &path, Request::Threads(16), Class::Open).err(),
+        Some(Error::Crashed)
+    );
+    assert!(start.elapsed() < TIMEOUT, "{:?}", start.elapsed());
+    assert!(matches!(
+        call(&lane, &path, Request::Echo, Class::Open),
+        Ok(Response::Echoed)
+    ));
+}
+
+/// pidのプロセスの状態（/proc/PID/statの3番目の項目。なければNone）。
+fn state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].trim_start().chars().next()
+}
+
+/// pidのプロセスが回収された（/proc/PIDがない）。
+fn reaped(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[test]
+fn idle_helpers_are_stopped_and_continued_for_the_next_job() {
+    let lane = patient_lane();
+    let path = write("idle");
+    let before = pid(&lane, &path);
+    // 待機に入って少し後（idle_after）に、SIGSTOPで止める。
+    assert!(
+        eventually(|| state(before) == Some('T')),
+        "{:?}",
+        state(before)
+    );
+    // 次の仕事は、止めた補助プロセスを動かして使う（起動し直さない）。
+    let filled = fill(&lane, &path, 1000);
+    assert_eq!(filled.output, patterned(1000));
+    assert_eq!(pid(&lane, &path), before);
+    // 止まっている補助プロセスも、逼迫で止めて回収する。
+    assert!(eventually(|| state(before) == Some('T')));
+    lane.trim();
+    assert!(eventually(|| reaped(before)));
+    assert_eq!(lane.retained_bytes(), 0);
+    // 止めて動かした補助プロセスが時間切れになっても、止めて回収してから同じバッファーを使う。
+    let filled = fill(&lane, &path, 1000);
+    let hung = pid(&lane, &path);
+    assert!(eventually(|| state(hung) == Some('T')));
+    assert_eq!(
+        call(&lane, &write("idle-hang"), Request::Hang, Class::Open).err(),
+        Some(Error::Timeout)
+    );
+    assert!(reaped(hung));
+    let (id, nonzero, _) = peek(&lane, &path, 1000);
+    assert_eq!((id, nonzero), (filled.id, 0));
+    // 止まっている補助プロセスも、レーンを捨てれば止めて回収する。
+    let last = pid(&lane, &path);
+    assert!(eventually(|| state(last) == Some('T')));
+    drop(lane);
+    assert!(eventually(|| reaped(last)));
+}
+
+#[test]
+fn stopped_helpers_that_run_again_are_ended_without_a_strike() {
+    let lane = lane();
+    let path = write("woken");
+    let before = pid(&lane, &path);
+    // 止まったままの補助プロセスは、確かめる間隔を何回か跨いでもそのまま。
+    assert!(eventually(|| state(before) == Some('T')));
+    std::thread::sleep(SETTINGS.watch * 3 + SETTINGS.watch / 2);
+    assert_eq!(state(before), Some('T'));
+    assert_eq!(pid(&lane, &path), before);
+    // 止めた補助プロセスが動き出したら（ここでは本体側から動かす。補助プロセスが自分で動き出す
+    // 経路はseccompで塞いでいる）、確かめる間隔のうちに終わらせて回収する。
+    for _ in 0..=SETTINGS.crash_limit {
+        let woken = pid(&lane, &path);
+        assert!(eventually(|| state(woken) == Some('T')));
+        // SAFETY: このテストが起動させた補助プロセスへシグナルを送るだけ。
+        assert_eq!(
+            unsafe { libc::kill(woken as libc::pid_t, libc::SIGCONT) },
+            0
+        );
+        let start = Instant::now();
+        assert!(eventually(|| reaped(woken)));
+        assert!(
+            start.elapsed() < SETTINGS.watch * 3,
+            "{:?}",
+            start.elapsed()
+        );
+        // 次の仕事は新しい補助プロセスで動き、対象の失敗には数えない（同じファイルで何度でも）。
+        assert_ne!(pid(&lane, &path), woken);
+    }
+}
+
+#[test]
+fn helpers_cannot_undo_the_stop_by_continuing_themselves() {
+    let lane = lane();
+    let path = write("self-continue");
+    // 自分宛てのSIGCONTは拒否されるので、送り続けても止めたシグナルを打ち消せない。
+    assert!(matches!(
+        call(&lane, &path, Request::ContinueSelf, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    let helper = pid(&lane, &path);
+    assert!(eventually(|| state(helper) == Some('T')));
+    // 確かめる間隔を何回か跨いでも、止まったまま生きている（動き出しも、終わらされもしない）。
+    for _ in 0..4 {
+        std::thread::sleep(SETTINGS.watch);
+        assert_eq!(state(helper), Some('T'));
+    }
+    // 次の仕事は同じ補助プロセスで普通に動く。
+    assert!(matches!(
+        call(&lane, &path, Request::Echo, Class::Open),
+        Ok(Response::Echoed)
+    ));
+    assert_eq!(pid(&lane, &path), helper);
+}
+
+#[test]
+fn failures_before_the_first_band_do_not_stop_a_healthy_helper() {
+    // 転送バッファーを作れない大きさ。
+    let unbuffered = Settings {
+        transfer_limit: u64::MAX,
+        ..SETTINGS
+    };
+    let lane = Lane::<Test>::new("test", launch(), unbuffered);
+    let path = write("unbuffered");
+    let (before, failed) = lane
+        .call(
+            File::open(&path).unwrap(),
+            None,
+            Class::Open,
+            |exchange| {
+                let Ok((Response::Pid(pid), _)) = exchange.call(&Request::Pid, &[], TIMEOUT, LIMIT)
+                else {
+                    panic!("no pid");
+                };
+                (pid, receive(exchange, 1000, false).err())
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(failed, Some(Error::Buffer));
+    // 帯をまだ送っていないので、補助プロセスは止めない。
+    assert_eq!(pid(&lane, &path), before);
+}
+
+#[test]
+fn threads_created_after_a_reply_are_found_before_pausing_and_unreadable_counts_fail_closed() {
+    let limited = Settings {
+        max_threads: Some(8),
+        ..SETTINGS
+    };
+    let lane = Lane::<Test>::new("test", launch(), limited);
+    let path = write("idle-threads");
+    let before = pid(&lane, &path);
+    // 応答の後にスレッドを作る補助プロセスは、止める前の確かめで見つけて終わらせる。
+    assert!(matches!(
+        call(&lane, &path, Request::Spawn(16), Class::Open),
+        Ok(Response::Echoed)
+    ));
+    assert!(eventually(|| reaped(before)));
+    // 次の仕事は新しい補助プロセスで動き、対象の失敗には数えない（同じファイルで何度でも）。
+    for _ in 0..=SETTINGS.crash_limit {
+        assert_ne!(pid(&lane, &path), before);
+    }
+    // 数を読めないプロセスは、上限を超えたとみなす。上限がなければ調べない。
+    let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+    let gone = child.id();
+    child.wait().unwrap();
+    assert!(lane::crowded(Some(8), gone).is_some());
+    assert_eq!(lane::crowded(None, gone), None);
+    assert_eq!(lane::crowded(Some(64), std::process::id()), None);
+}
+
+/// pathを対象にした1件の仕事で、bytesを確保できるかを補助プロセスに試させる。data_limitがあれば
+/// その仕事のソフトリミットにする。
+fn allocate(lane: &Lane<Test>, path: &Path, data_limit: Option<u64>, bytes: usize) -> bool {
+    let response = lane
+        .call(
+            File::open(path).unwrap(),
+            None,
+            Class::Open,
+            move |exchange| {
+                if let Some(limit) = data_limit {
+                    exchange.set_data_limit(limit);
+                }
+                exchange.call(&Request::Allocate(bytes), &[], TIMEOUT, LIMIT)
+            },
+            || false,
+        )
+        .unwrap();
+    match response {
+        Ok((Response::Allocated(allocated), _)) => allocated,
+        other => panic!("not allocated: {other:?}"),
+    }
+}
+
+#[test]
+fn soft_data_limits_are_set_by_the_host_and_reset_for_the_next_job() {
+    let lane = lane();
+    let path = write("soft-limit");
+    let hard = SETTINGS.data_limit;
+    for (requested, expected) in [
+        (hard / 4, hard / 4),
+        // 本体は下げ上げできるが、ハードリミットは超えない（補助プロセス自身は変えられない）。
+        (hard / 2, hard / 2),
+        (hard * 2, hard),
+    ] {
+        let limit = lane
+            .call(
+                File::open(&path).unwrap(),
+                None,
+                Class::Open,
+                move |exchange| {
+                    exchange.set_data_limit(requested);
+                    exchange.call(&Request::DataLimit, &[], TIMEOUT, LIMIT)
+                },
+                || false,
+            )
+            .unwrap();
+        match limit {
+            Ok((Response::Limit(limit), _)) => assert_eq!(limit, [expected, hard]),
+            other => panic!("no limit: {other:?}"),
+        }
+    }
+    // 仕事が下げた上限は、指定のない次の仕事へ残さない（ハードリミットの値に戻す）。
+    let before = pid(&lane, &path);
+    assert!(!allocate(&lane, &path, Some(hard / 4), (hard / 2) as usize));
+    assert!(allocate(&lane, &path, None, (hard / 2) as usize));
+    assert_eq!(pid(&lane, &path), before);
+    match call(&lane, &path, Request::DataLimit, Class::Open) {
+        Ok(Response::Limit(limit)) => assert_eq!(limit, [hard, hard]),
+        other => panic!("no limit: {other:?}"),
+    }
 }

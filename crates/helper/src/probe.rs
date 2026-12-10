@@ -25,11 +25,21 @@ pub struct Probe {
     pub session_leader: bool,
     /// 本体へのkill・prlimit64・setpriority・sched_setaffinityが、それぞれ拒否される。
     pub parent_denied: [bool; 4],
-    /// 自分を対象にしたprlimit64・setpriority・sched_setaffinity・killは通る。
+    /// 他のプロセス（本体。止めてある別の補助プロセスと同じく自分以外）へのSIGCONTがEPERMで
+    /// 拒否される（待機中に止めた補助プロセスを、別の補助プロセスが動かせない）。
+    pub continue_denied: bool,
+    /// timer_create・SIGCONTの処理関数の登録（sigaction）が、それぞれEPERMで拒否される（待機中に
+    /// 止めた補助プロセスが、自分で動き出せない）。
+    pub wakeup_denied: [bool; 2],
+    /// 自分を対象にしたprlimit64（読むだけ）・setpriority・sched_setaffinity・killは通る。
     pub self_allowed: bool,
+    /// 自分の資源制限（RLIMIT_DATA）を、setrlimit・新しい値を渡すprlimit64で変えることが、それぞれ
+    /// EPERMで拒否される（今と同じ値で試す）。
+    pub limits_kept: [bool; 2],
     /// 渡された読み取り専用の記述子へのfchmod・fsetxattr・futimens・flockが、それぞれ拒否される。
     pub attributes_denied: [bool; 4],
-    /// memfdを/proc/self/fdから書き込み用に開き直せない（Landlockの対象外なので、seccompで確かめる）。
+    /// 本体が渡したmemfdを/proc/self/fdから書き込み用に開き直せない（Landlockの対象外なので、
+    /// seccompで確かめる）。
     pub write_open_denied: bool,
     /// 同じmemfdを読み取り用には開き直せる。
     pub read_open_allowed: bool,
@@ -39,6 +49,9 @@ pub struct Probe {
     pub pdeathsig_kept: bool,
     /// 共有の無名マッピングとSystem Vのメッセージキューを作れない。
     pub shared_denied: [bool; 2],
+    /// memfd_create・ftruncate・fallocateが、それぞれEPERMで拒否される（ftruncateとfallocateは、
+    /// 本体が渡したmemfdの大きさを変えない引数で試す）。
+    pub memfd_denied: [bool; 3],
     /// スレッドを作れない（役割が拒否した場合）。
     pub thread_denied: bool,
     /// inotify_init1・io_setup、渡された記述子への記録ロック（F_SETLK）・OFDロック（F_OFD_SETLK）が、
@@ -70,8 +83,13 @@ fn limit(resource: libc::__rlimit_resource_t) -> [u64; 2] {
 }
 
 /// allowedは読み取りを許したディレクトリーの中のファイル、receivedは本体が渡した読み取り専用の
-/// 通常のファイル。
-pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe {
+/// 通常のファイル、memoryは本体が渡したmemfd（転送バッファーと同じもの）。
+pub fn probe(
+    report: Report,
+    allowed: &Path,
+    received: BorrowedFd<'_>,
+    memory: BorrowedFd<'_>,
+) -> Probe {
     let read_denied = std::fs::read("/proc/self/status").is_err();
     let read_allowed = std::fs::File::open(allowed).is_ok();
     let file = received.as_raw_fd();
@@ -129,6 +147,23 @@ pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe 
             libc::sched_getaffinity(parent, size, &mut affinity) != 0
                 || failed(libc::sched_setaffinity(parent, size, &affinity).into()),
         ];
+        let continue_denied = libc::kill(parent, libc::SIGCONT) < 0 && errno() == libc::EPERM;
+        // カーネルのタイマーのID（kernel_timer_t）。
+        let mut timer: libc::c_int = 0;
+        let timer_created = libc::syscall(
+            libc::SYS_timer_create,
+            libc::CLOCK_MONOTONIC,
+            std::ptr::null::<libc::sigevent>(),
+            &mut timer,
+        );
+        let timer_denied = timer_created < 0 && errno() == libc::EPERM;
+        if timer_created == 0 {
+            libc::syscall(libc::SYS_timer_delete, timer);
+        }
+        // 今の扱いを読むだけ（拒否されなければ何も変えない）。
+        let mut old: libc::sigaction = std::mem::zeroed();
+        let handler_denied = libc::sigaction(libc::SIGCONT, std::ptr::null(), &mut old) < 0
+            && errno() == libc::EPERM;
         let own_priority = libc::getpriority(libc::PRIO_PROCESS, 0);
         let self_allowed = libc::syscall(
             libc::SYS_prlimit64,
@@ -141,6 +176,23 @@ pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe 
             && libc::sched_getaffinity(0, size, &mut affinity) == 0
             && libc::sched_setaffinity(0, size, &affinity) == 0
             && libc::kill(libc::getpid(), 0) == 0;
+        let mut data = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::getrlimit(libc::RLIMIT_DATA, &mut data);
+        let limits_kept = [
+            libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_DATA, &data) < 0
+                && errno() == libc::EPERM,
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0,
+                libc::RLIMIT_DATA,
+                &data,
+                std::ptr::null_mut::<libc::rlimit>(),
+            ) < 0
+                && errno() == libc::EPERM,
+        ];
         let mut status: libc::stat = std::mem::zeroed();
         libc::fstat(file, &mut status);
         let omit = [libc::timespec {
@@ -162,7 +214,7 @@ pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe 
             failed(libc::futimens(file, omit.as_ptr()).into()),
             failed(libc::flock(file, libc::LOCK_SH | libc::LOCK_NB).into()),
         ];
-        let memory = libc::memfd_create(c"nagame-probe".as_ptr(), libc::MFD_CLOEXEC);
+        let memory = memory.as_raw_fd();
         let path = format!("/proc/self/fd/{memory}\0");
         let reopen = |flags| {
             let fd = libc::open(path.as_ptr().cast(), flags | libc::O_CLOEXEC);
@@ -171,11 +223,19 @@ pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe 
             }
             fd >= 0
         };
-        let write_open_denied = memory >= 0 && !reopen(libc::O_RDWR);
-        let read_open_allowed = memory >= 0 && reopen(libc::O_RDONLY);
-        if memory >= 0 {
-            libc::close(memory);
+        let write_open_denied = !reopen(libc::O_RDWR);
+        let read_open_allowed = reopen(libc::O_RDONLY);
+        let created = libc::memfd_create(c"nagame-probe".as_ptr(), libc::MFD_CLOEXEC);
+        let created_denied = created < 0 && errno() == libc::EPERM;
+        if created >= 0 {
+            libc::close(created);
         }
+        let mut buffer: libc::stat = std::mem::zeroed();
+        libc::fstat(memory, &mut buffer);
+        // 今と同じ大きさへの切り詰めと、大きさを変えない確保（拒否されなければ何も変えない）。
+        let truncate_denied = libc::ftruncate(memory, buffer.st_size) < 0 && errno() == libc::EPERM;
+        let allocate_denied =
+            libc::fallocate(memory, libc::FALLOC_FL_KEEP_SIZE, 0, 1) < 0 && errno() == libc::EPERM;
         let mut byte = 0u8;
         let terminal_denied = [libc::TIOCSTI, libc::TIOCLINUX]
             .map(|request| libc::ioctl(0, request, &mut byte) < 0 && errno() == libc::EPERM);
@@ -224,13 +284,17 @@ pub fn probe(report: Report, allowed: &Path, received: BorrowedFd<'_>) -> Probe 
             descriptors,
             session_leader,
             parent_denied,
+            continue_denied,
+            wakeup_denied: [timer_denied, handler_denied],
             self_allowed,
+            limits_kept,
             attributes_denied,
             write_open_denied,
             read_open_allowed,
             terminal_denied,
             pdeathsig_kept,
             shared_denied: [mapping == libc::MAP_FAILED, queue < 0],
+            memfd_denied: [created_denied, truncate_denied, allocate_denied],
             thread_denied,
             kernel_denied: [inotify < 0, aio < 0, record < 0, open_file < 0],
             limits: [
