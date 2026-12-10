@@ -255,18 +255,6 @@ image-data-missing = 画像データがありません
 
 no-frames = 画像にフレームがありません
 
-heif-limit = HEIF画像の展開サイズが上限を超えています
-
-rgba-plane-missing = RGBAプレーンがありません
-
-icns-no-image = ICNSに表示できる画像がありません
-
-icon-data-corrupt = アイコンの画像データが壊れています
-
-jxl-incomplete = JPEG XLのデータが途中で終わっています
-jxl-memory-limit = JPEG XLの復号に必要なメモリーが上限（{ $limit } MiB）を超えています
-jxl-data-corrupt = JPEG XLのデータが壊れています
-
 # 読み込みの失敗（nagame_codec::Failure。src/failure.rs）。画像とPDFで共通。
 file-unreadable = ファイルを読み込めません
 file-corrupt = ファイルが壊れているか、読み込めない形式です

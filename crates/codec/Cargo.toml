@@ -10,6 +10,10 @@ publish = false
 [features]
 # テスト用の合成PDF（pdf::synthetic）。本体のテストとui-smokeが使う。
 synthetic = []
+# 試験用の異常終了。静止画の補助プロセスは、先頭が `NAGAME-FAULT-INJECTION` のファイルの形式を
+# 判定しようとすると中止する（本体の実ウィンドウのテスト（ui-smoke）が、異常終了でもその画像のエラーだけで済む
+# ことを確かめる）。製品のビルドでは有効にしない。
+fault-injection = []
 
 [dependencies]
 nagame-helper = { path = "../helper" }
@@ -21,7 +25,7 @@ libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 # 同じ読み方でヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
 hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
 # JPEG XLを復号する（libjxl/jxl-rs）。純Rustで、システムライブラリは要らない。版を固定する
-# （本体のsrc/heap.rsの上限が、このデコーダーの確保のしかたに合わせてある。段階3の間は本体も使う）。
+# （段階5で固定を緩める。docs/decode-isolation.md）。
 jxl = "=0.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

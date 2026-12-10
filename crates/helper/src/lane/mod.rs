@@ -71,8 +71,9 @@ pub struct Settings {
     pub cancel_check: Duration,
     /// 同じ対象でこの回数だけ異常終了（時間切れ）したら、再試行しない。
     pub crash_limit: u8,
-    /// 補助プロセスのメモリー上限（RLIMIT_DATA。バイト）。起動時にソフトとハードの両方に設定する。
-    /// 仕事ごとのソフトリミットは [`Exchange::set_data_limit`] で本体が設定する。
+    /// 補助プロセスのメモリー上限（RLIMIT_DATA。バイト）の初期値。起動時にソフトとハードの両方に
+    /// 設定する。仕事ごとのソフトリミットは [`Exchange::set_data_limit`] で本体が設定する。
+    /// [`Lane::set_data_limit`] で変える。
     pub data_limit: u64,
     /// 転送バッファーの大きさ（保持の上限。バイト）の初期値。[`Lane::set_transfer_limit`] で変える。
     pub transfer_limit: u64,
@@ -141,6 +142,7 @@ pub struct Lane<P: Protocol> {
     rss: Arc<AtomicU64>,
     retained: Arc<AtomicU64>,
     transfer_limit: Arc<AtomicU64>,
+    data_limit: Arc<AtomicU64>,
     cancel_check: Duration,
 }
 
@@ -151,6 +153,7 @@ impl<P: Protocol> Lane<P> {
         let rss = Arc::<AtomicU64>::default();
         let retained = Arc::<AtomicU64>::default();
         let transfer_limit = Arc::new(AtomicU64::new(settings.transfer_limit));
+        let data_limit = Arc::new(AtomicU64::new(settings.data_limit));
         let service = Service {
             name: name.to_owned(),
             launch,
@@ -162,6 +165,8 @@ impl<P: Protocol> Lane<P> {
             trim: false,
             transfer: Retained::new(retained.clone()),
             transfer_limit: transfer_limit.clone(),
+            data_limit: data_limit.clone(),
+            start: false,
             outputs: 0,
         };
         std::thread::Builder::new()
@@ -173,7 +178,24 @@ impl<P: Protocol> Lane<P> {
             rss,
             retained,
             transfer_limit,
+            data_limit,
             cancel_check: settings.cancel_check,
+        }
+    }
+
+    /// 補助プロセスがなければ、仕事を待たずに起動しておく（最初の仕事から準備の時間を隠す）。
+    /// 起動できなければ何もしない（次の仕事で起動し直し、そこで起動の失敗として返る）。起動した
+    /// 補助プロセスは、ほかの待機中の補助プロセスと同じく止めておく。
+    pub fn start(&self) {
+        let _ = self.sender.send(Message::Start);
+    }
+
+    /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット。バイト）を変える。動いている補助
+    /// プロセスのハードリミットは上げられないので、値が変われば、処理中の仕事の後に補助プロセスを
+    /// 止める（次の仕事で新しい値で起動し直す。転送バッファーは使い回す）。
+    pub fn set_data_limit(&self, bytes: u64) {
+        if self.data_limit.swap(bytes, Ordering::Relaxed) != bytes {
+            let _ = self.sender.send(Message::Limit);
         }
     }
 
@@ -264,7 +286,9 @@ type Task<P> = Box<dyn FnOnce(Result<&mut Exchange<'_, P>, Error>) + Send>;
 enum Message<P: Protocol> {
     Job(Job<P>),
     Trim,
-    /// 転送バッファーの大きさが変わった（値は共有の場所にある）。
+    /// 補助プロセスがなければ起動しておく。
+    Start,
+    /// 転送バッファーの大きさか、メモリー上限が変わった（値は共有の場所にある）。
     Limit,
     /// ファイルの失敗の記録を消す（利用者が開き直したとき）。
     Forget(Identity),

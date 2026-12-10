@@ -17,7 +17,7 @@ pub const MIB: u64 = 1024 * 1024;
 /// この大きさまで扱う。以前の固定上限と同じ値。
 pub const FLOOR: u64 = 128 * MIB;
 /// 1辺16,384ピクセルのRGBA。単体画像はこれを超えない。
-const STILL_MAX: u64 = 16384 * 16384 * 4;
+pub const STILL_MAX: u64 = 16384 * 16384 * 4;
 /// 全フレームを保持するアニメーションは、同じ量をGPUアトラスにも載せる。
 /// GPUIからVRAMの残量を取得できないため、空きメモリーが多くてもこの量で止める。
 const RESIDENT_MAX: u64 = 1024 * MIB;
@@ -222,6 +222,16 @@ pub fn current(held: u64) -> Budget {
         system.as_ref(),
         held,
         under_pressure(),
+    ))
+}
+
+/// 逼迫していないときの予算（設定の上限から決め、空き容量と逼迫では下げない）。補助プロセスの
+/// メモリー上限（RLIMIT_DATAのハードリミット。動いている補助プロセスでは上げられない）に使う。
+pub fn base() -> Budget {
+    let system = recent_system();
+    Budget::from_total(base_total(
+        LIMIT_MIB.load(Ordering::Relaxed),
+        system.as_ref(),
     ))
 }
 

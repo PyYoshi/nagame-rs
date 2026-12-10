@@ -11,17 +11,46 @@
 """
 import os
 import argparse
+import shutil
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import headless
 
 ROOT = Path(__file__).resolve().parent.parent
+# ビューアーが待ちの時間切れで止まるときに出す行の始まり（`ui_smoke::timed_out`）。
+TIMED_OUT = 'Timed out waiting for '
+
+
+def x_windows(pid):
+    """今のDISPLAYの窓の木と、各窓の状態を標準エラーへ出す（待ちの時間切れ・異常終了の手掛かり。pidは
+    ビューアー）。xwininfo・xpropが無ければ、その分は黙って飛ばす。"""
+    def run(*command):
+        if shutil.which(command[0]) is None:
+            return None
+        try:
+            return subprocess.run(command, text=True, capture_output=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    print(f'--- X windows on {os.environ.get("DISPLAY")} (viewer pid {pid})', file=sys.stderr, flush=True)
+    tree = run('xwininfo', '-root', '-tree')
+    if tree is not None:
+        print(tree, file=sys.stderr, flush=True)
+    clients = run('xprop', '-root', '_NET_CLIENT_LIST', '_NET_CLIENT_LIST_STACKING', '_NET_ACTIVE_WINDOW')
+    if clients is None:
+        return
+    print(clients, file=sys.stderr, flush=True)
+    listed = clients.split('_NET_ACTIVE_WINDOW')[0]
+    for window in dict.fromkeys(word.rstrip(',') for word in listed.split() if word.startswith('0x')):
+        state = run('xprop', '-id', window, 'WM_STATE', '_NET_WM_STATE', 'WM_NAME', '_NET_WM_PID')
+        print(f'window {window}:\n{state}', file=sys.stderr, flush=True)
 
 
 def png(path, width, height, color, rectangles=()):
@@ -74,6 +103,7 @@ def main():
         env.pop('NAGAME_UI_WINDOW_STATE', None)
         env.pop('NAGAME_UI_ANIMATION', None)
         env.pop('NAGAME_UI_PDF', None)
+        env.pop('NAGAME_UI_STILL', None)
         env.pop('NAGAME_UI_COMPARE', None)
         env.pop('NAGAME_UI_COMPARE_LAUNCH', None)
         env.pop('NAGAME_UI_COMPARE_BAR', None)
@@ -89,18 +119,43 @@ def main():
             env.pop('WAYLAND_DISPLAY', None)
             env.pop('WAYLAND_SOCKET', None)
 
+        # Xの窓の状態は、ヘッドレスのX11で実行するときだけ出す（Waylandではビューアーの窓がXに無く、
+        # --visibleでは利用者の画面の窓を読んでしまう）。
+        x_state = not args.wayland and headless.inside()
+
         def run(paths, extra, cwd=None):
             """pathsは1つのパスか、起動引数に並べるパスのリスト。cwdは作業ディレクトリー。"""
             paths = paths if isinstance(paths, list) else [paths]
-            process = subprocess.Popen([str(binary), *map(str, paths)], env=dict(env, **extra), cwd=cwd)
+            started = time.monotonic()
+            process = subprocess.Popen([str(binary), *map(str, paths)], env=dict(env, **extra), cwd=cwd,
+                                       stderr=subprocess.PIPE, text=True, errors='replace')
+            dumped = threading.Event()
+
+            def forward():
+                # 標準エラーをそのまま流し、待ちの時間切れの行が来たら、窓がまだあるうちに状態を出す
+                # （ビューアーは時間切れの行を出した後、少し待ってから止まる）。
+                for line in process.stderr:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                    if x_state and line.startswith(TIMED_OUT) and not dumped.is_set():
+                        dumped.set()
+                        x_windows(process.pid)
+            reader = threading.Thread(target=forward, daemon=True)
+            reader.start()
             try:
                 result = process.wait(timeout=40)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 raise RuntimeError('UI check timed out: build with --features ui-smoke') from None
+            finally:
+                reader.join(timeout=15)
             if result:
+                if x_state and not dumped.is_set():
+                    x_windows(process.pid)
                 raise RuntimeError(f'Viewer exited with status {result}')
+            scenario = ','.join(key for key in extra if key.startswith('NAGAME_UI_')) or 'default'
+            print(f'TIME: {scenario} {time.monotonic() - started:.2f} s', flush=True)
 
         geometry_config = root / 'window-config'
         for mode in ('resize', 'restore', 'maximized'):
@@ -118,6 +173,16 @@ def main():
         run(images / '0000.png', {'NAGAME_UI_STRESS': '1'})
         run(source, {'NAGAME_UI_ANIMATION': '1'})
         run(source, {'NAGAME_UI_PDF': '1'})
+        # 静止画の補助プロセス: 正常・壊れた画像・展開上限を超える画像・補助プロセスを異常終了させる
+        # 画像（ui-smokeのビルドだけが持つ試験用の仕組み）・正常・正常。
+        stills = root / 'stills'
+        stills.mkdir()
+        for name in ('01.png', '05.png', '06.png'):
+            png(stills / name, 64, 48, (50, 80, 180, 255))
+        (stills / '02.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'\0' * 64)
+        png(stills / '03.png', 800, 800, (200, 40, 40, 255))
+        (stills / '04.png').write_bytes(b'NAGAME-FAULT-INJECTION' + b'\0' * 64)
+        run(stills / '01.png', {'NAGAME_UI_STILL': '1'})
         # 比較モード: 基準、矩形（10×6）と離れた1画素だけ違う現在、差分画像の組。
         shots = root / 'shots'
         shots.mkdir()

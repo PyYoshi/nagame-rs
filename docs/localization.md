@@ -10,7 +10,7 @@ Fluent形式のメッセージを、`i18n-embed` と `i18n-embed-fl` で扱う�
 - [src/i18n.rs](../src/i18n.rs): 埋め込みリソースの共有ローダー、`tr!`、言語選択、情報画面や状態表示の引数の受け渡し。
 - [Cargo.toml](../Cargo.toml): `i18n-embed 0.16`、`i18n-embed-fl 0.10`、`rust-embed 8`。解決版はCargo.lockに従う。
 
-`rust-embed` の `debug-embed` を有効にし、開発ビルドも翻訳をバイナリへ埋め込む。実行時の作業ディレクトリや翻訳ファイルの配置に依存しない。通常アプリと `decode-compare`（移行の間の計測ツール）が同じエラーメッセージを共有する。
+`rust-embed` の `debug-embed` を有効にし、開発ビルドも翻訳をバイナリへ埋め込む。実行時の作業ディレクトリや翻訳ファイルの配置に依存しない。補助プロセスは言語設定を持たず、失敗を種類（`nagame_codec::Failure`）で返し、本体が `src/failure.rs` で翻訳する。
 
 ## 比較した候補
 

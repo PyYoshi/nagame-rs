@@ -34,6 +34,11 @@ pub(super) struct Service<P: Protocol> {
     pub(super) transfer: Retained,
     /// 転送バッファーの大きさ（保持の上限）。[`super::Lane::set_transfer_limit`] が変える。
     pub(super) transfer_limit: Arc<AtomicU64>,
+    /// 補助プロセスのメモリー上限（ハードリミット）。[`super::Lane::set_data_limit`] が変える。
+    /// 動いている補助プロセスの値は `settings.data_limit`。
+    pub(super) data_limit: Arc<AtomicU64>,
+    /// 補助プロセスがなければ、仕事を待たずに起動する（[`super::Lane::start`]）。
+    pub(super) start: bool,
     /// 最後に振った出力の番号（[`Band::output`]）。
     pub(super) outputs: u64,
 }
@@ -69,12 +74,14 @@ impl From<Error> for Attempt {
 fn accept<P: Protocol>(
     queue: &mut Queue<P>,
     trim: &mut bool,
+    start: &mut bool,
     strikes: &mut Strikebook,
     message: Message<P>,
 ) {
     match message {
         Message::Job(job) => queue.push(job),
         Message::Trim => *trim = true,
+        Message::Start => *start = true,
         Message::Limit => {}
         Message::Forget(identity) => strikes.forget(identity),
     }
@@ -105,10 +112,22 @@ impl<P: Protocol> Service<P> {
                         Err(_) => return,
                     },
                 };
-                accept(&mut self.queue, &mut self.trim, &mut self.strikes, message);
+                accept(
+                    &mut self.queue,
+                    &mut self.trim,
+                    &mut self.start,
+                    &mut self.strikes,
+                    message,
+                );
             }
             while let Ok(message) = input.try_recv() {
-                accept(&mut self.queue, &mut self.trim, &mut self.strikes, message);
+                accept(
+                    &mut self.queue,
+                    &mut self.trim,
+                    &mut self.start,
+                    &mut self.strikes,
+                    message,
+                );
             }
             // 転送バッファーを手放すときは、補助プロセスも止める（手放したバッファーのマッピングを
             // 持ち続けて、RLIMIT_DATAの外でメモリーを使えるため）。バッファーを捨てるので、終了を
@@ -117,6 +136,15 @@ impl<P: Protocol> Service<P> {
             if std::mem::take(&mut self.trim) || self.transfer.exceeds(limit) {
                 self.transfer.release();
                 self.helper = None;
+            }
+            // 動いている補助プロセスのハードリミットは上げられないので、止めて次の起動で使う。
+            let data_limit = self.data_limit.load(Ordering::Relaxed);
+            if data_limit != self.settings.data_limit {
+                self.settings.data_limit = data_limit;
+                self.stop();
+            }
+            if std::mem::take(&mut self.start) && self.helper.is_none() && self.queue.is_empty() {
+                self.prestart();
             }
             if let Some(job) = self.queue.pop()
                 && !job.abandoned.load(Ordering::Relaxed)
@@ -149,6 +177,16 @@ impl<P: Protocol> Service<P> {
         };
         if running || crowded(max, helper.pid()).is_some() {
             self.stop();
+        }
+    }
+
+    /// 仕事を待たずに補助プロセスを起動する。起動できなければ（スレッドの数を監視できなければ）
+    /// 使わない。失敗は次の仕事の起動で改めて返る（ここでは記録しない）。
+    fn prestart(&mut self) {
+        if let Ok(helper) = Helper::start(&self.name, &self.launch, &self.settings)
+            && crowded(self.settings.max_threads, helper.pid()).is_none()
+        {
+            self.helper = Some(helper);
         }
     }
 
@@ -419,6 +457,7 @@ impl<'a, P: Protocol> Exchange<'a, P> {
             accept(
                 &mut service.queue,
                 &mut service.trim,
+                &mut service.start,
                 &mut service.strikes,
                 message,
             );
@@ -521,6 +560,7 @@ impl<'a, P: Protocol> Exchange<'a, P> {
             helper,
             queue,
             trim,
+            start,
             strikes,
             settings,
             ..
@@ -536,7 +576,7 @@ impl<'a, P: Protocol> Exchange<'a, P> {
         let mut over = None;
         let mut interrupt = || {
             while let Ok(message) = input.try_recv() {
-                accept(queue, trim, strikes, message);
+                accept(queue, trim, start, strikes, message);
             }
             // スレッドを作り続ける補助プロセスは、上限を超えたら（数を読めなければ）止める。
             if let Some(detail) = crowded(settings.max_threads, pid) {

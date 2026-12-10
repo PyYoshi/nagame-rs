@@ -256,18 +256,6 @@ image-data-missing = Image data is missing
 
 no-frames = The image has no frames
 
-heif-limit = HEIF image exceeds the decoded size limit
-
-rgba-plane-missing = RGBA plane is missing
-
-icns-no-image = The ICNS file has no image that can be shown
-
-icon-data-corrupt = The icon's image data is corrupt
-
-jxl-incomplete = The JPEG XL data ends before the image is complete
-jxl-memory-limit = Decoding this JPEG XL needs more memory than the limit ({ $limit } MiB)
-jxl-data-corrupt = The JPEG XL data is corrupt
-
 # Loading failures (nagame_codec::Failure, src/failure.rs), shared by images and PDF files.
 file-unreadable = The file could not be read
 file-corrupt = The file is damaged or in a format that cannot be read

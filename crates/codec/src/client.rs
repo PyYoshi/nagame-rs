@@ -15,6 +15,21 @@ use std::{
     },
 };
 
+/// F5で、異常終了・時間切れの記録を消す対象（ファイルの同一性）。対象を開く検査
+/// （[`nagame_helper::open_input`]）を通して1回だけ求め、全部の役割の `forget` へ渡す（役割ごとに
+/// 開き直さない）。開けなければ（消えたファイル等）、起動できなかった記録だけを消す。
+pub struct Target(Option<nagame_helper::Identity>);
+impl Target {
+    pub fn of(path: &Path) -> Self {
+        Self(
+            nagame_helper::open_input(path)
+                .ok()
+                .as_ref()
+                .and_then(nagame_helper::Input::identity),
+        )
+    }
+}
+
 /// 1つの役割のクライアントの、役割によらない部分。破棄するとレーンを通して補助プロセスを止める。
 pub(crate) struct RoleClient<P: Protocol> {
     /// 役割の名前（仲介スレッドと診断の出力に使う）。
@@ -23,6 +38,8 @@ pub(crate) struct RoleClient<P: Protocol> {
     settings: Settings,
     /// 転送バッファーの大きさ（保持の上限。バイト）。本体がメモリー予算から決める。
     transfer_limit: AtomicU64,
+    /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット。バイト）。
+    data_limit: AtomicU64,
     lane: OnceLock<Lane<P>>,
     /// 補助プロセスを起動できなかった。以後の要求は起動を試みずにStartupを返す（seccompを使えない
     /// 環境で、要求のたびにfork・execして失敗しない）。forget（F5）で消え、次の要求で試し直す。
@@ -39,6 +56,7 @@ impl<P: Protocol> RoleClient<P> {
             name,
             settings,
             transfer_limit: AtomicU64::new(settings.transfer_limit),
+            data_limit: AtomicU64::new(settings.data_limit),
             lane: OnceLock::new(),
             unstartable: AtomicBool::new(false),
             unavailable,
@@ -67,20 +85,8 @@ impl<P: Protocol> RoleClient<P> {
             return Err(Failure::Startup);
         }
         let file = nagame_helper::open_input(path).map_err(|_| Failure::Io)?;
-        let lane = match self.lane.get() {
-            Some(lane) => lane,
-            None => {
-                let launch = launch()?;
-                self.lane.get_or_init(|| {
-                    let settings = Settings {
-                        transfer_limit: self.transfer_limit.load(Ordering::Relaxed),
-                        ..self.settings
-                    };
-                    Lane::new(self.name, launch, settings)
-                })
-            }
-        };
-        let result = lane
+        let result = self
+            .lane(launch)?
             .call(file, part, class, work, cancelled)
             .map_err(|error| match error {
                 Error::Unavailable => self.unavailable.clone(),
@@ -92,6 +98,42 @@ impl<P: Protocol> RoleClient<P> {
             self.unstartable.store(true, Ordering::Relaxed);
         }
         result
+    }
+
+    /// レーンを返す。まだなければlaunchで起動のしかたを決めて作る（作れない理由があれば、その失敗）。
+    fn lane(&self, launch: impl FnOnce() -> Result<Launch, Failure>) -> Result<&Lane<P>, Failure> {
+        if let Some(lane) = self.lane.get() {
+            return Ok(lane);
+        }
+        let launch = launch()?;
+        Ok(self.lane.get_or_init(|| {
+            let settings = Settings {
+                transfer_limit: self.transfer_limit.load(Ordering::Relaxed),
+                data_limit: self.data_limit.load(Ordering::Relaxed),
+                ..self.settings
+            };
+            Lane::new(self.name, launch, settings)
+        }))
+    }
+
+    /// 仕事を待たずに補助プロセスを起動しておく（[`Lane::start`]）。launchは [`RoleClient::call`]
+    /// と同じ。起動できなかったことは記録しない（最初の仕事で起動し直し、そこで記録する）。
+    pub(crate) fn start(&self, launch: impl FnOnce() -> Result<Launch, Failure>) {
+        if !self.unstartable.load(Ordering::Relaxed)
+            && let Ok(lane) = self.lane(launch)
+        {
+            lane.start();
+        }
+    }
+
+    /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット。バイト）を変える。値が変われば、
+    /// 処理中の仕事の後に補助プロセスを止める（動いている補助プロセスのハードリミットは上げられない。
+    /// 次の仕事で起動し直す）。
+    pub(crate) fn set_data_limit(&self, bytes: u64) {
+        self.data_limit.store(bytes, Ordering::Relaxed);
+        if let Some(lane) = self.lane.get() {
+            lane.set_data_limit(bytes);
+        }
     }
 
     /// 転送バッファーの大きさ（保持の上限。バイト）を変える。これを超える出力は帯に分けて運ぶ。
@@ -118,13 +160,10 @@ impl<P: Protocol> RoleClient<P> {
 
     /// pathで記録した異常終了・時間切れと、補助プロセスを起動できなかったことを消し、もう一度
     /// 試せるようにする（F5）。
-    pub(crate) fn forget(&self, path: &Path) {
+    pub(crate) fn forget(&self, target: &Target) {
         self.unstartable.store(false, Ordering::Relaxed);
         if let Some(lane) = self.lane.get()
-            && let Some(identity) = nagame_helper::open_input(path)
-                .ok()
-                .as_ref()
-                .and_then(nagame_helper::Input::identity)
+            && let Some(identity) = target.0
         {
             lane.forget(identity);
         }

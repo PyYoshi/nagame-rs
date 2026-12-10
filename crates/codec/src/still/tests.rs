@@ -18,6 +18,8 @@ use std::{
 const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
 /// 制限を確かめるテスト用の役割の名前（準備は静止画の役割と同じ関数を通る）。
 const PROBE_ROLE: &str = "still-probe";
+/// 調べるたびに違う寸法を申告し、書かせた寸法のとおりに書く、うそをつく役割の名前。
+const LIAR_ROLE: &str = "still-liar";
 /// 1辺16,384ピクセルのRGBA。
 const LIMIT: u64 = 16384 * 16384 * 4;
 /// 転送バッファーを保持する上限。
@@ -32,6 +34,8 @@ fn helper_process() {
         sandbox::allow_threads();
         std::process::exit(if role == PROBE_ROLE {
             probe_role()
+        } else if role == LIAR_ROLE {
+            liar_role()
         } else {
             crate::run_helper(&role)
         });
@@ -75,6 +79,61 @@ fn probe_role() -> i32 {
                     received.as_fd(),
                     memory.as_fd(),
                 )))
+            }
+            Err(nagame_helper::Ended::Closed) => return 0,
+            Err(nagame_helper::Ended::Invalid) => return 1,
+        };
+        if connection.reply(&response, &[]).is_err() {
+            return 0;
+        }
+    }
+}
+
+/// うそをつく補助プロセス（乗っ取られたものの代わり）。n回目の「調べる」に(1＋n)×1と答え、書かせる
+/// 要求には、頼まれた寸法の白い画素を書く。
+fn liar_role() -> i32 {
+    let Some(connection) = Connection::accept() else {
+        return 2;
+    };
+    if helper::prepare(&connection).is_none() {
+        return 1;
+    }
+    let mut outgoing = nagame_helper::Outgoing::with_places(1);
+    let mut probes = 0;
+    loop {
+        let response = match connection.recv::<Request>() {
+            Ok((Request::Probe { .. }, _)) => {
+                probes += 1;
+                Response::Probed {
+                    format: "PNG".into(),
+                    width: 1 + probes,
+                    height: 1,
+                }
+            }
+            Ok((
+                Request::Decode {
+                    width,
+                    height,
+                    band,
+                    ..
+                },
+                fds,
+            )) => {
+                let total = u64::from(width) * u64::from(height) * 4;
+                let mut fds = fds.into_iter();
+                if band.offset == 0 {
+                    fds.next();
+                }
+                let white = || Ok::<_, Refused>(vec![255; total as usize]);
+                let copy = |from: &[u8], to: &mut [u8]| to.copy_from_slice(from);
+                match outgoing.write_owned(band, fds.next(), total, white, copy) {
+                    Ok(Ok(())) => Response::Decoded {
+                        width,
+                        height,
+                        micros: 0,
+                    },
+                    _ => Response::Failed(Refused::Io),
+                }
             }
             Err(nagame_helper::Ended::Closed) => return 0,
             Err(nagame_helper::Ended::Invalid) => return 1,
@@ -453,7 +512,7 @@ fn decode_as(lane: &Lane<Still>, path: &Path, size: [u32; 2]) -> Result<Vec<u8>,
 fn decoded_sizes_must_match_the_request() {
     let lane = Lane::<Still>::new(
         "still-test",
-        launch_role(ROLE).env(THREADS_ENV, "2"),
+        launch_role(ROLE).parallelism(2),
         settings(data_limit(LIMIT), TRANSFER, 2),
     );
     let folder = folder("mismatch");
@@ -467,6 +526,154 @@ fn decoded_sizes_must_match_the_request() {
     // 同じ補助プロセスで、正しい寸法なら書ける。
     let pixels = decode_as(&lane, &path, [4, 2]).unwrap();
     assert_eq!(pixels[..4], [20, 10, 250, 200]);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn decoding_with_an_earlier_probe_returns_exactly_the_probed_size() {
+    // うそをつく補助プロセス: 別の仕事で調べた寸法（2×1）で予算を決めても、調べ直す復号は別の
+    // 寸法（3×1）を返せる。調べた結果を渡す復号は、その寸法だけを読む。
+    let folder = folder("probed");
+    let path = folder.join("any.png");
+    std::fs::write(&path, b"liar").unwrap();
+    let liar = Client::new(launch_role(LIAR_ROLE), LIMIT, TRANSFER, 2);
+    let probed = liar.probe(&path, LIMIT, Class::Open, || false).unwrap();
+    assert_eq!([probed.width, probed.height], [2, 1]);
+    let decoded = liar.decode(&path, LIMIT, Class::Open, || false).unwrap();
+    assert_eq!(decoded.pixels.dimensions(), (3, 1));
+    let decoded = liar
+        .decode_probed(&path, LIMIT, Class::Open, || false, &probed)
+        .unwrap();
+    assert_eq!(decoded.pixels.dimensions(), (2, 1));
+    assert_eq!(decoded.format, "PNG");
+    // 正直な補助プロセス: 調べた後にファイルが別の寸法に変わったら、書かせずに「壊れている」。
+    let client = client();
+    halves(4, 2).save(&path).unwrap();
+    let probed = client.probe(&path, LIMIT, Class::Open, || false).unwrap();
+    let decoded = client
+        .decode_probed(&path, LIMIT, Class::Open, || false, &probed)
+        .unwrap();
+    assert_eq!(decoded.pixels.dimensions(), (4, 2));
+    assert_eq!(decoded.pixels, decode(&client, &path).unwrap().pixels);
+    halves(5, 2).save(&path).unwrap();
+    let Err(Failure::Corrupt(Some(detail))) =
+        client.decode_probed(&path, LIMIT, Class::Open, || false, &probed)
+    else {
+        panic!("expected a mismatch");
+    };
+    assert!(detail.contains("5×2"), "{detail}");
+    // 調べた寸法が展開上限を超えれば、書かせずに上限のエラーにする。
+    assert_eq!(
+        client
+            .decode_probed(&path, 4 * 2 * 4 - 1, Class::Open, || false, &probed)
+            .err(),
+        Some(Failure::Limit(4 * 2 * 4 - 1))
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn probed_sizes_out_of_range_fail_before_any_request() {
+    // 起動できない補助プロセス: 検査を通らない寸法なら、起動も要求もせずに失敗する。
+    let folder = folder("probed-range");
+    let path = folder.join("any.png");
+    halves(4, 2).save(&path).unwrap();
+    let client = Client::new(Launch::new("/nonexistent/nagame"), LIMIT, TRANSFER, 2);
+    let sized = |width, height| Probed {
+        format: "PNG".into(),
+        width,
+        height,
+    };
+    let decode = |probed: Probed, limit| {
+        client
+            .decode_probed(&path, limit, Class::Open, || false, &probed)
+            .err()
+    };
+    assert_eq!(decode(sized(0, 2), LIMIT), Some(Failure::Size));
+    assert_eq!(decode(sized(4, 0), LIMIT), Some(Failure::Size));
+    assert_eq!(
+        decode(sized(MAX_SIDE + 1, 1), LIMIT),
+        Some(Failure::Oversize)
+    );
+    assert_eq!(
+        decode(sized(1, MAX_SIDE + 1), LIMIT),
+        Some(Failure::Oversize)
+    );
+    assert_eq!(decode(sized(4, 2), 31), Some(Failure::Limit(31)));
+    // 範囲内なら、起動しようとして起動の失敗になる（上の失敗は起動の前だった）。
+    assert_eq!(decode(sized(4, 2), LIMIT), Some(Failure::Startup));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn gifs_are_returned_probed_and_other_formats_decoded() {
+    let folder = folder("unless");
+    let client = client();
+    let gif = folder.join("moving.gif");
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]))
+        .save_with_format(&gif, ImageFormat::Gif)
+        .unwrap();
+    // GIFは書かせずに、調べた結果を返す。
+    let Ok(Err(probed)) = client.decode_unless(&gif, LIMIT, Class::Open, || false, Probed::is_gif)
+    else {
+        panic!("a GIF must be returned probed");
+    };
+    assert_eq!(
+        (probed.format.as_str(), probed.width, probed.height),
+        ("GIF", 3, 2)
+    );
+    // 名前が `.gif` でも中身がPNGなら、復号する（判定は中身による）。
+    let named = folder.join("named.gif");
+    halves(4, 2)
+        .save_with_format(&named, ImageFormat::Png)
+        .unwrap();
+    let Ok(Ok(decoded)) =
+        client.decode_unless(&named, LIMIT, Class::Open, || false, Probed::is_gif)
+    else {
+        panic!("a PNG named .gif must be decoded");
+    };
+    assert_eq!(
+        (decoded.format.as_str(), decoded.pixels.dimensions()),
+        ("PNG", (4, 2))
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn recorded_timeouts_are_retried_after_forgetting_the_target() {
+    let folder = folder("forget");
+    let path = folder.join("slow.png");
+    halves(4, 2).save(&path).unwrap();
+    // 書かせる仕事の制限時間を0にして、時間切れを記録させる。
+    let mut client = client();
+    client.decode_timeout = Duration::ZERO;
+    for _ in 0..CRASH_LIMIT {
+        assert_eq!(decode(&client, &path).err(), Some(Failure::Timeout));
+    }
+    // 記録が上限に達したファイルは、制限時間を戻しても試さない。
+    client.decode_timeout = DECODE_TIMEOUT;
+    assert_eq!(decode(&client, &path).err(), Some(Failure::Timeout));
+    // F5（同一性を1回だけ求めて渡す）で記録を消すと、もう一度試して読める。
+    client.forget(&crate::Target::of(&path));
+    assert_eq!(decode(&client, &path).unwrap().pixels.dimensions(), (4, 2));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_still_role_does_not_start_without_a_parallelism() {
+    // 並列度を渡さない起動（`Client::new` は必ず渡す）では、準備を続けない。
+    let lane = Lane::<Still>::new(
+        "still-test",
+        launch_role(ROLE),
+        settings(data_limit(LIMIT), TRANSFER, 2),
+    );
+    let folder = folder("no-parallelism");
+    let path = folder.join("small.png");
+    halves(4, 2).save(&path).unwrap();
+    assert_eq!(
+        decode_as(&lane, &path, [4, 2]).err(),
+        Some(Failure::Startup)
+    );
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -553,7 +760,7 @@ fn wide_bands_are_read_and_written_in_parts_without_changing_a_pixel() {
 fn helpers_out_of_memory_crash_and_the_lane_carries_on() {
     let lane = Lane::<Still>::new(
         "still-test",
-        launch_role(ROLE).env(THREADS_ENV, "2"),
+        launch_role(ROLE).parallelism(2),
         settings(data_limit(LIMIT), TRANSFER, 2),
     );
     let folder = folder("memory");
@@ -702,16 +909,15 @@ fn thread_counts_stay_within_the_formula_and_none_remain_while_paused() {
     heif(&avif, libheif_rs::CompressionFormat::Av1, 512, 256);
     let heic = folder.join("a.heic");
     heif(&heic, libheif_rs::CompressionFormat::Hevc, 512, 256);
-    let cpus = affinity_cpus();
-    for (threads, tiles) in [(1, 1), (4, 4), (16, 4), (16, 1)] {
-        let limit = max_threads(threads, tiles, cpus);
+    for threads in [1, 4, 16] {
+        let tiles = tiles(threads);
+        let limit = max_threads(threads);
         // 抜き取りの検査では止めない（数えるのはこのテスト）。
         let lane = Lane::<Still>::new(
             "still-test",
             launch_role(ROLE)
                 .args(["--skip", &format!("thread-marker-{threads}-{tiles}")])
-                .env(THREADS_ENV, threads.to_string())
-                .env(TILES_ENV, tiles.to_string()),
+                .parallelism(threads),
             Settings {
                 max_threads: None,
                 ..settings(data_limit(LIMIT), TRANSFER, threads)
@@ -776,7 +982,7 @@ fn the_still_role_cannot_open_files_but_can_start_threads() {
     sandbox::verify_rules(&helper::rules());
     let lane = Lane::<ProbeRole>::new(
         "still-probe",
-        launch_role(PROBE_ROLE).env(THREADS_ENV, "2"),
+        launch_role(PROBE_ROLE).parallelism(2),
         settings(data_limit(LIMIT), TRANSFER, 2),
     );
     let folder = folder("probe");
@@ -846,11 +1052,11 @@ fn hints_are_short_lowercase_ascii_extensions() {
     assert_eq!(hint(Path::new("/a/b.abcdefghijklmnopq")), "");
     assert_eq!(data_limit(1 << 30), (4 << 30) + (256 << 20));
     assert_eq!(data_limit(u64::MAX), u64::MAX);
-    // 16スレッドの機械で、4×4のグリッドのAVIF（1＋4×17本）に余裕を足した数。
     assert_eq!(tiles(16), 4);
     assert_eq!(tiles(1), 1);
-    assert_eq!(max_threads(16, 4, 16), 1 + 4 * 17 + 8);
-    assert_eq!(max_threads(1, 1, 16), 1 + 17 + 8);
-    assert_eq!(max_threads(64, 4, 1), 1 + 64 + 8);
-    assert_eq!(max_threads(1, 1, 1024), 1 + 257 + 8);
+    // W＝D＝P、T＝min(P, 4)。P＝1は1本の経路（1＋1×2＋8）。
+    assert_eq!(max_threads(1), 1 + 2 + 8);
+    assert_eq!(max_threads(2), 1 + 2 * 3 + 8);
+    assert_eq!(max_threads(16), 1 + 4 * 17 + 8);
+    assert_eq!(max_threads(32), 1 + 4 * 33 + 8);
 }

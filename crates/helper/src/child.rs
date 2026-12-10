@@ -17,7 +17,7 @@
 //!    [`crate::sandbox`]）。
 //! 8. 準備完了と、掛けた制限を本体へ返す。
 
-use crate::{LIMIT_ENV, PARENT_ENV, SOCKET, Start, ipc, sandbox};
+use crate::{LIMIT_ENV, PARALLELISM_ENV, PARENT_ENV, SOCKET, Start, ipc, sandbox};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     cell::Cell,
@@ -35,6 +35,98 @@ pub struct Connection {
     pub(crate) socket: OwnedFd,
     /// 最後に受け取った要求の番号（応答に付ける）。受け取る前は握手の0。
     pub(crate) sequence: Cell<u64>,
+    /// 本体が渡した並列度（[`Connection::parallelism`]）。
+    parallelism: Option<usize>,
+}
+
+/// このプロセスのCPUのアフィニティの数（読めなければ1）。本体は補助プロセスの並列度をこれから決める。
+pub fn affinity_count() -> usize {
+    affinity().map_or(1, |mask| count(&mask).max(1))
+}
+
+/// アフィニティのマスクの1要素。カーネルは、マスクの長さがunsigned longの倍数であることを求める
+/// ので、この単位で持つ（整列も満たす）。
+type Word = libc::c_ulong;
+const WORD_BITS: usize = Word::BITS as usize;
+/// マスクを最初に読む要素の数（glibcの `cpu_set_t` と同じ1,024 CPU分）。
+const MASK_WORDS: usize = 1024 / WORD_BITS;
+/// マスクを大きくして読み直す上限（262,144 CPU分）。
+const MAX_MASK_WORDS: usize = 262_144 / WORD_BITS;
+
+/// 呼び出したスレッドのCPUのアフィニティのマスク（CPUの番号順のビット）。読めなければNone。
+fn affinity() -> Option<Vec<Word>> {
+    grown_mask(MASK_WORDS, |mask| {
+        // SAFETY: maskはmask.len()要素の書ける領域で、glibcとカーネルはその大きさ（バイト）までしか
+        // 書かない（cpu_set_tへのポインターとして渡すが、大きさは別に伝える）。
+        let result = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of_val(mask), mask.as_mut_ptr().cast())
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+/// wordsの要素のマスクをreadで読む。カーネルのCPUの数（`nr_cpu_ids`）がマスクより多い機械
+/// （1,024を超える）では `EINVAL` が返るので、要素の数を倍にして読み直す（[`MAX_MASK_WORDS`] まで）。
+/// ほかの失敗ならNone。
+fn grown_mask(
+    mut words: usize,
+    mut read: impl FnMut(&mut [Word]) -> std::io::Result<()>,
+) -> Option<Vec<Word>> {
+    loop {
+        let mut mask = vec![0; words];
+        match read(&mut mask) {
+            Ok(()) => return Some(mask),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) && words < MAX_MASK_WORDS => {
+                words *= 2;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// マスクのCPUの数。
+fn count(mask: &[Word]) -> usize {
+    mask.iter().map(|word| word.count_ones() as usize).sum()
+}
+
+/// CPUのアフィニティを、受け継いだものの先頭からwanted個（0なら1個）に絞り、絞った後の数を返す
+/// （受け継いだ数を超えない）。読めない・設定できなければNone。
+fn narrow_affinity(wanted: usize) -> Option<usize> {
+    let inherited = affinity()?;
+    let narrowed = first_cpus(&inherited, wanted.max(1));
+    // SAFETY: 自分（呼び出したスレッド。準備の間は1本）のアフィニティを、読んだのと同じ大きさの
+    // マスクで設定するだけ。
+    let result = unsafe {
+        libc::sched_setaffinity(
+            0,
+            std::mem::size_of_val(&narrowed[..]),
+            narrowed.as_ptr().cast(),
+        )
+    };
+    let kept = count(&narrowed);
+    (kept > 0 && result == 0).then_some(kept)
+}
+
+/// maskのCPUのうち、番号の小さいほうからwanted個だけを残したマスク。
+fn first_cpus(mask: &[Word], wanted: usize) -> Vec<Word> {
+    let mut narrowed = vec![0; mask.len()];
+    let mut kept = 0;
+    for (index, word) in mask.iter().enumerate() {
+        for bit in 0..WORD_BITS {
+            if kept == wanted {
+                return narrowed;
+            }
+            if word & (1 << bit) != 0 {
+                narrowed[index] |= 1 << bit;
+                kept += 1;
+            }
+        }
+    }
+    narrowed
 }
 
 /// 要求を受け取れなかった理由。
@@ -96,10 +188,28 @@ impl Connection {
             set_limit(libc::RLIMIT_DATA, limit);
         }
         tune_allocator();
+        //    並列度が渡されていれば、CPUのアフィニティを先頭からその数に絞る（役割の準備でライブラリー
+        //    を読み込む前。スレッドはまだ1本で、後で作るスレッドは受け継ぐ）。AV1のデコーダー（dav1d）
+        //    は、同梱するlibheif 1.17ではスレッドの数を指定できず、アフィニティの数から自分で決める
+        //    ので、スレッドのスタック（RLIMIT_DATAに数えられる）を並列度で抑えるために絞る（指定できる
+        //    版に上げたら、指定に替える）。絞れなければ準備を続けない（起動の失敗）。seccompで
+        //    `sched_setaffinity` を拒否しないのは、これが正直なライブラリーの挙動を決めるための設定で、
+        //    守りは `RLIMIT_DATA` とスレッドの数の検査が受け持つため。
+        let parallelism = match std::env::var(PARALLELISM_ENV) {
+            Ok(value) => Some(narrow_affinity(value.parse::<usize>().ok()?)?),
+            Err(_) => None,
+        };
         Some(Self {
             socket,
             sequence: Cell::new(0),
+            parallelism,
         })
+    }
+
+    /// 本体が渡した並列度（アフィニティを絞った後のCPUの数。本体から受け継いだ数を超えない）。
+    /// 渡されていなければNone（アフィニティはそのまま）。
+    pub fn parallelism(&self) -> Option<usize> {
+        self.parallelism
     }
 
     /// 役割の準備ができなかったことを本体へ知らせる（準備完了の代わり）。
@@ -207,5 +317,67 @@ pub fn release_free_memory() {
     // SAFETY: malloc_trimに前提条件はない。
     unsafe {
         libc::malloc_trim(0);
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::{MASK_WORDS, MAX_MASK_WORDS, Word, affinity, count, first_cpus, grown_mask};
+
+    #[test]
+    fn affinity_masks_match_the_fixed_cpu_set() {
+        // SAFETY: 0で初期化したcpu_set_tは有効で、sched_getaffinityは大きさの分だけ書く。
+        let expected = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
+                0
+            );
+            libc::CPU_COUNT(&set) as usize
+        };
+        let mask = affinity().unwrap();
+        assert_eq!(mask.len(), MASK_WORDS);
+        assert_eq!(count(&mask), expected);
+        assert_eq!(super::affinity_count(), expected);
+    }
+
+    #[test]
+    fn masks_grow_only_while_the_kernel_says_they_are_too_small() {
+        let einval = || std::io::Error::from_raw_os_error(libc::EINVAL);
+        // 4要素より小さければ断るカーネル（CPUが多い機械）: 倍にして読み直し、4要素で読める。
+        let mut sizes = vec![];
+        let mask = grown_mask(1, |mask| {
+            sizes.push(mask.len());
+            if mask.len() < 4 {
+                return Err(einval());
+            }
+            mask[3] = 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((sizes, mask.len(), count(&mask)), (vec![1, 2, 4], 4, 1));
+        // 断り続けても、上限の大きさで止める。ほかの失敗では読み直さない。
+        let mut largest = 0;
+        let refused = grown_mask(MASK_WORDS, |mask| {
+            largest = mask.len();
+            Err(einval())
+        });
+        assert_eq!((refused, largest), (None, MAX_MASK_WORDS));
+        let mut tries = 0;
+        let denied = grown_mask(MASK_WORDS, |_| {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!((denied, tries), (None, 1));
+    }
+
+    #[test]
+    fn narrowing_keeps_the_lowest_cpus_across_words() {
+        // 1要素目に2個（1・3番）、2要素目に2個。
+        let mask: Vec<Word> = vec![0b1010, 0b11];
+        assert_eq!(first_cpus(&mask, 1), vec![0b10, 0]);
+        assert_eq!(first_cpus(&mask, 3), vec![0b1010, 0b1]);
+        assert_eq!(first_cpus(&mask, 99), mask);
+        assert_eq!(count(&first_cpus(&mask, 3)), 3);
     }
 }

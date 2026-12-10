@@ -8,6 +8,7 @@
 //! ヘッダーの検査）は、きれいなエラーを早く返すための入力の検査。パニックは受け止めない（補助
 //! プロセスが終わり、本体は異常終了として扱う）。
 
+pub(crate) mod gif;
 mod heif;
 mod icon;
 mod jxl;
@@ -25,7 +26,7 @@ use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom},
 };
 
 pub(crate) use heif::Heif;
@@ -109,6 +110,10 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
     file.seek(SeekFrom::Start(0))?;
     file.by_ref().take(HEAD).read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
+    #[cfg(feature = "fault-injection")]
+    if head.starts_with(FAULT) {
+        std::process::abort();
+    }
     if let Some(name) = heif::name(&head) {
         return Ok(Kind::Heif(name));
     }
@@ -131,16 +136,16 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
 }
 
 /// imageクレートの読み手。中身から判定した形式を、拡張子による形式より優先する。
-fn image_reader(
-    file: File,
+fn image_reader<R: BufRead + Seek>(
+    input: R,
     format: Option<ImageFormat>,
     hint: &str,
     limit: u64,
-) -> Result<ImageReader<BufReader<File>>, Refused> {
+) -> Result<ImageReader<R>, Refused> {
     let format = format
         .or_else(|| ImageFormat::from_extension(hint))
         .ok_or_else(|| Refused::corrupt("unsupported image format"))?;
-    let mut reader = ImageReader::with_format(BufReader::new(file), format);
+    let mut reader = ImageReader::with_format(input, format);
     reader.limits(limits(limit));
     Ok(reader)
 }
@@ -153,6 +158,9 @@ fn limits(max_alloc: u64) -> Limits {
     limits
 }
 
+/// GIFの形式名（本体はこの形式をアニメーションとして開く）。
+pub(crate) const GIF: &str = "GIF";
+
 /// 情報画面に出す形式名。判定できなければ拡張子を大文字にする（HEIF系以外）。
 fn format_name(kind: &Kind, hint: &str) -> String {
     match kind {
@@ -162,7 +170,7 @@ fn format_name(kind: &Kind, hint: &str) -> String {
         Kind::Image(Some(format)) => match format {
             ImageFormat::Png => "PNG".into(),
             ImageFormat::Jpeg => "JPEG".into(),
-            ImageFormat::Gif => "GIF".into(),
+            ImageFormat::Gif => GIF.into(),
             ImageFormat::WebP => "WebP".into(),
             ImageFormat::Bmp => "BMP".into(),
             ImageFormat::Tiff => "TIFF".into(),
@@ -253,9 +261,15 @@ fn image_dimensions(
         }
         file.seek(SeekFrom::Start(0))?;
     }
-    let mut decoder = image_reader(file, format, hint, limit)?
-        .into_decoder()
-        .map_err(image_error)?;
+    if format == Some(ImageFormat::Jpeg) {
+        return jpeg_dimensions(file, hint, limit);
+    }
+    oriented_dimensions(image_reader(BufReader::new(file), format, hint, limit)?)
+}
+
+/// imageクレートの読み手から、向きを反映した寸法を読む（画素は展開しない）。
+fn oriented_dimensions<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<[u32; 2], Refused> {
+    let mut decoder = reader.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     use image::metadata::Orientation::*;
     let swapped = matches!(
@@ -267,6 +281,47 @@ fn image_dimensions(
     } else {
         [width, height]
     })
+}
+
+/// JPEGの寸法を求めるときに、全体より先に試す先頭の長さ。普通のファイルのヘッダー（SOFと、向きに
+/// 要るEXIF）は64 KiBに収まる。大きいEXIF（サムネイル・メーカーの情報）やICCプロファイルを持つ
+/// ものも、ほとんどは2 MiBに収まる。どちらでも読めなければ全体を1回読む。倍々に読み直さないのは、
+/// ヘッダーの無い大きいファイルで、読む量と解釈する量が全体の数倍にならないようにするため（最悪で
+/// 全体＋約2 MiB）。
+const JPEG_HEADERS: [u64; 2] = [64 * 1024, 2 * 1024 * 1024];
+
+/// JPEGの向きを反映した寸法を、なるべくファイル全体を読まずに求める（imageクレートのJPEGデコーダーは
+/// 渡したものを全部読んでからヘッダーを解釈するので、全体を渡すと寸法だけでも数MiBを読む）。
+/// [`JPEG_HEADERS`] の長さの先頭を順に渡し、読めなければ全体を渡す。ヘッダーの解釈は先頭から順に
+/// 進み、スキャンの開始（SOS）まで読めたときだけ成功するので、先頭の一部で成功した結果は全体を
+/// 渡したときと同じ（解釈も、復号と同じimageクレートの読み手で行う）。
+fn jpeg_dimensions<R: Read + Seek>(
+    mut input: R,
+    hint: &str,
+    limit: u64,
+) -> Result<[u32; 2], Refused> {
+    for length in JPEG_HEADERS {
+        let mut head = Vec::new();
+        input.seek(SeekFrom::Start(0))?;
+        input.by_ref().take(length).read_to_end(&mut head)?;
+        let whole = (head.len() as u64) < length;
+        let reader = image_reader(Cursor::new(head), Some(ImageFormat::Jpeg), hint, limit)?;
+        match oriented_dimensions(reader) {
+            // 途中で切れたヘッダーは壊れたファイルと同じ失敗になる。上限・寸法の失敗は、ヘッダーを
+            // 読み終えた後の判定なので、全体を渡しても同じ。
+            Err(Refused::Corrupt(_)) if !whole => {}
+            result => return result,
+        }
+        // 読んだ先頭の写しは、ここで手放している（全体を読む間に写しを2つ持たない）。
+    }
+    // 全体は、移行前と同じくファイルから直接渡す（写しはデコーダーの中の1つだけ）。
+    input.seek(SeekFrom::Start(0))?;
+    oriented_dimensions(image_reader(
+        BufReader::new(input),
+        Some(ImageFormat::Jpeg),
+        hint,
+        limit,
+    )?)
 }
 
 /// 静止画、またはGIFの先頭フレームを、向きを反映したRGBAへ復号する。limitは展開上限。
@@ -291,6 +346,12 @@ pub(crate) fn decode(
     Ok(image)
 }
 
+/// 試験用の異常終了を起こすファイルの先頭（featureの `fault-injection` のときだけ）。形式を
+/// 判定するときに、補助プロセスを中止する（パニックではなく、デコーダーの不具合で落ちた補助
+/// プロセスと同じく、受け止められずに終わる）。
+#[cfg(feature = "fault-injection")]
+const FAULT: &[u8] = b"NAGAME-FAULT-INJECTION";
+
 /// imageクレートの形式を復号する。ICOは、選ばれる要素がPNGならその1枚を、BMPならimageクレートの
 /// 結果に要素のアルファを使う。GIFは先頭フレームだけ。
 fn decode_image(
@@ -314,7 +375,7 @@ fn decode_image(
     if format == Some(ImageFormat::Gif) {
         return gif_first_frame(file, limit);
     }
-    let mut decoder = image_reader(file, format, hint, limit)?
+    let mut decoder = image_reader(BufReader::new(file), format, hint, limit)?
         .into_decoder()
         .map_err(image_error)?;
     let orientation = decoder.orientation().map_err(image_error)?;

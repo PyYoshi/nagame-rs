@@ -1,18 +1,10 @@
 //! 静止画の補助プロセスの処理。libheifを読み込んで持ち続け、権限を絞った後に、本体から受け取った
 //! 記述子のファイルを調べ・復号して、本体が頼んだ帯を転送バッファーへ書く。
 
-use super::{MAX_THREADS, MAX_TILES, Request, Response, THREADS_ENV, TILES_ENV};
+use super::{MAX_PARALLELISM, Request, Response, tiles};
 use crate::decode::{self, Context, Heif, Refused};
 use nagame_helper::{Connection, Ended, Outgoing, release_free_memory, sandbox};
 use std::{fs::File, os::fd::OwnedFd, time::Instant};
-
-/// 本体が渡した並列度（nameの環境変数。なければ、または読めなければ1。maxまで）。
-fn parallelism(name: &str, max: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .map_or(1, |threads| threads.clamp(1, max))
-}
 
 /// libheifを読み込み（準備の5）、権限を絞って（6・7）、準備完了を返す（8）。復号に使うものと、
 /// 掛けた制限を返す。補助プロセスの本体と、テスト用の役割が同じ準備を通る。権限を絞れなければNone。
@@ -33,10 +25,14 @@ fn parallelism(name: &str, max: usize) -> usize {
 /// overcommit（2）でない環境と同じ扱いになる（縮めた分のコミット量を返さないだけで、ページは返す）。
 /// 準備で済ませるにはスレッドが要るので、拒否されたままにする。
 pub(super) fn prepare(connection: &Connection) -> Option<(Context, sandbox::Report)> {
+    // 並列度は本体が必ず渡し（`Client::new`）、基盤がアフィニティをその数に絞ってある。渡されて
+    // いなければ準備しない（起動の失敗）: アフィニティを絞らないままでは、dav1dが使えるCPUの数だけ
+    // スレッドを作り、本体が並列度から決めたスレッドの上限と合わない。
+    let threads = connection.parallelism()?.clamp(1, MAX_PARALLELISM);
     let context = Context {
         heif: Heif::new(),
-        threads: parallelism(THREADS_ENV, MAX_THREADS),
-        tiles: parallelism(TILES_ENV, MAX_TILES),
+        threads,
+        tiles: tiles(threads),
     };
     let decoders = context.heif.decoders();
     // SAFETY: スレッドがまだ1本の準備の間に、CPUの数を読み、アロケーターの設定を変える。

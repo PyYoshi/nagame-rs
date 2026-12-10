@@ -1,8 +1,10 @@
 //! GUIを起動せずに、静止画の補助プロセス経由の時間を測る（利用者が体験する値）。
 //! `cargo run --locked --release -p nagame-codec --bin decode-bench -- [--repeat N] [--threads W] [--limit MIB] [--idle MS] 画像...`。
-//! Wは補助プロセスの並列度（既定は本体と同じ `available_parallelism`）。MIBは展開上限（既定は1辺
-//! 16,384ピクセルのRGBA。補助プロセスのメモリー上限は本体と同じく、その4倍＋256 MiB）。MSを指定すると、画像ごとに
-//! その時間だけ待つ（補助プロセスが待機に入って止まる。外から待機中のスレッド数を数えるときに使う）。
+//! Wは補助プロセスの並列度（既定は本体と同じく、CPUのアフィニティの数を32までに収めた値。補助
+//! プロセスはアフィニティをW個に絞るので、アフィニティの数より大きいWは、その数と同じになる）。
+//! MIBは展開上限（既定は1辺16,384ピクセルのRGBA。補助プロセスのメモリー上限は本体と同じく、その
+//! 4倍＋256 MiB）。MSを指定すると、画像ごとにその時間だけ待つ（補助プロセスが待機に入って止まる。
+//! 外から待機中のスレッド数を数えるときに使う）。
 //!
 //! 常駐の補助プロセス（このバイナリーを `--helper still` で起動し直したもの）を使い、画像ごとに
 //! 寸法の取得（「調べる」だけ）と復号（調べる・書かせる・受け取る）をN回ずつ行って、それぞれの
@@ -36,7 +38,8 @@ fn main() {
     // 本体と同じglibcのアロケーターの設定で計る（利用者が体験する値にする）。
     nagame_helper::tune_allocator();
     let mut repeat = 10;
-    let mut threads = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+    // 本体の並列度の上限（src/still.rsの `MAX_PARALLELISM`）と同じ32。
+    let mut threads = nagame_helper::affinity_count().min(32);
     let mut idle = Duration::ZERO;
     let mut limit = LIMIT;
     let mut paths = Vec::new();

@@ -64,8 +64,8 @@ fn gif(path: &Path, frames: &[([u8; 4], u32)], size: [u32; 2]) {
     }
 }
 
-/// EXIFの向き（orientation）を持つJPEG。左半分が赤、右半分が青の16×8。
-fn oriented_jpeg(orientation: u16) -> Vec<u8> {
+/// 左半分が赤、右半分が青の16×8のベースラインのJPEG（メタデータなし）。
+fn plain_jpeg() -> Vec<u8> {
     let image = RgbImage::from_fn(16, 8, |x, _| {
         if x < 8 {
             Rgb([250, 10, 20])
@@ -75,23 +75,36 @@ fn oriented_jpeg(orientation: u16) -> Vec<u8> {
     });
     let mut jpeg = std::io::Cursor::new(Vec::new());
     image.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
-    let jpeg = jpeg.into_inner();
-    // APP1（Exif）。リトルエンディアンのTIFFの見出しと、向きの項目だけのIFD。
+    jpeg.into_inner()
+}
+
+/// 向き（orientation）だけを持つEXIFのAPP1の中身。リトルエンディアンのTIFFの見出しと、向きの
+/// 項目だけのIFD。
+fn exif(orientation: u16) -> Vec<u8> {
     let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
     tiff.extend_from_slice(&0x0112u16.to_le_bytes());
     tiff.extend_from_slice(&3u16.to_le_bytes());
     tiff.extend_from_slice(&1u32.to_le_bytes());
     tiff.extend_from_slice(&u32::from(orientation).to_le_bytes());
     tiff.extend_from_slice(&0u32.to_le_bytes());
-    let body = [b"Exif\0\0".as_slice(), &tiff].concat();
-    [
-        &jpeg[..2],
-        &[0xff, 0xe1],
-        &(body.len() as u16 + 2).to_be_bytes(),
-        &body,
-        &jpeg[2..],
-    ]
-    .concat()
+    [b"Exif\0\0".as_slice(), &tiff].concat()
+}
+
+/// jpegのSOIの直後に、区画（マーカーの2バイト目と中身）を順に入れる。
+fn with_segments(jpeg: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = jpeg[..2].to_vec();
+    for (marker, body) in segments {
+        out.extend_from_slice(&[0xff, *marker]);
+        out.extend_from_slice(&(u16::try_from(body.len() + 2).unwrap()).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// EXIFの向き（orientation）を持つJPEG。左半分が赤、右半分が青の16×8。
+fn oriented_jpeg(orientation: u16) -> Vec<u8> {
+    with_segments(&plain_jpeg(), &[(0xe1, exif(orientation))])
 }
 
 #[test]
@@ -137,6 +150,179 @@ fn exif_orientation_is_applied_to_the_pixels_and_the_probed_size() {
     assert!(top[0] > 200 && top[2] < 60, "{top:?}");
     assert!(bottom[2] > 200 && bottom[0] < 60, "{bottom:?}");
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// ImageMagickで作った16×8のプログレッシブJPEG（SOF2、メタデータなし）。左半分が赤
+/// （250, 10, 20）、右半分が青（10, 20, 250）。
+const PROGRESSIVE_JPEG: &str = concat!(
+    "ffd8ffe000104a46494600010100000100010000ffdb0043",
+    "000302020302020303030304030304050805050404050a07",
+    "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b101610",
+    "1113141515150c0f171816141812141514ffdb0043010304",
+    "0405040509050509140d0b0d141414141414141414141414",
+    "141414141414141414141414141414141414141414141414",
+    "1414141414141414141414141414ffc20011080008001003",
+    "011100021101031101ffc400140001000000000000000000",
+    "00000000000006ffc4001501010100000000000000000000",
+    "000000000806ffda000c0301000210031000000107209e12",
+    "cb20ff00ffc4001410010000000000000000000000000000",
+    "0010ffda00080101000105023fffc4001411010000000000",
+    "0000000000000000000010ffda0008010301013f013fffc4",
+    "0014110100000000000000000000000000000010ffda0008",
+    "010201013f013fffc4001410010000000000000000000000",
+    "0000000010ffda0008010100063f023fffc4001410010000",
+    "0000000000000000000000000010ffda0008010100013f21",
+    "3fffda000c0301000200030000001073ffc4001411010000",
+    "0000000000000000000000000010ffda0008010301013f10",
+    "3fffc40014110100000000000000000000000000000010ff",
+    "da0008010201013f103fffc4001410010000000000000000",
+    "0000000000000010ffda0008010100013f103fffd9",
+);
+
+fn hex(text: &str) -> Vec<u8> {
+    (text.as_bytes().as_chunks::<2>().0.iter())
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// 大きいAPPの区画（ICCのAPP2を約0.5 MiB、APP15を約1.5 MiB）。SOFとEXIFを、寸法の取得が最初に
+/// 読む長さより後ろへ押し出す。
+fn large_app_segments() -> Vec<(u8, Vec<u8>)> {
+    let chunk = 65533 - 14;
+    let icc = (1..=8u8).map(|index| {
+        let mut body = b"ICC_PROFILE\0".to_vec();
+        body.extend_from_slice(&[index, 8]);
+        body.extend(std::iter::repeat_n(index, chunk));
+        (0xe2, body)
+    });
+    let filler = (0..24u8).map(|index| (0xef, vec![index; 65533]));
+    icc.chain(filler).collect()
+}
+
+/// 寸法の取得の前の形（ファイル全体をimageクレートのJPEGデコーダーへ渡す）。
+fn whole_jpeg_dimensions(path: &Path) -> Result<[u32; 2], Refused> {
+    let reader = image_reader(
+        BufReader::new(File::open(path).unwrap()),
+        Some(ImageFormat::Jpeg),
+        "jpg",
+        LIMIT,
+    )?;
+    oriented_dimensions(reader)
+}
+
+#[test]
+fn jpeg_probes_read_the_header_only_and_agree_with_the_whole_file() {
+    let folder = folder("jpeg-header");
+    let probe_size = |path: &Path| probed(path).map(|probed| [probed.width, probed.height]);
+    let large = large_app_segments();
+    let pushed: usize = large.iter().map(|(_, body)| body.len() + 4).sum();
+    assert!(pushed as u64 > JPEG_HEADERS[1]);
+    // 向き1〜8。EXIFは大きい区画の後ろ（最初に読む長さの外）。5〜8は縦横が入れ替わる。
+    for orientation in 1..=8u16 {
+        let path = folder.join(format!("oriented-{orientation}.jpg"));
+        let mut segments = large.clone();
+        segments.push((0xe1, exif(orientation)));
+        std::fs::write(&path, with_segments(&plain_jpeg(), &segments)).unwrap();
+        let expected = if orientation >= 5 { [8, 16] } else { [16, 8] };
+        assert_eq!(probe_size(&path), Ok(expected), "{orientation}");
+        assert_eq!(whole_jpeg_dimensions(&path), Ok(expected), "{orientation}");
+        let image = decoded(&path);
+        assert_eq!([image.width, image.height], expected, "{orientation}");
+    }
+    // プログレッシブ（SOF2）も、大きい区画の後ろのヘッダーから読み、復号と同じ寸法になる。
+    let progressive = folder.join("progressive.jpg");
+    std::fs::write(&progressive, with_segments(&hex(PROGRESSIVE_JPEG), &large)).unwrap();
+    assert_eq!(probe_size(&progressive), Ok([16, 8]));
+    assert_eq!(whole_jpeg_dimensions(&progressive), Ok([16, 8]));
+    let image = decoded(&progressive);
+    assert_eq!([image.width, image.height], [16, 8]);
+    let (left, right) = (pixel(&image, 3, 4), pixel(&image, 12, 4));
+    assert!(left[0] > 200 && left[2] < 60, "{left:?}");
+    assert!(right[2] > 200 && right[0] < 60, "{right:?}");
+    // 途中で切れたファイル（最初に読む長さの中、大きい区画の途中、SOFの直前）と、JPEGではない
+    // 中身（拡張子だけがJPEG）は、全体を渡したときと同じ失敗になる。
+    let whole = with_segments(&plain_jpeg(), &large);
+    let sof = pushed
+        + 2
+        + (plain_jpeg()[2..].windows(2))
+            .position(|pair| pair == [0xff, 0xc0])
+            .unwrap();
+    let mut broken = vec![
+        ("cut-early.jpg", whole[..1000].to_vec()),
+        ("cut-in-app.jpg", whole[..pushed / 2].to_vec()),
+        ("cut-before-sof.jpg", whole[..sof].to_vec()),
+        ("not-jpeg.jpg", b"not a jpeg ".repeat(20_000)),
+    ];
+    broken.push(("empty.jpg", Vec::new()));
+    for (name, bytes) in broken {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let result = probe_size(&path);
+        assert!(
+            matches!(result, Err(Refused::Corrupt(_))),
+            "{name}: {result:?}"
+        );
+        assert_eq!(result, whole_jpeg_dimensions(&path), "{name}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 読んだバイト数と、先頭へ戻した回数（デコーダーへ渡した回数）を数える読み手。
+struct Counted<R> {
+    inner: R,
+    read: u64,
+    passes: u32,
+}
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.read += read as u64;
+        Ok(read)
+    }
+}
+impl<R: Seek> Seek for Counted<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        if position == SeekFrom::Start(0) {
+            self.passes += 1;
+        }
+        self.inner.seek(position)
+    }
+}
+
+#[test]
+fn jpeg_probes_read_at_most_two_heads_and_then_the_whole_file_once() {
+    let measure = |bytes: Vec<u8>| {
+        let length = bytes.len() as u64;
+        let mut counted = Counted {
+            inner: Cursor::new(bytes),
+            read: 0,
+            passes: 0,
+        };
+        let result = jpeg_dimensions(&mut counted, "jpg", LIMIT);
+        (result, counted.passes, counted.read, length)
+    };
+    let [first, second] = JPEG_HEADERS;
+    // ヘッダーが先頭の64 KiBにある（普通のファイル）: 1回、ファイルの長さだけ。
+    let (result, passes, read, length) = measure(oriented_jpeg(6));
+    assert_eq!((result, passes, read), (Ok([8, 16]), 1, length));
+    // 64 KiBの外、2 MiBの中: 2回目でファイル全体（2 MiBより短い）。
+    let icc: Vec<_> = large_app_segments().into_iter().take(8).collect();
+    let (result, passes, read, length) = measure(with_segments(&oriented_jpeg(6), &icc));
+    assert!(length > first && length < second);
+    assert_eq!((result, passes, read), (Ok([8, 16]), 2, first + length));
+    // 2 MiBの外: 3回目で全体を1回。
+    let (result, passes, read, length) =
+        measure(with_segments(&oriented_jpeg(6), &large_app_segments()));
+    assert_eq!(
+        (result, passes, read),
+        (Ok([8, 16]), 3, first + second + length)
+    );
+    // ヘッダーの無い大きいファイル: 読むのは全体＋約2 MiBで、壊れたファイルの失敗。
+    let mut headless = vec![0xff, 0xd8];
+    headless.resize(8 << 20, 0);
+    let (result, passes, read, length) = measure(headless);
+    assert!(matches!(result, Err(Refused::Corrupt(_))), "{result:?}");
+    assert_eq!((passes, read), (3, first + second + length));
 }
 
 #[test]
@@ -768,5 +954,49 @@ fn decoding_does_not_depend_on_the_position_of_the_shared_description() {
     for (path, size) in &files {
         assert_eq!(sizes_from_the_end(path), *size, "{}", path.display());
     }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn gif_frames_stream_rotated_bgra_with_timing_and_a_limit_per_frame() {
+    let folder = folder("gif-frames");
+    let path = folder.join("frames.gif");
+    gif(
+        &path,
+        &[([255, 0, 0, 255], 0), ([0, 0, 255, 255], 70)],
+        [3, 2],
+    );
+    let frames: Vec<_> = gif::gif_frames(&path, 1, LIMIT)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    // 90°回転し、BGRAに並べ替え、遅延は元の値を保つ。
+    assert_eq!(frames[0].buffer().dimensions(), (2, 3));
+    assert_eq!(frames[0].buffer().get_pixel(0, 0).0, [0, 0, 255, 255]);
+    assert_eq!(frames[1].buffer().get_pixel(1, 2).0, [255, 0, 0, 255]);
+    assert_eq!(frames[0].delay().numer_denom_ms(), (0, 1));
+    assert_eq!(frames[1].delay().numer_denom_ms(), (70, 1));
+    // 上限は1フレームごと（1フレームは24バイト）。超えたら上限の失敗で、その後は何も返さない。
+    assert_eq!(gif::gif_frames(&path, 0, 24).unwrap().count(), 2);
+    let mut tiny = gif::gif_frames(&path, 0, 23).unwrap();
+    assert_eq!(tiny.next().unwrap().err(), Some(crate::Failure::Limit(23)));
+    assert!(tiny.next().is_none());
+    // 途中で終わるGIFは、読めたフレームの後に失敗を返す（本体はそこでループを終える）。
+    let bytes = std::fs::read(&path).unwrap();
+    let truncated = folder.join("truncated.gif");
+    std::fs::write(&truncated, &bytes[..bytes.len() - 8]).unwrap();
+    let results: Vec<_> = gif::gif_frames(&truncated, 0, LIMIT).unwrap().collect();
+    assert!(results[0].is_ok());
+    assert!(results.last().unwrap().is_err());
+    // GIFでないファイルは開くときに失敗する。
+    let png = folder.join("not.gif");
+    RgbaImage::new(2, 2)
+        .save_with_format(&png, ImageFormat::Png)
+        .unwrap();
+    assert!(matches!(
+        gif::gif_frames(&png, 0, LIMIT).err(),
+        Some(crate::Failure::Corrupt(Some(_)))
+    ));
     std::fs::remove_dir_all(folder).unwrap();
 }

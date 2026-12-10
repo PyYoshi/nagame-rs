@@ -18,11 +18,14 @@ pub struct Launch {
     env: Vec<(OsString, Option<OsString>)>,
 }
 impl Launch {
+    /// programを起動する。基盤が補助プロセスへ渡す環境変数のうち、起動するたびに基盤が決める
+    /// もの（親のプロセスID・メモリー上限）以外の並列度は、[`Launch::parallelism`] で指定しない限り
+    /// 本体の環境から受け継がない（利用者の環境の値で、補助プロセスのアフィニティが変わらない）。
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),
-            env: Vec::new(),
+            env: vec![(crate::PARALLELISM_ENV.into(), None)],
         }
     }
 
@@ -41,6 +44,13 @@ impl Launch {
         self.env
             .push((key.as_ref().to_owned(), Some(value.as_ref().to_owned())));
         self
+    }
+
+    /// 補助プロセスの並列度P（1以上）。補助プロセスは準備の初めに、自分のCPUのアフィニティを本体から
+    /// 受け継いだものの先頭からP個に絞る（[`crate::Connection::parallelism`]）。指定しなければ絞らない
+    /// （本体の環境に同じ変数があっても渡さない）。
+    pub fn parallelism(self, threads: usize) -> Self {
+        self.env(crate::PARALLELISM_ENV, threads.max(1).to_string())
     }
 
     pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
@@ -65,4 +75,35 @@ impl Launch {
 pub fn requested_role() -> Option<OsString> {
     let mut args = std::env::args_os().skip(1);
     (args.next()? == HELPER_ARG).then(|| args.next().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Launch;
+    use std::ffi::OsStr;
+
+    /// 並列度の環境変数を、command()が設定するか取り除くか（Noneは取り除く）。
+    fn parallelism(launch: &Launch) -> Option<Option<String>> {
+        launch
+            .command()
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new(crate::PARALLELISM_ENV))
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_parallelism_is_not_inherited_unless_given() {
+        // 指定しなければ、本体の環境の値を受け継がないように取り除く。
+        assert_eq!(parallelism(&Launch::new("/bin/true")), Some(None));
+        assert_eq!(parallelism(&Launch::helper("pdf")), Some(None));
+        // 指定すれば、その値（0は1）。
+        assert_eq!(
+            parallelism(&Launch::helper("still").parallelism(8)),
+            Some(Some("8".into()))
+        );
+        assert_eq!(
+            parallelism(&Launch::new("/bin/true").parallelism(0)),
+            Some(Some("1".into()))
+        );
+    }
 }

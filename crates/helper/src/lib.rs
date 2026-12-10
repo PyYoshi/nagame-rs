@@ -21,7 +21,7 @@ pub mod probe;
 pub mod sandbox;
 mod transfer;
 
-pub use child::{Connection, Ended, release_free_memory, tune_allocator};
+pub use child::{Connection, Ended, affinity_count, release_free_memory, tune_allocator};
 pub use files::{Input, open_input};
 pub use lane::{Class, Error, Exchange, Identity, Lane, Protocol, Settings, printable};
 pub use launch::{Launch, requested_role};
@@ -34,6 +34,8 @@ const SOCKET: i32 = 3;
 /// 本体のプロセスIDと、メモリー上限（バイト）の環境変数。
 const PARENT_ENV: &str = "NAGAME_HELPER_PARENT";
 const LIMIT_ENV: &str = "NAGAME_HELPER_LIMIT";
+/// 本体が決めた補助プロセスの並列度（[`Launch::parallelism`]）。
+const PARALLELISM_ENV: &str = "NAGAME_HELPER_PARALLELISM";
 
 /// 補助プロセスが最初に送る、準備の結果（役割によらない握手）。
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

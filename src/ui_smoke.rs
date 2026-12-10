@@ -97,10 +97,19 @@ fn write_gif(path: &std::path::Path, frames: usize, offset: u8) {
 /// 時間切れのときに、何が起きなかったかを切り分けるためのViewerの状態。
 fn describe(v: &Viewer) -> String {
     format!(
-        "loading={} image={} compare={} pending_compare={:?} generation={} compare_generation={} notice={:?} error={:?} path={:?} info_visible={} menu_open={} settings_open={} selector_open={} pressure_level={}",
+        "frames={} last_frame_age={:?} loading={} image={} compare={} pending_compare={:?} generation={} compare_generation={} notice={:?} error={:?} path={:?} info_visible={} menu_open={} settings_open={} selector_open={} pressure_level={} still_helper={}MiB",
+        v.frames,
+        v.last_frame.elapsed(),
         v.loading,
         v.image.is_some(),
-        v.compare.is_some(),
+        v.compare.as_ref().map_or("none".into(), |session| format!(
+            "(layout={:?} zoom={} fit={} threshold={} map=({}))",
+            session.layout,
+            session.view.zoom,
+            session.view.fit,
+            session.threshold,
+            session.map.describe()
+        )),
         v.pending_compare,
         v.generation,
         v.compare_generation
@@ -113,7 +122,22 @@ fn describe(v: &Viewer) -> String {
         v.settings_draft.is_some(),
         v.settings_selector.is_some(),
         v.pressure_level,
+        v.helpers.still.helper_rss() / crate::memory::MIB,
     )
+}
+
+/// 待ちの時間切れ。状態を先に出して少し待ってから止まる（check_ui.pyが、窓があるうちにXの窓の
+/// 状態を出す）。
+async fn timed_out(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+    what: &str,
+) {
+    let state = handle.read_with(cx, |v, _| describe(v)).unwrap();
+    eprintln!("Timed out waiting for {what}: {state}");
+    executor.timer(Duration::from_secs(3)).await;
+    panic!("Timed out waiting for {what}: {state}");
 }
 
 /// 再描画を要求し、その後に描画が実際に行われるまで最大5秒待つ。`probes` はその描画で記録し直される
@@ -136,8 +160,7 @@ async fn next_frame(
             return;
         }
     }
-    let state = handle.read_with(cx, |v, _| describe(v)).unwrap();
-    panic!("Timed out waiting for a frame to be drawn: {state}");
+    timed_out(handle, cx, executor, "a frame to be drawn").await;
 }
 
 /// predicateが成り立つまで最大5秒待つ。whatはタイムアウト時のメッセージに使う。
@@ -154,8 +177,7 @@ async fn wait_for(
             return;
         }
     }
-    let state = handle.read_with(cx, |v, _| describe(v)).unwrap();
-    panic!("Timed out waiting for {what}: {state}");
+    timed_out(handle, cx, executor, what).await;
 }
 
 /// 画面に出ているフレームをdurationの間調べ、表示された異なるフレームの数を返す。
@@ -286,6 +308,8 @@ async fn animation_check(
             !v.loading && v.album.entries.len() == 3
         })
         .await;
+        let started = std::time::Instant::now();
+        crate::pipeline::LOAD_TIMES.lock().unwrap().clear();
         for direction in ["right", "left"] {
             for _ in 0..120 {
                 key(handle, cx, direction);
@@ -301,6 +325,11 @@ async fn animation_check(
             .read_with(cx, |v, _| assert!(v.error.is_none(), "{:?}", v.error))
             .unwrap();
         eprintln!("PASS: {label}: 240 navigation events across GIF and PNG with chunk retirement");
+        let loads = load_summary();
+        eprintln!(
+            "TIME: {label}: 240 navigation events across GIF and PNG in {:?}; {loads}",
+            started.elapsed()
+        );
     }
 
     // 全フレームを保持できる（24フレームが収まる）が、先読みの上限より大きいため、
@@ -348,6 +377,198 @@ async fn animation_check(
     );
     memory::override_budget(None);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 静止画の補助プロセス。フォルダーの01〜06は、正常・壊れた画像・展開上限を超える画像・補助プロセスを
+/// 異常終了させる画像（`fault-injection`）・正常・正常の順。失敗はその画像のエラーだけで、次の画像は
+/// 表示できること、情報画面が補助プロセスの調べた形式と寸法を出すこと、転送バッファーを台帳に
+/// 数えること、メモリー逼迫で補助プロセスを止めて次の画像で起動し直すことを確かめる。
+async fn still_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::memory::{self, Budget};
+    let helpers = handle.read_with(cx, |v, _| v.helpers.clone()).unwrap();
+    let still = &helpers.still;
+    // 展開上限を1 MiBにする（03の800×800は2.4 MiB。正常な画像は64×64）。
+    memory::override_budget(Some(Budget {
+        still: memory::MIB,
+        ..Budget::from_total(0)
+    }));
+    let shown = |name: &'static str| {
+        move |v: &Viewer| {
+            !v.loading
+                && v.album
+                    .current_path()
+                    .is_some_and(|path| path.ends_with(name))
+        }
+    };
+    let failed = |v: &Viewer, expected: String| {
+        assert!(v.image.is_none());
+        assert_eq!(v.error.as_deref(), Some(expected.as_str()));
+    };
+    // 起動時に開いた01。上書きした予算を反映してから（転送バッファーの大きさが下がり、補助
+    // プロセスを止める）、再読み込みで読み直す。
+    handle.update(cx, |v, _, _| v.publish_live()).unwrap();
+    key(handle, cx, "f5");
+    wait_for(handle, cx, executor, "the first image", shown("01.png")).await;
+    handle
+        .update(cx, |v, _, _| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert!(v.image.is_some());
+            assert_eq!(
+                v.source,
+                Some(crate::pipeline::Source {
+                    format: "PNG".into(),
+                    size: [64, 48],
+                })
+            );
+            assert!(still.helper_rss() > 0);
+            v.publish_live();
+            let transfer = still.transfer_bytes();
+            assert!(transfer > 0 && transfer <= v.budget.transfer);
+            assert_eq!(v.ledger.other(), transfer);
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(handle, cx, executor, "the broken image", shown("02.png")).await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.image.is_none());
+            let error = v.error.as_deref().unwrap();
+            assert!(
+                error.starts_with(&crate::failure::message(nagame_codec::Failure::Corrupt(
+                    None
+                ))),
+                "{error}"
+            );
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image over the limit",
+        shown("03.png"),
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            failed(
+                v,
+                crate::failure::message(nagame_codec::Failure::Limit(memory::MIB)),
+            )
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(handle, cx, executor, "the crashing image", shown("04.png")).await;
+    handle
+        .read_with(cx, |v, _| {
+            failed(v, crate::failure::message(nagame_codec::Failure::Crashed))
+        })
+        .unwrap();
+    // 再読み込みは記録を消して試し直す（また異常終了する）。
+    key(handle, cx, "f5");
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the reloaded crashing image",
+        shown("04.png"),
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            failed(v, crate::failure::message(nagame_codec::Failure::Crashed))
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image after the crash",
+        shown("05.png"),
+    )
+    .await;
+    handle
+        .update(cx, |v, window, cx| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert!(v.image.is_some());
+            v.command(Command::Info, window, cx);
+        })
+        .unwrap();
+    wait_for(handle, cx, executor, "the image information", |v| {
+        v.info_text
+            .as_deref()
+            .is_some_and(|text| text.contains("PNG") && text.contains("64"))
+    })
+    .await;
+    handle
+        .update(cx, |v, window, cx| v.command(Command::Info, window, cx))
+        .unwrap();
+    eprintln!(
+        "PASS: broken, over-limit and crashing images fail alone and the next image is shown"
+    );
+    // 逼迫の段階1で転送バッファーを手放し、補助プロセスも止める。次の画像で起動し直す。
+    memory::signal_pressure();
+    wait_for(handle, cx, executor, "the stopped still helper", |v| {
+        v.pressure_level == 1 && still.transfer_bytes() == 0 && still.helper_rss() == 0
+    })
+    .await;
+    key(handle, cx, "right");
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image from the restarted helper",
+        |v| shown("06.png")(v) && v.image.is_some(),
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+        })
+        .unwrap();
+    assert!(still.transfer_bytes() > 0);
+    eprintln!(
+        "PASS: still helper {} MiB, transfer {} MiB; memory pressure stops the still helper and the next image restarts it",
+        still.helper_rss() / memory::MIB,
+        still.transfer_bytes() / memory::MIB
+    );
+    memory::override_budget(None);
+}
+
+/// 記録したキャッシュにない読み込み（`pipeline::LOAD_TIMES`）の、表示する画像と先読みそれぞれの
+/// 件数・中央値・95パーセンタイル。記録は空にする。
+fn load_summary() -> String {
+    let times = std::mem::take(&mut *crate::pipeline::LOAD_TIMES.lock().unwrap());
+    let summary = |prefetch: bool| {
+        let mut times: Vec<_> = times
+            .iter()
+            .filter(|(_, kind)| *kind == prefetch)
+            .map(|(time, _)| *time)
+            .collect();
+        times.sort();
+        let at = |fraction: f64| {
+            times
+                .get(((times.len() as f64 * fraction).ceil() as usize).saturating_sub(1))
+                .map_or(0., |time| time.as_secs_f64() * 1000.)
+        };
+        format!(
+            "{} (median {:.2} ms, p95 {:.2} ms)",
+            times.len(),
+            at(0.5),
+            at(0.95)
+        )
+    };
+    format!(
+        "uncached loads: shown {}, prefetched {}",
+        summary(false),
+        summary(true)
+    )
 }
 
 /// 現在のRSS（MiB）。
@@ -1572,6 +1793,7 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
     })
     .await;
     eprintln!("PASS: PDF text pages fill the window and are redrawn at the display resolution");
+    crate::pipeline::LOAD_TIMES.lock().unwrap().clear();
     let start = std::time::Instant::now();
     for _ in 0..200 {
         key(handle, cx, "right");
@@ -1591,20 +1813,26 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
             );
         })
         .unwrap();
+    let helpers = handle.read_with(cx, |v, _| v.helpers.clone()).unwrap();
     eprintln!(
         "PASS: 200 PDF page turns in {:?}, rss {} MiB, PDF helper {} MiB, transfer {} MiB",
         start.elapsed(),
         rss_mib(),
-        crate::pdf::helper_rss() / crate::memory::MIB,
-        crate::pdf::transfer_bytes() / crate::memory::MIB
+        helpers.pdf.helper_rss() / crate::memory::MIB,
+        helpers.pdf.transfer_bytes() / crate::memory::MIB
     );
+    eprintln!("TIME: 200 PDF page turns; {}", load_summary());
     // PDFの補助プロセスとの転送バッファーは、画像以外の保持量として台帳に数える。
     handle
         .update(cx, |v, _, _| {
             v.publish_live();
-            let transfer = crate::pdf::transfer_bytes();
+            let transfer = v.helpers.pdf.transfer_bytes();
             assert!(transfer > 0 && transfer <= v.budget.transfer);
-            assert_eq!(v.ledger.other(), transfer);
+            // 起動時に開いた画像の、静止画の補助プロセスとの転送バッファーも数える。
+            assert_eq!(
+                v.ledger.other(),
+                transfer + v.helpers.still.transfer_bytes()
+            );
         })
         .unwrap();
     handle
@@ -1641,7 +1869,9 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
     // プロセスで描く。
     crate::memory::signal_pressure();
     wait_for(handle, cx, executor, "the released transfer buffer", |v| {
-        v.pressure_level == 1 && crate::pdf::transfer_bytes() == 0 && crate::pdf::helper_rss() == 0
+        v.pressure_level == 1
+            && v.helpers.pdf.transfer_bytes() == 0
+            && v.helpers.pdf.helper_rss() == 0
     })
     .await;
     handle
@@ -1652,7 +1882,7 @@ async fn pdf_check(handle: WindowHandle<Viewer>, cx: &mut AsyncApp, executor: &B
         .unwrap();
     crate::memory::signal_pressure();
     wait_for(handle, cx, executor, "the stopped PDF helper", |v| {
-        v.pressure_level == 2 && crate::pdf::helper_rss() == 0
+        v.pressure_level == 2 && v.helpers.pdf.helper_rss() == 0
     })
     .await;
     key(handle, cx, "right");
@@ -1729,6 +1959,13 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
             any.update(cx, |_, window, _| window.remove_window()).unwrap();
             return;
         }
+        if std::env::var_os("NAGAME_UI_STILL").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            still_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
         if std::env::var_os("NAGAME_UI_PDF").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             pdf_check(handle, cx, &executor).await;
@@ -1797,7 +2034,8 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
                                 boundary,
                                 ..Settings::default()
                             };
-                            v.album = crate::model::Album::open(&current).unwrap();
+                            v.album =
+                                crate::model::Album::open(&current, &v.helpers.pdf).unwrap();
                             v.album.sort(&v.settings);
                             v.album.index = 0;
                             v.load(true, cx);
@@ -1846,6 +2084,8 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
         }
         if std::env::var_os("NAGAME_UI_STRESS").is_some() {
             executor.timer(Duration::from_millis(300)).await;
+            let started = std::time::Instant::now();
+            crate::pipeline::LOAD_TIMES.lock().unwrap().clear();
             for direction in ["right", "left", "right", "left"] {
                 let before = handle.read_with(cx, |v, _| v.album.index).unwrap();
                 for _ in 0..350 {
@@ -1867,6 +2107,15 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
                     .unwrap();
                 eprintln!("PASS: {direction}: 350 navigation events with rendered frames");
             }
+            let loads = load_summary();
+            eprintln!("TIME: 1400 navigation events in {:?}; {loads}", started.elapsed());
+            let helpers = handle.read_with(cx, |v, _| v.helpers.clone()).unwrap();
+            let still = &helpers.still;
+            eprintln!(
+                "PASS: still helper {} MiB, transfer {} MiB after 1400 navigation events",
+                still.helper_rss() / crate::memory::MIB,
+                still.transfer_bytes() / crate::memory::MIB
+            );
             let any: AnyWindowHandle = handle.into();
             any.update(cx, |_, window, _| window.remove_window())
                 .unwrap();

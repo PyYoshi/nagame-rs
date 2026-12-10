@@ -58,28 +58,37 @@ fn rgba_frames<'a>(
         Frames::Image => Box::new(of(image)),
         Frames::Clip(clip) => Box::new(clip.images.iter().flat_map(move |image| of(image))),
         Frames::File(path, turns, limit) => Box::new(
-            crate::decoder::gif_frames(path, *turns, *limit)?.map(|frame| {
-                let frame = frame?;
-                let delay = frame.delay();
-                let mut pixels = frame.into_buffer();
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-                Ok((pixels, delay))
-            }),
+            nagame_codec::animation::gif_frames(path, *turns, *limit)
+                .map_err(crate::failure::message)?
+                .map(|frame| {
+                    let frame = frame.map_err(crate::failure::message)?;
+                    let delay = frame.delay();
+                    let mut pixels = frame.into_buffer();
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        pixel.swap(0, 2);
+                    }
+                    Ok((pixels, delay))
+                }),
         ),
     })
 }
 /// PDFのページを基準解像度（limitまで）で描き直し、追加回転を反映する。
-fn full_page(path: &Path, page: u32, turns: u8, limit: u64) -> Result<Arc<RenderImage>, String> {
-    let rendered = crate::pdf::render(
-        path,
-        page,
-        crate::pdf::Mode::Base { limit },
-        crate::pdf::Class::Open,
-        || false,
-    )
-    .map_err(crate::failure::message)?;
+fn full_page(
+    client: &crate::pdf::Client,
+    path: &Path,
+    page: u32,
+    turns: u8,
+    limit: u64,
+) -> Result<Arc<RenderImage>, String> {
+    let rendered = client
+        .render(
+            path,
+            page,
+            crate::pdf::Mode::Base { limit },
+            crate::pdf::Class::Open,
+            || false,
+        )
+        .map_err(crate::failure::message)?;
     let pixels = match turns % 4 {
         1 => image::imageops::rotate90(&rendered.pixels),
         2 => image::imageops::rotate180(&rendered.pixels),
@@ -269,7 +278,7 @@ impl Viewer {
                     // 再生のために一度デコードできたフレームなので、その後に予算が下がっても
                     // （メモリー逼迫時など）書き出しを失敗させない。
                     let (path, turns) = player.source();
-                    Frames::File(path.to_path_buf(), turns, crate::decoder::DEFAULT_LIMIT)
+                    Frames::File(path.to_path_buf(), turns, crate::memory::STILL_MAX)
                 }
             },
         };
@@ -303,6 +312,7 @@ impl Viewer {
             .as_ref()
             .filter(|pdf| pdf.reduced && self.pages == 1 && !crate::memory::under_pressure())
             .map(|pdf| (pdf.path.clone(), pdf.page, self.turns, self.budget.still));
+        let helpers = self.helpers.clone();
         let selection = cx.prompt_for_new_path(&parent, Some(&name));
         let executor = cx.background_executor().clone();
         cx.spawn(async move |viewer, cx| {
@@ -327,7 +337,9 @@ impl Viewer {
             let output = path.clone();
             let task = executor.spawn(async move {
                 let image = match redraw {
-                    Some((path, page, turns, limit)) => full_page(&path, page, turns, limit)?,
+                    Some((path, page, turns, limit)) => {
+                        full_page(&helpers.pdf, &path, page, turns, limit)?
+                    }
                     None => image,
                 };
                 save(&image, &frames, &output)
@@ -381,14 +393,31 @@ impl Viewer {
             None => self.image.as_ref().map(|p| p.frame_count()),
         };
         let pages = self.pages;
+        // 形式と元の寸法は、読み込んだときに補助プロセスが調べた値を使う（開き直さない）。
+        // 表示できなかった画像は、補助プロセスで調べ直す（別の画像へ移ったら待つのをやめる）。
+        let source = self.source.clone();
+        let helpers = self.helpers.clone();
+        let superseded = self.requests.superseded(self.generation);
         let task = cx.background_executor().spawn(async move {
             let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-            let [w, h] = crate::decoder::dimensions(&path)?;
+            let source = match source {
+                Some(source) => source,
+                None => helpers
+                    .still
+                    .probe(
+                        &path,
+                        crate::memory::current(0).still,
+                        crate::still::Class::Open,
+                        superseded,
+                    )
+                    .map(|probed| crate::pipeline::Source::from(&probed))
+                    .map_err(crate::failure::message)?,
+            };
             Ok::<_, String>(i18n::image_information(i18n::ImageInformation {
                 path: &path,
-                format: &crate::decoder::format_name(&path)?,
+                format: &source.format,
                 bytes: metadata.len(),
-                original: [w, h],
+                original: source.size,
                 displayed: dimensions,
                 frames,
                 pages,
@@ -492,7 +521,7 @@ mod tests {
             }
         }
         let limits = Limits {
-            frame: crate::decoder::DEFAULT_LIMIT,
+            frame: crate::memory::STILL_MAX,
             resident: u64::MAX,
             ahead: u64::MAX,
         };
@@ -519,20 +548,21 @@ mod tests {
             ("clip.gif", Frames::Clip(clip)),
             (
                 "file.gif",
-                Frames::File(source.clone(), 1, crate::decoder::DEFAULT_LIMIT),
+                Frames::File(source.clone(), 1, crate::memory::STILL_MAX),
             ),
         ] {
             let path = root.join(name);
             save(&first.image, &frames, &path).unwrap();
-            let decoded = crate::decoder::decode(&path, 0).unwrap();
-            assert_eq!(decoded.frames.len(), 2, "{name}");
+            let frames: Vec<_> =
+                nagame_codec::animation::gif_frames(&path, 0, crate::memory::STILL_MAX)
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(frames.len(), 2, "{name}");
             // 90°回転、元の色（デコード後はBGRA）、遅延が保たれている。
-            assert_eq!(decoded.dimensions, [2., 3.], "{name}");
-            assert_eq!(
-                decoded.frames[0].buffer().get_pixel(0, 0).0,
-                [0, 0, 255, 255]
-            );
-            assert_eq!(decoded.frames[1].delay().numer_denom_ms(), (80, 1));
+            assert_eq!(frames[0].buffer().dimensions(), (2, 3), "{name}");
+            assert_eq!(frames[0].buffer().get_pixel(0, 0).0, [0, 0, 255, 255]);
+            assert_eq!(frames[1].delay().numer_denom_ms(), (80, 1));
         }
         std::fs::remove_dir_all(root).unwrap();
     }

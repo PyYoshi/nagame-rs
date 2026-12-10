@@ -3,9 +3,9 @@
 //! 全フレームが予算内なら保持して繰り返し再生し、超えたら再生済みのチャンクを捨てて
 //! ループごとにファイルから読み直す（逐次デコード）。切り替えに先頭からの読み直しは要らない。
 
-use crate::decoder;
 use gpui::RenderImage;
 use image::Frame;
+use nagame_codec::animation::gif_frames;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -301,9 +301,9 @@ impl Decoder {
         let mut skip = self.resume.frame;
         let mut first_lap = true;
         loop {
-            let frames = match decoder::gif_frames(path, turns, self.limits.frame) {
+            let frames = match gif_frames(path, turns, self.limits.frame) {
                 Ok(frames) => frames,
-                Err(error) => return self.fail(error),
+                Err(failure) => return self.fail(crate::failure::message(failure)),
             };
             let mut count = 0usize;
             for frame in frames {
@@ -313,11 +313,12 @@ impl Decoder {
                 let frame = match frame {
                     Ok(frame) => frame,
                     // 途中で壊れていたら、ブラウザと同じく読めたところでループを終える。
-                    Err(error) if count > 0 => {
-                        self.shared.state.lock().unwrap().error = Some(error);
+                    Err(failure) if count > 0 => {
+                        self.shared.state.lock().unwrap().error =
+                            Some(crate::failure::message(failure));
                         break;
                     }
-                    Err(error) => return self.fail(error),
+                    Err(failure) => return self.fail(crate::failure::message(failure)),
                 };
                 count += 1;
                 if skip > 0 {
@@ -785,7 +786,7 @@ mod tests {
 
     fn limits(resident: u64, ahead: u64) -> Limits {
         Limits {
-            frame: decoder::DEFAULT_LIMIT,
+            frame: crate::memory::STILL_MAX,
             resident,
             ahead,
         }

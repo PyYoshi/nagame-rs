@@ -261,6 +261,12 @@ impl Client {
         })
     }
 
+    /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット。バイト）を変える。値が変われば、
+    /// 処理中の描画の後に補助プロセスを止める（次の描画で起動し直す）。
+    pub fn set_data_limit(&self, bytes: u64) {
+        self.role.set_data_limit(bytes);
+    }
+
     /// 転送バッファーの大きさ（保持の上限。バイト）を変える。これを超えるページは帯に分けて運ぶ。
     /// 保持しているバッファーより小さくなれば、処理中の描画の後にバッファーを手放して補助プロセスを
     /// 止める（次の描画で起動し直す）。
@@ -280,10 +286,10 @@ impl Client {
         self.role.trim();
     }
 
-    /// pathの文書で記録した異常終了・時間切れと、補助プロセスを起動できなかったことを消し、
-    /// もう一度試せるようにする（F5）。
-    pub fn forget(&self, path: &Path) {
-        self.role.forget(path);
+    /// target（[`crate::Target::of`]。文書のファイル）で記録した異常終了・時間切れと、補助
+    /// プロセスを起動できなかったことを消し、もう一度試せるようにする（F5）。
+    pub fn forget(&self, target: &crate::Target) {
+        self.role.forget(target);
     }
 
     /// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。NAGAME_PROFILEのログ用。

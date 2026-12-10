@@ -1614,6 +1614,93 @@ fn buffers_of_helpers_not_reaped_in_time_are_replaced() {
     assert_eq!(nonzero, 0);
 }
 
+/// pidの補助プロセスのRLIMIT_DATA（ソフト、ハード）。
+fn data_limits(pid: u32) -> [String; 2] {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let data = limits
+        .lines()
+        .find(|line| line.starts_with("Max data size"))
+        .unwrap();
+    let values: Vec<_> = data.split_whitespace().skip(3).take(2).collect();
+    [values[0].to_owned(), values[1].to_owned()]
+}
+
+#[test]
+fn started_helpers_serve_the_first_job_and_a_new_data_limit_restarts_them() {
+    let lane = lane();
+    let path = write("prestart");
+    // 仕事を待たずに起動し、最初の仕事はその補助プロセスが受ける。
+    lane.start();
+    assert!(eventually(|| lane.rss() > 0));
+    let started = pid(&lane, &path);
+    lane.start();
+    assert_eq!(pid(&lane, &path), started);
+    let limit = SETTINGS.data_limit.to_string();
+    assert_eq!(data_limits(started), [limit.clone(), limit]);
+    // 同じ値なら止めない。違う値なら止めて、次の仕事で新しいハードリミットで起動し直す。
+    lane.set_data_limit(SETTINGS.data_limit);
+    assert_eq!(pid(&lane, &path), started);
+    let smaller = SETTINGS.data_limit / 2;
+    lane.set_data_limit(smaller);
+    let restarted = pid(&lane, &path);
+    assert_ne!(restarted, started);
+    let limit = smaller.to_string();
+    assert_eq!(data_limits(restarted), [limit.clone(), limit]);
+    // 起動できないなら何もしない（仕事のときに起動の失敗として返る）。
+    let missing = Lane::<Test>::new("test", Launch::new("/nonexistent/nagame"), SETTINGS);
+    missing.start();
+    assert_eq!(
+        call(&missing, &path, Request::Echo, Class::Open).err(),
+        Some(Error::Startup)
+    );
+}
+
+/// pidのCPUのアフィニティの数。
+fn affinity_of(pid: u32) -> usize {
+    // SAFETY: 0で初期化したcpu_set_tは有効で、sched_getaffinityは大きさの分だけ書く。
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        assert_eq!(
+            libc::sched_getaffinity(
+                pid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &mut set
+            ),
+            0
+        );
+        libc::CPU_COUNT(&set) as usize
+    }
+}
+
+#[test]
+fn helpers_narrow_their_cpu_affinity_to_the_given_parallelism() {
+    let path = write("affinity");
+    let host = crate::affinity_count();
+    // 渡さなければ絞らない。渡せば先頭からその数（本体から受け継いだ数まで）。
+    for (parallelism, expected) in [
+        (None, host),
+        (Some(1), 1),
+        (Some(2), 2.min(host)),
+        (Some(8), 8.min(host)),
+        (Some(host + 5), host),
+    ] {
+        let launch = match parallelism {
+            Some(parallelism) => launch().parallelism(parallelism),
+            None => launch(),
+        };
+        let lane = Lane::<Test>::new("test", launch, SETTINGS);
+        // 絞るのは準備をするスレッド（製品の補助プロセスでは唯一のスレッド。テストではlibtestの
+        // メインスレッドが別に残るので、スレッドごとの最小を見る）。
+        let pid = pid(&lane, &path);
+        let narrowest = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|task| affinity_of(task.unwrap().file_name().to_str().unwrap().parse().unwrap()))
+            .min()
+            .unwrap();
+        assert_eq!(narrowest, expected, "{parallelism:?}");
+    }
+}
+
 #[test]
 fn releasing_the_buffer_stops_the_helper() {
     let lane = lane();

@@ -521,7 +521,7 @@ fn clients_remember_that_the_helper_could_not_start_until_forgotten() {
     );
     assert_eq!(tried(), 1);
     // F5で消えて、次の要求でもう一度試す。
-    client.forget(&path);
+    client.forget(&crate::Target::of(&path));
     assert_eq!(client.open(&path), Err(Failure::Startup));
     assert_eq!(tried(), 2);
 }

@@ -38,15 +38,11 @@ use std::{
 pub const ROLE: &str = "still";
 /// 1辺の上限（GPUIのテクスチャの上限）。
 pub const MAX_SIDE: u32 = crate::decode::MAX_SIDE;
-/// 本体が決めた並列度（JPEG XLの並列実行とlibheifのタイルの復号のスレッドの数）。補助プロセスは
-/// 権限を絞った後に `/proc` やcgroupを読めないので、本体が決めて起動時に渡す。
-const THREADS_ENV: &str = "NAGAME_HELPER_THREADS";
-/// 本体が決めたlibheifのタイルの並列度（`set_max_decoding_threads`）。
-const TILES_ENV: &str = "NAGAME_HELPER_TILES";
 /// libheifのタイルの並列度の上限（移行前の本体と同じ、libheifの既定の4）。
 const MAX_TILES: usize = 4;
-/// 並列度の上限（環境変数の値をこれに収める）。
-const MAX_THREADS: usize = 256;
+/// [`Client::new`] が受け付ける並列度Pの上限（安全のための値）。本体はPを32までに抑えて渡す
+/// （`RLIMIT_DATA` の余裕から。src/still.rsの `MAX_PARALLELISM`）。
+const MAX_PARALLELISM: usize = 256;
 /// 補助プロセスの起動の制限時間。
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// 「調べる」の制限時間。
@@ -88,56 +84,38 @@ fn data_limit(limit: u64) -> u64 {
     limit.saturating_mul(DATA_FACTOR).saturating_add(DATA_EXTRA)
 }
 
-/// 並列度Wのときのlibheifのタイルの並列度T（min(W, 4)。移行前の本体と同じ並列度を超えない）。
-fn tiles(threads: usize) -> usize {
-    threads.clamp(1, MAX_TILES)
+/// 並列度Pのときのlibheifのタイルの並列度T（min(P, 4)。移行前の本体と同じ並列度を超えない）。
+fn tiles(parallelism: usize) -> usize {
+    parallelism.clamp(1, MAX_TILES)
 }
 
-/// 補助プロセスに許すスレッドの数。threadsは並列度W、tilesはlibheifのタイルの並列度T、cpusは本体の
-/// CPUのアフィニティの数（dav1dのスレッドの数Dの見積もり）。式は 1＋max(W, T×(D＋1))＋8。
+/// 並列度Pの補助プロセスに許すスレッドの数。補助プロセスは準備の初めにCPUのアフィニティをP個に
+/// 絞る（`nagame_helper::Launch::parallelism`）ので、JPEG XLの並列実行の本数W、AV1のデコーダー
+/// （dav1d）がアフィニティの数から自分で決めるスレッドの数D、libheifのタイルの並列度Tは、W＝D＝P、
+/// T＝min(P, 4)。式は 1＋max(W, T×(D＋1))＋8。本体がPを32までに抑えるので最大141本（この関数は
+/// [`MAX_PARALLELISM`] の256まで受け付け、そのときは1,037本）。
 ///
 /// 補助プロセスの外から `/proc/PID/status` で数えた最大（2026-12-10、Ryzen 16スレッド、3840×2160の
 /// 合成画像。待機に入って止めた後は、どの形式も1本＝仕事の後に残るスレッドはない）:
-/// - PNG・JPEG・WebP・TIFF・GIF・ICO・ICNS: 1本（Wによらない）
+/// - PNG・JPEG・WebP・TIFF・GIF・ICO・ICNS: 1本（Pによらない）
 /// - JPEG XL: W本（自前の並列実行。仕事ごとに起こして待ち合わせる）
 /// - HEIC（libde265。タイルごとにワーカー1本）: 単一の画像は2本、4×4のグリッドは1＋T×2
-/// - AVIF（dav1d）: 単一の画像は1＋D（17本）、4×4のグリッドは1＋T×(D＋1)（T＝4で69本）
+/// - AVIF（dav1d）: 単一の画像は1＋D（D＝16で17本）、4×4のグリッドは1＋T×(D＋1)（69本）
 ///
-/// Dはdav1dがCPUのアフィニティの数から自動で決める数（256まで）で、Wによらない。libheif 1.17
-/// （配布物が同梱する版）のAPIではコーデックのスレッドの数を設定できない（`num_codec_threads` は
-/// 1.21から）ので、本体がアフィニティの数からDを見積もる（補助プロセスへは渡さない）。上限の検査は
-/// 仲介スレッドの抜き取り（50 msごと）なので、正当な復号が上限を超えないことは、この式が実測の最大を
-/// 覆うことで保証する。
-fn max_threads(threads: usize, tiles: usize, cpus: usize) -> usize {
-    let codec = cpus.clamp(1, DAV1D_THREADS);
-    threads
-        .max(tiles.max(1).saturating_mul(codec + 1))
+/// 上限の検査は仲介スレッドの抜き取り（50 msごと）なので、正当な復号が上限を超えないことは、この
+/// 式が実測の最大を覆うことで保証する。
+fn max_threads(parallelism: usize) -> usize {
+    let tiles = tiles(parallelism);
+    parallelism
+        .max(tiles.saturating_mul(parallelism + 1))
         .saturating_add(1 + THREAD_MARGIN)
 }
 
-/// dav1dが自動で決めるスレッドの数の上限（DAV1D_MAX_THREADS）。
-const DAV1D_THREADS: usize = 256;
 /// スレッドの数の上限に足す余裕。
 const THREAD_MARGIN: usize = 8;
 
-/// 本体のCPUのアフィニティの数（補助プロセスは本体から受け継ぐ）。dav1dはこの数からスレッドの数を
-/// 決める（cgroupの制限で `available_parallelism` が小さくても、アフィニティの数を使う）。
-fn affinity_cpus() -> usize {
-    // SAFETY: cpu_set_tは0で初期化した値が有効で、sched_getaffinityは大きさの分だけ書く。
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-            libc::CPU_COUNT(&set).max(1) as usize
-        } else {
-            std::thread::available_parallelism().map_or(1, |threads| threads.get())
-        }
-    }
-}
-
 /// 静止画のレーンの設定値。
-fn settings(data_limit: u64, transfer_limit: u64, threads: usize) -> Settings {
-    let cpus = affinity_cpus();
-    let tiles = tiles(threads);
+fn settings(data_limit: u64, transfer_limit: u64, parallelism: usize) -> Settings {
     Settings {
         start_timeout: START_TIMEOUT,
         reap_timeout: REAP_TIMEOUT,
@@ -145,7 +123,7 @@ fn settings(data_limit: u64, transfer_limit: u64, threads: usize) -> Settings {
         watch: WATCH,
         abandon_after: ABANDON_AFTER,
         preempt_prefetch: true,
-        max_threads: Some(max_threads(threads, tiles, cpus)),
+        max_threads: Some(max_threads(parallelism)),
         poll: POLL,
         cancel_check: CANCEL_CHECK,
         crash_limit: CRASH_LIMIT,
@@ -206,6 +184,14 @@ pub struct Probed {
     pub width: u32,
     pub height: u32,
 }
+impl Probed {
+    /// GIF（中身から判定したもの。判定できなければ拡張子による）。本体はアニメーションとして
+    /// 再生する。補助プロセスの申告なので、GIFでないファイルがGIFとして扱われても、GIFの
+    /// デコーダーが読めずにエラーになるだけ（拡張子が `.gif` のファイルと同じ）。
+    pub fn is_gif(&self) -> bool {
+        self.format == crate::decode::GIF
+    }
+}
 
 /// 復号した画像。
 pub struct Decoded {
@@ -216,6 +202,13 @@ pub struct Decoded {
     /// 補助プロセスが測った復号そのものの時間（マイクロ秒）。補助プロセスの申告で、本体は信頼
     /// しない（`decode-bench` と `NAGAME_PROFILE` のログにだけ使う）。
     pub micros: u64,
+}
+
+impl Decoded {
+    /// GIFの先頭フレーム（[`Probed::is_gif`] と同じ判定）。
+    pub fn is_gif(&self) -> bool {
+        self.format == crate::decode::GIF
+    }
 }
 
 /// 静止画の補助プロセスのクライアント。1本の仲介スレッド（レーン）と、最大1つの補助プロセスを
@@ -232,14 +225,13 @@ impl Client {
     /// launchで起動する補助プロセスを使う。limitは逼迫していないときの展開上限（バイト）で、
     /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット）を「limit×4＋256 MiB」にする
     /// （要求ごとのソフトリミットは、その要求の展開上限から同じ式で決める）。transfer_limitは
-    /// 転送バッファーの大きさ（保持の上限。[`Client::set_transfer_limit`]）。threadsは並列度Wで、
-    /// 補助プロセスへ渡し、スレッドの数の上限もここから決める。
-    pub fn new(launch: Launch, limit: u64, transfer_limit: u64, threads: usize) -> Self {
-        let threads = threads.clamp(1, MAX_THREADS);
+    /// 転送バッファーの大きさ（保持の上限。[`Client::set_transfer_limit`]）。parallelismは並列度P
+    /// （1〜256に収める。本体は32以下を渡す）で、必ず補助プロセスへ渡し（静止画の役割は、渡されな
+    /// ければ起動しない）、スレッドの数の上限もここから決める。
+    pub fn new(launch: Launch, limit: u64, transfer_limit: u64, parallelism: usize) -> Self {
+        let threads = parallelism.clamp(1, MAX_PARALLELISM);
         Self {
-            launch: launch
-                .env(THREADS_ENV, threads.to_string())
-                .env(TILES_ENV, tiles(threads).to_string()),
+            launch: launch.parallelism(threads),
             probe_timeout: PROBE_TIMEOUT,
             decode_timeout: DECODE_TIMEOUT,
             // 静止画の役割は、準備できないと答えない（答えたら起動の失敗として扱う）。
@@ -278,43 +270,66 @@ impl Client {
         class: Class,
         cancelled: impl Fn() -> bool,
     ) -> Result<Decoded, Failure> {
+        self.decode_unless(path, limit, class, cancelled, |_| false)
+            .map(|decoded| decoded.unwrap_or_else(|_| unreachable!("never skipped")))
+    }
+
+    /// [`Client::decode`] と同じだが、調べた結果でskipがtrueなら復号させずにErr(調べた結果)を
+    /// 返す（同じ仕事の中で決めるので、調べる要求は1回。GIFをアニメーションとして開くときに使う）。
+    pub fn decode_unless(
+        &self,
+        path: &Path,
+        limit: u64,
+        class: Class,
+        cancelled: impl Fn() -> bool,
+        skip: fn(&Probed) -> bool,
+    ) -> Result<Result<Decoded, Probed>, Failure> {
         let hint = hint(path);
         let (probe_timeout, decode_timeout) = (self.probe_timeout, self.decode_timeout);
         self.call(path, class, cancelled, move |exchange| {
             exchange.set_data_limit(data_limit(limit));
             let probed = probe(exchange, hint.clone(), limit, probe_timeout)?;
-            let bytes = u64::from(probed.width) * u64::from(probed.height) * 4;
-            if bytes > limit {
-                return Err(Failure::Limit(limit));
+            if skip(&probed) {
+                return Ok(Err(probed));
             }
-            let deadline = exchange.started().unwrap_or_else(Instant::now)
-                + decode_timeout
-                + Duration::from_secs(bytes / BYTES_PER_SECOND);
-            let (width, height) = (probed.width, probed.height);
-            let mut micros = 0;
             // 補助プロセスは調べた後にファイルを閉じたので、最初の帯にもう一度付ける。
             exchange.attach_input();
-            // 補助プロセスが何を書いても、読むのは検査した大きさだけ。
-            let pixels = exchange.receive(
-                bytes,
-                deadline,
-                SMALL_MESSAGE,
-                |band| Request::Decode {
-                    limit,
-                    hint: hint.clone(),
-                    width,
-                    height,
-                    band,
-                },
-                |response, fds| decoded(response, fds, [width, height], limit, &mut micros),
-            )?;
-            let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or(Failure::Io)?;
-            Ok(Decoded {
-                format: probed.format,
-                pixels,
-                micros,
-            })
+            write(exchange, probed, hint, limit, decode_timeout).map(Ok)
         })
+    }
+
+    /// 別の仕事で調べた結果（probed）の寸法で、pathを書かせる（この仕事では調べ直さない）。返る
+    /// 画像の寸法は必ずprobedと同じ: 本体はその大きさだけを読み、補助プロセスは復号した寸法が
+    /// 要求と違えば書かずに「壊れている」を返す（調べてから書かせるまでにファイルが変わった場合）。
+    /// 調べた寸法で予算を決めてから読む呼び出し（比較の組）に使う。
+    pub fn decode_probed(
+        &self,
+        path: &Path,
+        limit: u64,
+        class: Class,
+        cancelled: impl Fn() -> bool,
+        probed: &Probed,
+    ) -> Result<Decoded, Failure> {
+        let hint = hint(path);
+        let decode_timeout = self.decode_timeout;
+        let probed = probed.clone();
+        self.call(path, class, cancelled, move |exchange| {
+            exchange.set_data_limit(data_limit(limit));
+            write(exchange, probed, hint, limit, decode_timeout)
+        })
+    }
+
+    /// 仕事を待たずに補助プロセスを起動しておく（libheifの読み込みを最初の画像から隠す）。
+    /// 起動できなくても何もしない（最初の仕事で起動し直し、そこで起動の失敗として返る）。
+    pub fn start(&self) {
+        self.role.start(|| Ok(self.launch.clone()));
+    }
+
+    /// 逼迫していないときの展開上限（バイト）を変える（設定でメモリーの予算を変えたとき）。
+    /// 補助プロセスのメモリー上限（RLIMIT_DATAのハードリミット）が「limit×4＋256 MiB」で変われば、
+    /// 処理中の仕事の後に補助プロセスを止める（次の仕事で起動し直す）。
+    pub fn set_limit(&self, limit: u64) {
+        self.role.set_data_limit(data_limit(limit));
     }
 
     /// 転送バッファーの大きさ（保持の上限。バイト）を変える。これを超える画像は帯に分けて運ぶ。
@@ -335,10 +350,10 @@ impl Client {
         self.role.trim();
     }
 
-    /// pathで記録した異常終了・時間切れと、補助プロセスを起動できなかったことを消し、もう一度
-    /// 試せるようにする（F5）。
-    pub fn forget(&self, path: &Path) {
-        self.role.forget(path);
+    /// target（[`crate::Target::of`]）で記録した異常終了・時間切れと、補助プロセスを起動できな
+    /// かったことを消し、もう一度試せるようにする（F5）。
+    pub fn forget(&self, target: &crate::Target) {
+        self.role.forget(target);
     }
 
     /// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。NAGAME_PROFILEのログ用。
@@ -374,6 +389,48 @@ fn hint(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// 調べた結果（probed）の寸法で書かせて受け取る。probedは呼び出し側が作れる値なので、ここで1辺の
+/// 範囲（[`check_sides`]）と展開上限（幅×高さ×4がlimit以下）を検査し直し、外れていれば補助
+/// プロセスへ何も送らずに失敗する。仕事の最初の帯にはファイルが付いている（付け直すのは呼び出し側）。
+fn write(
+    exchange: &mut Exchange<'_, Still>,
+    probed: Probed,
+    hint: String,
+    limit: u64,
+    decode_timeout: Duration,
+) -> Result<Decoded, Failure> {
+    check_sides(probed.width, probed.height)?;
+    let bytes = u64::from(probed.width) * u64::from(probed.height) * 4;
+    if bytes > limit {
+        return Err(Failure::Limit(limit));
+    }
+    let deadline = exchange.started().unwrap_or_else(Instant::now)
+        + decode_timeout
+        + Duration::from_secs(bytes / BYTES_PER_SECOND);
+    let (width, height) = (probed.width, probed.height);
+    let mut micros = 0;
+    // 補助プロセスが何を書いても、読むのは検査した大きさだけ。
+    let pixels = exchange.receive(
+        bytes,
+        deadline,
+        SMALL_MESSAGE,
+        |band| Request::Decode {
+            limit,
+            hint: hint.clone(),
+            width,
+            height,
+            band,
+        },
+        |response, fds| decoded(response, fds, [width, height], limit, &mut micros),
+    )?;
+    let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or(Failure::Io)?;
+    Ok(Decoded {
+        format: probed.format,
+        pixels,
+        micros,
+    })
+}
+
 /// 調べる会話。形式と寸法を調べ、1辺の範囲を検査する（展開上限との比較は、復号するときだけ）。
 fn probe(
     exchange: &mut Exchange<'_, Still>,
@@ -386,7 +443,7 @@ fn probe(
 }
 
 /// 補助プロセスが名乗った失敗。limitは要求の展開上限。
-fn refused(refused: Refused, limit: u64) -> Failure {
+pub(crate) fn refused(refused: Refused, limit: u64) -> Failure {
     match refused {
         Refused::Io => Failure::Io,
         Refused::Corrupt(detail) => Failure::Corrupt(Some(printable(&detail))),

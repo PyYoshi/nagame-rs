@@ -11,26 +11,19 @@ license = "GPL-3.0-or-later"
 members = ["crates/helper", "crates/codec"]
 
 [features]
-ui-smoke = ["nagame-codec/synthetic"]
+ui-smoke = ["nagame-codec/synthetic", "nagame-codec/fault-injection"]
 
 [dependencies]
 gpui = "=0.2.2"
+# 画素の操作（回転・見開きの合成）と、保存・コピーの符号化。画像ファイルの復号は補助プロセス
+# （nagame-codec）だけが行う（GIFのフレーム列は段階4まで nagame_codec::animation を本体で呼ぶ）。
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
-libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
-# ICNSが含むJPEG 2000の画像を復号する（src/icon.rs）。純Rustで、システムライブラリは要らない。
-# imageクレートのデコーダーとして使う。版を固定する。src/icon.rsが、このデコーダーと同じ読み方で
-# ヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
-hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
-# JPEG XLを復号する（libjxl/jxl-rs）。純Rustで、システムライブラリは要らない。版を固定する。
-# src/heap.rsの上限が、このデコーダーの確保のしかた（画像のバッファーは8バイト境界で、失敗を
-# エラーとして返す）に合わせてある（更新するときの確認は docs/architecture.md を参照）。
-jxl = "=0.8.0"
 i18n-embed = { version = "0.16", default-features = false, features = ["fluent-system", "rust-embed", "desktop-requester"] }
 i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# PDFの補助プロセスと、本体が使うクライアント（crates/codec）。
+# 静止画とPDFの補助プロセスと、本体が使うクライアント（crates/codec）。
 nagame-codec = { path = "crates/codec" }
 # 補助プロセスと同じglibcのアロケーター設定（tune_allocator）。
 nagame-helper = { path = "crates/helper" }
@@ -60,13 +53,6 @@ lto = "thin"
 # GPUI → gpui_http_client → zed-async-tar → xattr 0.2.3 が、Linuxでは削除済みのlibcの別名を使う。
 xattr = { path = "vendor/xattr" }
 
-
-# 移行の間だけ、本体内の復号と補助プロセス経由の復号を交互に計る（段階3cで消す）。補助プロセス
-# 経由だけの計測は nagame-codec の decode-bench。
-[[bin]]
-name = "decode-compare"
-path = "src/bin/decode-compare.rs"
-test = false
 
 [dev-dependencies]
 # テストは合成PDF（pdf::synthetic）を使う。

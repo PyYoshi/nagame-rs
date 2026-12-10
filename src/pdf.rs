@@ -1,125 +1,49 @@
 //! PDFの補助プロセスのクライアント（`nagame_codec::pdf`）を使う本体側の層。
 //! PDFiumは補助プロセスだけがロードし、本体はページ数・寸法と、検査済みのBGRAの画素だけを
-//! 受け取る。補助プロセスのメモリー上限・転送バッファーを保持する上限の決定を受け持つ（失敗の
-//! 種類の翻訳は `failure`）。
+//! 受け取る。クライアントの持ち主は `Viewer`（`helpers::Helpers`）。補助プロセスのメモリー上限・
+//! 転送バッファーを保持する上限の決定を受け持つ（失敗の種類の翻訳は `failure`、静止画の同じ層は
+//! `still`）。
 
-use nagame_codec::{Failure, Launch, pdf::Client};
-use std::{
-    path::Path,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use crate::memory::Budget;
 
 #[cfg(any(test, feature = "ui-smoke"))]
 pub use nagame_codec::pdf::synthetic;
-pub use nagame_codec::pdf::{Class, MAX_SIDE, Mode, Rendered, is_pdf};
+pub use nagame_codec::pdf::{Class, Client, MAX_SIDE, Mode, is_pdf};
 
-/// PDFを開き、ページごとの論理寸法を返す。一覧の解決（バックグラウンド）から呼ぶ。
-pub fn open(path: &Path) -> Result<Vec<[f32; 2]>, Failure> {
-    client().open(path)
+/// クライアントを作る（補助プロセスは最初の要求で起動する）。メモリー上限は逼迫していないときの
+/// 予算（base）から、転送バッファーの大きさは現在の予算（current）から決める。
+pub fn client(current: &Budget, base: &Budget) -> Client {
+    Client::new(
+        crate::helpers::launch(nagame_codec::pdf::ROLE),
+        data_limit(base),
+        current.transfer,
+    )
 }
 
-/// pageを描く。cancelledがtrueになったら待つのをやめる（描画中の処理は最後まで続く）。
-pub fn render(
-    path: &Path,
-    page: u32,
-    mode: Mode,
-    class: Class,
-    cancelled: impl Fn() -> bool,
-) -> Result<Rendered, Failure> {
-    client().render(path, page, mode, class, cancelled)
+/// 予算を求め直すたびに呼ぶ。転送バッファーの大きさ（保持の上限）を現在の予算から、補助プロセスの
+/// メモリー上限を逼迫していないときの予算から決める（[`data_limit`]）。保持しているバッファーより
+/// 小さくなれば手放して、上限が変われば、補助プロセスを止める（次の要求で起動し直す）。
+pub fn set_budget(client: &Client, current: &Budget, base: &Budget) {
+    client.set_transfer_limit(current.transfer);
+    client.set_data_limit(data_limit(base));
 }
 
-/// メモリー逼迫への対応。転送バッファーを手放し、補助プロセスを止める（次の要求で起動し直す）。
-/// PDFを開く前はクライアントを作らない。
-pub fn trim() {
-    if let Some(client) = CLIENT.get() {
-        client.trim();
-    }
-}
-
-/// pathの文書で記録した異常終了・時間切れを消し、もう一度試せるようにする（F5）。
-pub fn forget(path: &Path) {
-    if let Some(client) = CLIENT.get() {
-        client.forget(path);
-    }
-}
-
-/// 転送バッファーの大きさ（保持の上限。`memory::Budget::transfer`）。予算を求め直すたびに
-/// 呼ぶ。保持しているバッファーより小さくなれば、手放して補助プロセスを止める。PDFを開く前は値だけを
-/// 覚える。
-pub fn set_transfer_limit(bytes: u64) {
-    TRANSFER_LIMIT.store(bytes, Ordering::Relaxed);
-    if let Some(client) = CLIENT.get() {
-        client.set_transfer_limit(bytes);
-    }
-}
-
-/// 転送バッファーのうち、それまでに使った範囲（バイト）。台帳の画像以外の保持量に数える。
-pub fn transfer_bytes() -> u64 {
-    CLIENT.get().map_or(0, Client::transfer_bytes)
-}
-
-/// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。NAGAME_PROFILEのログ用。
-pub fn helper_rss() -> u64 {
-    CLIENT.get().map_or(0, Client::helper_rss)
-}
-
-/// アプリが使うクライアント。最初のPDFで作る。テストもこの1つを共有する（同じ種類の要求は
-/// 最新の1件に置き換わるので、先読み・表示解像度の種類を使うテストを足すときは干渉に注意する）。
-static CLIENT: OnceLock<Client> = OnceLock::new();
-/// クライアントを作る前に受け取った、転送バッファーの大きさ。
-static TRANSFER_LIMIT: AtomicU64 = AtomicU64::new(32 * crate::memory::MIB);
-
-fn client() -> &'static Client {
-    CLIENT.get_or_init(|| {
-        Client::new(
-            launch(),
-            helper_limit(),
-            TRANSFER_LIMIT.load(Ordering::Relaxed),
-        )
-    })
-}
-
-/// 補助プロセスのメモリー上限（RLIMIT_DATA）。RAMの1/4を1〜4 GiBに収める。
-fn helper_limit() -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    crate::memory::system().map_or(2 * GIB, |system| (system.total / 4).clamp(GIB, 4 * GIB))
-}
-
-#[cfg(not(test))]
-fn launch() -> Launch {
-    Launch::helper(nagame_codec::pdf::ROLE)
-}
-
-/// テストでは、テストバイナリーの `pdf::tests::helper_process` を補助プロセスとして動かす。
-#[cfg(test)]
-fn launch() -> Launch {
-    Launch::new("/proc/self/exe")
-        .args([
-            "--exact",
-            "pdf::tests::helper_process",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(tests::ROLE_ENV, nagame_codec::pdf::ROLE)
+/// 補助プロセスのメモリー上限（RLIMIT_DATA）。逼迫していないときの予算の2倍を1〜4 GiBに収める
+/// （自動の予算ではRAMの1/4。PDFiumの使用量は出力の大きさに比例しないので、展開上限からは導かない）。
+fn data_limit(base: &Budget) -> u64 {
+    const GIB: u64 = 1024 * crate::memory::MIB;
+    base.total.saturating_mul(2).clamp(GIB, 4 * GIB)
 }
 
 #[cfg(test)]
-// helper_equivalenceが使うのでpub(crate)にしている（段階3cでhelper_equivalenceと一緒に戻す）。
-pub(crate) mod tests {
-    /// テスト用の補助プロセスとして起動されたことを示す環境変数（値は役割の名前）。
-    pub const ROLE_ENV: &str = "NAGAME_TEST_HELPER";
+mod tests {
+    use crate::memory::{Budget, MIB};
 
-    /// 補助プロセスとして起動されたときだけ処理を行う。通常のテスト実行では何もしない。
     #[test]
-    fn helper_process() {
-        if let Some(role) = std::env::var_os(ROLE_ENV) {
-            // libtestのメインスレッドが残るので、スレッドが1本であることの確認だけを緩める。
-            nagame_helper::sandbox::allow_threads();
-            std::process::exit(nagame_codec::run_helper(&role));
-        }
+    fn data_limit_follows_the_unpressured_budget() {
+        let limit = |total| super::data_limit(&Budget::from_total(total));
+        assert_eq!(limit(256 * MIB), 1024 * MIB);
+        assert_eq!(limit(1024 * MIB), 2048 * MIB);
+        assert_eq!(limit(8192 * MIB), 4096 * MIB);
     }
 }
