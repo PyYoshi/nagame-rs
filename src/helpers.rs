@@ -2,46 +2,57 @@
 //! `Viewer` で、読み込みのワーカー・比較の読み込み・情報画面・表示解像度の描き直し・保存・一覧の
 //! 解決へ渡す（テストは自分で作って渡す）。予算の反映・逼迫・F5・台帳に数える量・事前起動は、
 //! この型のメソッドで全部の役割へ同じに回す（役割を足すときに、呼び忘れる場所を増やさない）。
-//! 役割ごとの値の決め方は `still`・`pdf` にある。製品とテストで違うのは起動のしかた（[`launch`]）
+//! 役割ごとの値の決め方は `still`・`animation`・`pdf` にある。製品とテストで違うのは起動のしかた（[`launch`]）
 //! だけ。
 
-use crate::{memory::Budget, pdf, still};
+use crate::{animation, memory::Budget, pdf, still};
 use nagame_codec::Launch;
 use std::path::Path;
 
 /// 補助プロセスのクライアント。
 pub struct Helpers {
-    /// 静止画（画像ファイルの形式の判定・寸法・復号）。
+    /// 静止画（画像ファイルの形式の判定・寸法・復号。GIFは先頭フレーム）。
     pub still: still::Client,
+    /// アニメーション（GIFのフレーム列。再生と保存の読み直し）。
+    pub animation: animation::Client,
     /// PDF（ページ数・寸法・描画）。
     pub pdf: pdf::Client,
 }
 
 impl Helpers {
     /// クライアントを作る（補助プロセスはまだ起動しない。[`Helpers::start`] で先に起動できる）。
-    /// メモリー上限は逼迫していないときの予算から、転送バッファーの大きさは現在の予算から決める。
+    /// メモリー上限は逼迫していないときの予算から、転送バッファーの大きさは現在の予算から決める
+    /// （アニメーションは転送バッファーも逼迫していないときの予算から。[`Helpers::set_budget`]）。
     pub fn new() -> Self {
         let (current, base) = (crate::memory::current(0), crate::memory::base());
         Self {
             still: still::client(&current, &base),
+            animation: animation::client(&current, &base),
             pdf: pdf::client(&current, &base),
         }
     }
 
     /// 最初の要求を待たずに起動しておく役割を起動する。静止画だけ（libheifの読み込みを最初の
-    /// 画像から隠す）。PDFはPDFiumがない環境もあり、開くことも少ないので、最初のPDFで起動する。
+    /// 画像から隠す）。アニメーションは起動が速い（libheifを読み込まない）ので、最初のGIFで起動する。
+    /// PDFはPDFiumがない環境もあり、開くことも少ないので、最初のPDFで起動する。
     pub fn start(&self) {
         self.still.start();
     }
 
-    /// 予算を求め直すたびに呼ぶ。転送バッファーの大きさ（保持の上限）を現在の予算から、補助
-    /// プロセスのメモリー上限を逼迫していないときの予算から決める。
+    /// 予算を求め直すたびに呼ぶ。補助プロセスのメモリー上限は逼迫していないときの予算から決める。
+    /// 転送バッファーの大きさ（保持の上限）は、静止画・PDFは現在の予算から（下がれば手放し、補助
+    /// プロセスも止める）、アニメーションは逼迫していないときの予算から（逼迫でも手放さず、補助
+    /// プロセスも止めない。[`Helpers::trim`] と同じ理由）。
     pub fn set_budget(&self, current: &Budget, base: &Budget) {
         still::set_budget(&self.still, current, base);
+        animation::set_budget(&self.animation, current, base);
         pdf::set_budget(&self.pdf, current, base);
     }
 
     /// メモリー逼迫への対応。転送バッファーを手放し、補助プロセスを止める（次の要求で起動し直す）。
+    /// アニメーションのレーンは、転送バッファーも補助プロセスもそのままにする（止めると再生中のGIFを
+    /// 先頭から復号し直すことになる）。アニメーションの補助プロセスは使っているもの（再生の復号
+    /// スレッドと保存の読み直し。`animation::Using`）がある間だけ動き、なければ既に手放している。
     pub fn trim(&self) {
         self.still.trim();
         self.pdf.trim();
@@ -53,13 +64,14 @@ impl Helpers {
     pub fn forget(&self, path: &Path) {
         let target = nagame_codec::Target::of(path);
         self.still.forget(&target);
+        self.animation.forget(&target);
         self.pdf.forget(&target);
     }
 
     /// 転送バッファーのうち、実際に確保されているページの量（バイト）。台帳の画像以外の保持量に
     /// 数える。
     pub fn transfer_bytes(&self) -> u64 {
-        self.still.transfer_bytes() + self.pdf.transfer_bytes()
+        self.still.transfer_bytes() + self.animation.transfer_bytes() + self.pdf.transfer_bytes()
     }
 }
 

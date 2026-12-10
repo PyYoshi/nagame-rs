@@ -54,7 +54,7 @@ pub(super) fn prepare(connection: &Connection) -> Option<(Context, sandbox::Repo
 /// 静止画の役割が基本の項目に足すseccompの項目。準備の後はファイルを開く必要がない（入力は本体が
 /// 開いた記述子で受け取る）ので、開くこと自体を拒否する（Landlockが使えない環境でも読めない
 /// ようにする）。スレッドの作成は許す（JPEG XLの並列実行、libheifとコーデック）。
-pub(super) fn rules() -> Vec<sandbox::Rule> {
+pub(crate) fn rules() -> Vec<sandbox::Rule> {
     let mut rules = vec![sandbox::Rule::deny(libc::SYS_openat)];
     #[cfg(target_arch = "x86_64")]
     rules.push(sandbox::Rule::deny(libc::SYS_open));

@@ -432,7 +432,11 @@ impl Viewer {
             if let Some(player) = &mut self.player
                 && (self.pressure_level >= 2 || player.decoding())
             {
-                player.reduce(limits, &mut self.retired);
+                player.reduce(&self.helpers, limits, &mut self.retired);
+                // 逐次デコードへ移るために始めた復号スレッドも、ワーカーが次のGIFを始めるときに止める。
+                if let Some(stopper) = player.stopper() {
+                    self.requests.playing(stopper);
+                }
             }
             if self.pressure_level >= 2 {
                 self.resampling.disable(true, &mut self.retired);
@@ -923,10 +927,11 @@ impl Viewer {
             self.publish_live();
             if std::env::var_os("NAGAME_PROFILE").is_some() {
                 eprintln!(
-                    "memory: held {} MiB, budget {} MiB, still helper {} MiB, pdf helper {} MiB, animation {}",
+                    "memory: held {} MiB, budget {} MiB, still helper {} MiB, animation helper {} MiB, pdf helper {} MiB, animation {}",
                     self.ledger.held() / memory::MIB,
                     self.budget.total / memory::MIB,
                     self.helpers.still.helper_rss() / memory::MIB,
+                    self.helpers.animation.helper_rss() / memory::MIB,
                     self.helpers.pdf.helper_rss() / memory::MIB,
                     match &self.player {
                         Some(p) if p.streaming() => "streaming",

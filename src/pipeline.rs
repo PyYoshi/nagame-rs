@@ -279,8 +279,23 @@ pub struct Loader {
     sender: mpsc::Sender<Message>,
     active: Arc<AtomicU64>,
     targets: Targets,
+    playing: Playing,
 }
+/// 再生のために始めたアニメーションの復号スレッド（ワーカーが始めたものと、`Player::reduce` が
+/// 始めたもの）。ワーカーは次のアニメーションを始めるときに、全部へ停止を求める。
+type Playing = Arc<Mutex<Vec<animation::Stopper>>>;
 impl Loader {
+    /// Viewerが始めたアニメーションの復号スレッド（`Player::reduce`）を、次のアニメーションを
+    /// 始めるときに止める対象へ足す（ほかのスレッドは止めない。読み込み中の次のGIFを止めないため）。
+    /// 終わった復号スレッドは除き、同じものは重ねて足さない（GIFを開かずに逼迫の通知が続いても
+    /// 溜まらない）。
+    pub fn playing(&self, stopper: animation::Stopper) {
+        let mut playing = self.playing.lock().unwrap();
+        playing.retain(animation::Stopper::alive);
+        if !playing.iter().any(|other| other.same(&stopper)) {
+            playing.push(stopper);
+        }
+    }
     pub fn cancel(&self, generation: u64) {
         let mut targets = self.targets.lock().unwrap();
         targets.clear();
@@ -527,22 +542,26 @@ fn rotate(page: &Arc<Loaded>, turns: u8) -> Result<Arc<Loaded>, String> {
 }
 
 /// 単独表示のGIFを逐次デコードで開く。先頭フレームが揃うか、中止されるまで待つ。sourceは静止画の
-/// 補助プロセスが調べた形式と寸法。
+/// 補助プロセスが調べた形式と寸法。前に始めたアニメーションの復号スレッド（`Player::reduce` が
+/// 始めたものを含む）には停止を求める（待たない。
+/// 補助プロセスへの引きはアニメーションのレーンが直列にする）。停止を求める前に、アニメーションの
+/// 補助プロセスを使う番人を持つ（前の復号スレッドが先に終わっても、使っている数が0にならず、補助
+/// プロセスを止めない。次の復号スレッドが自分の番人を持ってから外す）。
+#[allow(clippy::too_many_arguments)]
 fn open_animation(
+    helpers: &Arc<Helpers>,
     request: &Request,
     key: &Key,
     budget: &Budget,
     store: &mpsc::Sender<Stored>,
-    previous: &mut Option<animation::Watch>,
+    playing: &Mutex<Vec<animation::Stopper>>,
     source: Source,
     cancelled: impl Fn() -> bool,
 ) -> Option<Result<Arc<Loaded>, String>> {
-    if let Some(watch) = previous.take()
-        && !watch.wait_stopped(&cancelled)
-    {
-        // まだデコード中。重ねて始めず、次の要求でもう一度待つ。
-        *previous = Some(watch);
-        return None;
+    let handover = animation::Using::new(helpers.clone());
+    let previous = std::mem::take(&mut *playing.lock().unwrap());
+    for stopper in previous {
+        stopper.stop();
     }
     if cancelled() {
         return None;
@@ -555,6 +574,7 @@ fn open_animation(
     let (path, turns) = (request.entry.path.clone(), request.turns);
     let (store, store_key, stored_source) = (store.clone(), key.clone(), source.clone());
     let stream = Stream::start(
+        helpers.clone(),
         path.clone(),
         turns,
         limits,
@@ -578,7 +598,8 @@ fn open_animation(
             let _ = store.send((store_key, loaded));
         },
     );
-    *previous = Some(stream.watch());
+    drop(handover);
+    playing.lock().unwrap().push(stream.stopper());
     let first = stream.first(cancelled)?;
     Some(first.map(|chunk| {
         let bytes = chunk.bytes;
@@ -604,9 +625,11 @@ pub fn worker(ledger: Arc<Ledger>, helpers: Arc<Helpers>) -> (Loader, mpsc::Rece
     let active = Arc::new(AtomicU64::new(0));
     let targets = Targets::default();
     let (cancellation, latest) = (active.clone(), targets.clone());
+    let playing = Playing::default();
+    let started = playing.clone();
     std::thread::spawn(move || {
         let mut cache = Cache::new(ledger.clone());
-        let mut previous = None;
+
         while let Ok(message) = input.recv() {
             let mut request = None;
             let mut trim = None;
@@ -669,11 +692,12 @@ pub fn worker(ledger: Arc<Ledger>, helpers: Arc<Helpers>) -> (Loader, mpsc::Rece
                             rotate(&page, request.turns)
                         }
                         Ok(Err(probed)) => match open_animation(
+                            &helpers,
                             &request,
                             &key,
                             &budget,
                             &store,
-                            &mut previous,
+                            &started,
                             Source::from(&probed),
                             cancelled,
                         ) {
@@ -859,6 +883,7 @@ pub fn worker(ledger: Arc<Ledger>, helpers: Arc<Helpers>) -> (Loader, mpsc::Rece
             sender,
             active,
             targets,
+            playing,
         },
         responses,
     )
@@ -976,6 +1001,192 @@ mod memory_tests {
             big.bytes / memory::MIB,
             budget.total / memory::MIB
         );
+    }
+
+    /// Viewerが始めた復号スレッド（`Player::reduce` の逐次デコード）も、ワーカーが次のGIFを始める
+    /// ときに止められる（`Loader::playing`）。
+    #[test]
+    fn the_next_gif_stops_streams_the_viewer_started() {
+        let root = std::env::temp_dir().join(format!("nagame-gif-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["playing.gif", "next.gif"] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for i in 0..30u8 {
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 8, 0, 0, 255])),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(30, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let helpers = Arc::new(Helpers::new());
+        let (loader, results) = worker(Default::default(), helpers.clone());
+        // 逐次デコード（先読みは2フレーム分）。再生しないので、先読みが埋まったら空きを待ち続ける。
+        let frame = 32 * 32 * 4;
+        let playing = Stream::start(
+            helpers.clone(),
+            root.join("playing.gif"),
+            0,
+            animation::Limits {
+                frame: memory::STILL_MAX,
+                resident: frame,
+                ahead: frame * 2,
+            },
+            animation::Resume::default(),
+            true,
+            |_| {},
+        );
+        playing.first(|| false).unwrap().unwrap();
+        // 逼迫の通知が続いても、同じ復号スレッドは1つだけ、終わったものは除いて持つ。
+        let ended = Stream::start(
+            helpers.clone(),
+            root.join("playing.gif"),
+            0,
+            animation::Limits {
+                frame: memory::STILL_MAX,
+                resident: u64::MAX,
+                ahead: u64::MAX,
+            },
+            animation::Resume::default(),
+            false,
+            |_| {},
+        );
+        let ended_stopper = ended.stopper();
+        drop(ended);
+        loader.playing(ended_stopper);
+        for _ in 0..3 {
+            loader.playing(playing.stopper());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while loader.playing.lock().unwrap().len() > 1 && Instant::now() < deadline {
+            loader.playing(playing.stopper());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loader.playing.lock().unwrap().len(), 1);
+        loader
+            .send(Request {
+                generation: 1,
+                entry: Entry::file(root.join("next.gif")),
+                turns: 0,
+                neighbours: vec![],
+                reload: false,
+                second: None,
+                rtl: false,
+                landscape_single: false,
+            })
+            .unwrap();
+        let next = results.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(next.result.is_ok());
+        // 止められた復号スレッドは、Streamが残っていても終わる。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !playing.stopped_for_tests() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(playing.stopped_for_tests());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 逐次デコードで再生中のGIFから次のGIFへ移っても、アニメーションの補助プロセスは止まらない
+    /// （次のGIFの番人が、前の復号スレッドへ停止を求める前に数に入る）。前の復号スレッドが止まる
+    /// 時機は実行ごとに違うので繰り返し、毎回同じpidのままであることを確かめる。
+    #[test]
+    fn the_next_gif_keeps_the_animation_helper_running() {
+        let root = std::env::temp_dir().join(format!("nagame-gif-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["playing.gif", "next.gif"] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for i in 0..30u8 {
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 8, 0, 0, 255])),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(30, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let helpers = Arc::new(Helpers::new());
+        // 逐次デコード（全フレーム保持の上限は1フレーム分、先読みは2フレーム分）。再生しないので、
+        // どちらの復号スレッドも先読みが埋まったら空きを待ち続ける（番人を持ち続ける）。
+        let frame = 32 * 32 * 4;
+        let limits = animation::Limits {
+            frame: memory::STILL_MAX,
+            resident: frame,
+            ahead: frame * 2,
+        };
+        let budget = Budget {
+            still: limits.frame,
+            resident: limits.resident,
+            ahead: limits.ahead,
+            ..Budget::from_total(1024 * memory::MIB)
+        };
+        let entry = Entry::file(root.join("next.gif"));
+        let request = Request {
+            generation: 1,
+            entry: entry.clone(),
+            turns: 0,
+            neighbours: vec![],
+            reload: false,
+            second: None,
+            rtl: false,
+            landscape_single: false,
+        };
+        let key = Key::new(&entry, 0);
+        let (store, _stored) = mpsc::channel();
+        let source = Source {
+            format: "GIF".into(),
+            size: [32, 32],
+        };
+        for round in 0..200 {
+            let playing = Stream::start(
+                helpers.clone(),
+                root.join("playing.gif"),
+                0,
+                limits,
+                animation::Resume::default(),
+                true,
+                |_| {},
+            );
+            playing.first(|| false).unwrap().unwrap();
+            let list = Mutex::new(vec![playing.stopper()]);
+            // 先読みを埋めて空きを待つ状態にする（止められたらすぐ終わる。待つのは、修正前の順序で
+            // 失敗する機会を増やすためだけで、結果は時間によらない）。
+            std::thread::sleep(Duration::from_millis(5));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while helpers.animation.helper_pid() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let before = helpers.animation.helper_pid();
+            assert_ne!(before, 0, "round {round}");
+            let next = open_animation(
+                &helpers,
+                &request,
+                &key,
+                &budget,
+                &store,
+                &list,
+                source.clone(),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+            // 次のGIFの先頭フレームを引いた後の値（補助プロセスを起動し直していれば、別のpid）。
+            assert_eq!(helpers.animation.helper_pid(), before, "round {round}");
+            drop((playing, next));
+            // 両方の復号スレッドが終われば、補助プロセスを手放す（次の回は新しい補助プロセス）。
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while helpers.animation.helper_pid() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(helpers.animation.helper_pid(), 0, "round {round}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1203,6 +1414,7 @@ mod pdf_tests {
             sender,
             active: Arc::default(),
             targets: Targets::default(),
+            playing: Playing::default(),
         };
         let file = |name: &str| Entry::file(PathBuf::from(name));
         let page = |index| Entry {

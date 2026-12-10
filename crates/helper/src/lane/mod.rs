@@ -26,7 +26,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -140,6 +140,7 @@ impl Identity {
 pub struct Lane<P: Protocol> {
     sender: mpsc::Sender<Message<P>>,
     rss: Arc<AtomicU64>,
+    pid: Arc<AtomicU32>,
     retained: Arc<AtomicU64>,
     transfer_limit: Arc<AtomicU64>,
     data_limit: Arc<AtomicU64>,
@@ -151,6 +152,7 @@ impl<P: Protocol> Lane<P> {
     pub fn new(name: &str, launch: Launch, settings: Settings) -> Self {
         let (sender, input) = mpsc::channel();
         let rss = Arc::<AtomicU64>::default();
+        let pid = Arc::<AtomicU32>::default();
         let retained = Arc::<AtomicU64>::default();
         let transfer_limit = Arc::new(AtomicU64::new(settings.transfer_limit));
         let data_limit = Arc::new(AtomicU64::new(settings.data_limit));
@@ -159,6 +161,7 @@ impl<P: Protocol> Lane<P> {
             launch,
             settings,
             rss: rss.clone(),
+            pid: pid.clone(),
             helper: None,
             queue: Queue::default(),
             strikes: Strikebook::new(MAX_STRIKES),
@@ -176,6 +179,7 @@ impl<P: Protocol> Lane<P> {
         Self {
             sender,
             rss,
+            pid,
             retained,
             transfer_limit,
             data_limit,
@@ -271,6 +275,12 @@ impl<P: Protocol> Lane<P> {
     /// 補助プロセスの常駐メモリー（バイト）。動いていなければ0。
     pub fn rss(&self) -> u64 {
         self.rss.load(Ordering::Relaxed)
+    }
+
+    /// 補助プロセスのpid。動いていなければ0。仲介スレッドが仕事のたびに更新する（常駐メモリーと
+    /// 同じ時点の値。補助プロセスを起動し直したかを見分けるのに使う）。
+    pub fn helper_pid(&self) -> u32 {
+        self.pid.load(Ordering::Relaxed)
     }
 
     /// 保持している転送バッファーのうち、実際に確保されているページの量（バイト。補助プロセスが

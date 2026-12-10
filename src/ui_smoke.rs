@@ -376,7 +376,103 @@ async fn animation_check(
         handle.read_with(cx, |v, _| v.ledger.held()).unwrap()
     );
     memory::override_budget(None);
+    animation_fault_check(handle, cx, executor, &root).await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// アニメーションの補助プロセスの異常終了（`fault-injection`。GIFの終わりの後に置いた目印）。
+/// 01は、持っているデコーダーで位置1を続きから引くときに1回だけ落ちる（起動し直した補助プロセスは
+/// 先頭から読み飛ばすので落ちない）。再生は位置1から戻り、全フレームを保持する。02は、位置1以降を
+/// 引くたびに落ちる。先頭のフレームは表示し、2回目の異常終了でそのGIFのエラーになる。03（PNG）は
+/// 表示できる。
+async fn animation_fault_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+    root: &std::path::Path,
+) {
+    let faults = root.join("faults");
+    std::fs::create_dir_all(&faults).unwrap();
+    for (name, marker) in [
+        ("01.gif", &b"NAGAME-FAULT-INJECTION-ONCE"[..]),
+        ("02.gif", &b"NAGAME-FAULT-INJECTION"[..]),
+    ] {
+        let path = faults.join(name);
+        write_gif(&path, 24, 0);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(marker);
+        std::fs::write(&path, bytes).unwrap();
+    }
+    image::RgbaImage::from_pixel(96, 64, image::Rgba([20, 160, 40, 255]))
+        .save(faults.join("03.png"))
+        .unwrap();
+    let shown = |name: &'static str| {
+        move |v: &Viewer| {
+            !v.loading
+                && v.album
+                    .current_path()
+                    .is_some_and(|path| path.ends_with(name))
+        }
+    };
+    let path = faults.join("01.gif");
+    handle.update(cx, |v, _, cx| v.open(path, cx)).unwrap();
+    wait_for(handle, cx, executor, "the GIF that recovers", |v| {
+        shown("01.gif")(v) && v.player.as_ref().is_some_and(|p| p.clip().is_some())
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert_eq!(v.player.as_ref().unwrap().frames(), Some(24));
+        })
+        .unwrap();
+    // 全フレームを保持したら復号スレッドは終わり、使うものがなくなった補助プロセスは手放す。
+    wait_for(handle, cx, executor, "the animation helper released", |v| {
+        v.helpers.animation.helper_rss() == 0
+    })
+    .await;
+    assert!(shown_frames(handle, cx, executor, Duration::from_millis(500)).await >= 8);
+    eprintln!("PASS: a crash of the animation helper while playing recovers at the same position");
+    key(handle, cx, "right");
+    wait_for(handle, cx, executor, "the GIF that keeps crashing", |v| {
+        shown("02.gif")(v) && v.error.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert_eq!(
+                v.error.as_deref(),
+                Some(crate::failure::message(nagame_codec::Failure::Crashed).as_str())
+            );
+            assert!(v.image.is_some(), "the first frame stays shown");
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the image after the crashing GIF",
+        |v| shown("03.png")(v) && v.image.is_some(),
+    )
+    .await;
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "no animation helper for the PNG",
+        |v| v.helpers.animation.helper_rss() == 0,
+    )
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert!(v.player.is_none());
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: a GIF whose animation helper keeps crashing fails alone and the next image is shown"
+    );
 }
 
 /// 静止画の補助プロセス。フォルダーの01〜06は、正常・壊れた画像・展開上限を超える画像・補助プロセスを

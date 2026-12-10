@@ -957,8 +957,23 @@ fn decoding_does_not_depend_on_the_position_of_the_shared_description() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// GIFのフレームを先頭から全部読む（BGRAと遅延）。
+fn gif_all(frames: &mut super::gif::GifFrames, file: File) -> Vec<Result<(Vec<u8>, u32), Refused>> {
+    let bytes = frames.frame_bytes();
+    frames.lend(file, |frames| {
+        std::iter::from_fn(|| {
+            let mut out = vec![0; bytes];
+            frames
+                .next_frame(Some(&mut out))
+                .map(|delay| delay.map(|delay| (out, delay)))
+        })
+        .collect()
+    })
+}
+
 #[test]
-fn gif_frames_stream_rotated_bgra_with_timing_and_a_limit_per_frame() {
+fn gif_frames_stream_canvas_sized_bgra_with_timing_and_only_read_while_lent() {
+    use super::gif::{GifFrames, canvas};
     let folder = folder("gif-frames");
     let path = folder.join("frames.gif");
     gif(
@@ -966,27 +981,71 @@ fn gif_frames_stream_rotated_bgra_with_timing_and_a_limit_per_frame() {
         &[([255, 0, 0, 255], 0), ([0, 0, 255, 255], 70)],
         [3, 2],
     );
-    let frames: Vec<_> = gif::gif_frames(&path, 1, LIMIT)
-        .unwrap()
+    let open = |path: &Path, limit| GifFrames::open(File::open(path).unwrap(), limit);
+    assert_eq!(canvas(File::open(&path).unwrap()).unwrap(), (3, 2));
+    let (mut frames, file) = open(&path, LIMIT).unwrap();
+    assert_eq!(frames.dimensions(), (3, 2));
+    let read: Vec<_> = gif_all(&mut frames, file)
+        .into_iter()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(frames.len(), 2);
-    // 90°回転し、BGRAに並べ替え、遅延は元の値を保つ。
-    assert_eq!(frames[0].buffer().dimensions(), (2, 3));
-    assert_eq!(frames[0].buffer().get_pixel(0, 0).0, [0, 0, 255, 255]);
-    assert_eq!(frames[1].buffer().get_pixel(1, 2).0, [255, 0, 0, 255]);
-    assert_eq!(frames[0].delay().numer_denom_ms(), (0, 1));
-    assert_eq!(frames[1].delay().numer_denom_ms(), (70, 1));
-    // 上限は1フレームごと（1フレームは24バイト）。超えたら上限の失敗で、その後は何も返さない。
-    assert_eq!(gif::gif_frames(&path, 0, 24).unwrap().count(), 2);
-    let mut tiny = gif::gif_frames(&path, 0, 23).unwrap();
-    assert_eq!(tiny.next().unwrap().err(), Some(crate::Failure::Limit(23)));
-    assert!(tiny.next().is_none());
+    assert_eq!(read.len(), 2);
+    assert_eq!(frames.position(), 2);
+    // 回転はせず、BGRAで書く。遅延はミリ秒。
+    assert_eq!(read[0].0.len(), 3 * 2 * 4);
+    assert_eq!(read[0].0[..4], [0, 0, 255, 255]);
+    assert_eq!(read[1].0[..4], [255, 0, 0, 255]);
+    assert_eq!((read[0].1, read[1].1), (0, 70));
+    // 記述子を貸している間だけ読む（返した後は、読み込み済みのバイト列の先を読めない。その後は
+    // 何も返さない）。
+    let noisy = folder.join("noisy.gif");
+    {
+        let mut bytes = Vec::new();
+        let palette: Vec<u8> = (0..=255u8).flat_map(|i| [i, i ^ 0x5a, 255 - i]).collect();
+        let mut encoder = ::gif::Encoder::new(&mut bytes, 200, 200, &palette).unwrap();
+        let mut frame = ::gif::Frame {
+            width: 200,
+            height: 200,
+            ..::gif::Frame::default()
+        };
+        let mut state = 0x9e37_79b9u32;
+        frame.buffer = (0..40_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect::<Vec<_>>()
+            .into();
+        encoder.write_frame(&frame).unwrap();
+        drop(encoder);
+        assert!(bytes.len() > 32 << 10);
+        std::fs::write(&noisy, bytes).unwrap();
+    }
+    let (mut unlent, _) = open(&noisy, LIMIT).unwrap();
+    assert!(matches!(unlent.next_frame(None), Some(Err(Refused::Io))));
+    assert!(
+        unlent.next_frame(None).is_none(),
+        "nothing after the first failure"
+    );
+    // 読み飛ばしても、続きは同じ画素になる。
+    let (mut skipping, file) = open(&path, LIMIT).unwrap();
+    let mut out = vec![0; 24];
+    skipping.lend(file, |frames| {
+        frames.next_frame(None).unwrap().unwrap();
+        assert_eq!(frames.next_frame(Some(&mut out)).unwrap().unwrap(), 70);
+    });
+    assert_eq!(out, read[1].0);
+    // 上限は1フレーム（キャンバス）ごと（24バイト）。超えたら開くときに上限の失敗。
+    assert!(open(&path, 24).is_ok());
+    assert_eq!(open(&path, 23).err(), Some(Refused::Limit));
     // 途中で終わるGIFは、読めたフレームの後に失敗を返す（本体はそこでループを終える）。
     let bytes = std::fs::read(&path).unwrap();
     let truncated = folder.join("truncated.gif");
     std::fs::write(&truncated, &bytes[..bytes.len() - 8]).unwrap();
-    let results: Vec<_> = gif::gif_frames(&truncated, 0, LIMIT).unwrap().collect();
+    let (mut frames, file) = open(&truncated, LIMIT).unwrap();
+    let results = gif_all(&mut frames, file);
     assert!(results[0].is_ok());
     assert!(results.last().unwrap().is_err());
     // GIFでないファイルは開くときに失敗する。
@@ -994,9 +1053,223 @@ fn gif_frames_stream_rotated_bgra_with_timing_and_a_limit_per_frame() {
     RgbaImage::new(2, 2)
         .save_with_format(&png, ImageFormat::Png)
         .unwrap();
-    assert!(matches!(
-        gif::gif_frames(&png, 0, LIMIT).err(),
-        Some(crate::Failure::Corrupt(Some(_)))
-    ));
+    assert!(matches!(open(&png, LIMIT).err(), Some(Refused::Corrupt(_))));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 合成の規則がimageクレート（移行前の本体の復号）と同じであること。処分の方法（指定なし・残す・
+/// 背景・前の状態）、透明色、キャンバスの途中の範囲、インターレース、キャンバスからはみ出す範囲、
+/// フレームごとの局所的なパレットを含むGIFを、gifクレートで作って比べる。
+#[test]
+fn gif_frames_compose_like_the_image_crate() {
+    use ::gif::{DisposalMethod, Encoder, Frame as GifFrame, Repeat};
+    use image::AnimationDecoder;
+    let folder = folder("gif-compose");
+    let (width, height) = (13u16, 9u16);
+    let palette: Vec<u8> = (0..16u8)
+        .flat_map(|i| [i * 16, 255 - i * 16, i * 7])
+        .collect();
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut bytes, width, height, &palette).unwrap();
+        encoder.set_repeat(Repeat::Infinite).unwrap();
+        let frame = |left, top, w: u16, h: u16, dispose, transparent, seed: u8| {
+            let mut frame = GifFrame {
+                left,
+                top,
+                width: w,
+                height: h,
+                dispose,
+                transparent,
+                delay: u16::from(seed) * 3,
+                ..GifFrame::default()
+            };
+            frame.buffer = (0..u32::from(w) * u32::from(h))
+                .map(|i| ((i * 7 + u32::from(seed) * 5) % 16) as u8)
+                .collect::<Vec<_>>()
+                .into();
+            frame
+        };
+        let mut frames = vec![
+            frame(0, 0, width, height, DisposalMethod::Keep, None, 1),
+            frame(2, 1, 5, 4, DisposalMethod::Any, Some(3), 2),
+            frame(6, 3, 6, 5, DisposalMethod::Background, Some(0), 3),
+            frame(1, 2, 4, 6, DisposalMethod::Previous, None, 4),
+            frame(9, 6, 8, 7, DisposalMethod::Keep, Some(5), 5),
+            frame(0, 0, 3, 3, DisposalMethod::Previous, Some(1), 6),
+            frame(4, 4, 5, 5, DisposalMethod::Background, None, 7),
+        ];
+        frames[3].interlaced = true;
+        frames[4].palette = Some((0..16u8).flat_map(|i| [255 - i * 9, i * 3, 200]).collect());
+        frames.push(frame(3, 0, 7, 9, DisposalMethod::Keep, Some(2), 8));
+        for frame in &frames {
+            encoder.write_frame(frame).unwrap();
+        }
+    }
+    let path = folder.join("compose.gif");
+    std::fs::write(&path, &bytes).unwrap();
+    let expected: Vec<_> = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+        .unwrap()
+        .into_frames()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let (mut frames, file) =
+        super::gif::GifFrames::open(File::open(&path).unwrap(), LIMIT).unwrap();
+    let actual: Vec<_> = gif_all(&mut frames, file)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (index, ((pixels, delay), expected)) in actual.iter().zip(&expected).enumerate() {
+        let mut rgba = pixels.clone();
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        assert!(rgba == expected.buffer().as_raw()[..], "frame {index}");
+        assert_eq!(
+            (*delay, 1),
+            expected.delay().numer_denom_ms(),
+            "frame {index}"
+        );
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 合成の規則がimageクレートと同じであることを、種を固定した乱数で作る多数の小さいGIFで確かめる。
+/// キャンバスは1〜40 px、フレームは1〜12枚。範囲はキャンバスの内・またぐ・完全に外・幅か高さが0、
+/// 処分の方法4種、透明色の有無、局所パレットの有無と大きさ、パレットの外の番号、インターレース、
+/// 遅延0を含む。imageクレートがエラーにする入力は、こちらもエラーで、読めた枚数が同じであること。
+#[test]
+fn gif_frames_compose_like_the_image_crate_on_random_gifs() {
+    use ::gif::{DisposalMethod, Encoder, Frame as GifFrame};
+    use image::AnimationDecoder;
+    let mut state = 0x1234_5678_9abc_def1u64;
+    let mut next = move |bound: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % u64::from(bound.max(1))) as u32
+    };
+    let folder = folder("gif-random");
+    let path = folder.join("random.gif");
+    let (mut compared, mut errors, mut stripped, mut unpaletted) = (0, 0, 0, 0);
+    for case in 0..300 {
+        let (width, height) = (1 + next(40) as u16, 1 + next(40) as u16);
+        let palette = |colors: u32, next: &mut dyn FnMut(u32) -> u32| -> Vec<u8> {
+            (0..colors * 3).map(|_| next(256) as u8).collect()
+        };
+        // ときどき大域パレットを取り除く（2色で作ってから、ヘッダーのフラグと表を消す）。局所パレットの
+        // ないフレームは、パレットが1つもないフレームになる。
+        let strip = next(6) == 0;
+        let global = palette(if strip { 2 } else { 2 + next(255) }, &mut next);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = Encoder::new(&mut bytes, width, height, &global).unwrap();
+            for _ in 0..1 + next(12) {
+                let (w, h) = match next(40) {
+                    0 => (0, 1 + next(20) as u16),
+                    1 => (1 + next(20) as u16, 0),
+                    _ => (1 + next(30) as u16, 1 + next(30) as u16),
+                };
+                let (left, top) = match next(4) {
+                    // キャンバスの完全に外。
+                    0 => (width + next(10) as u16, height + next(10) as u16),
+                    // キャンバスをまたぐ、または内。
+                    _ => (
+                        next(u32::from(width)) as u16,
+                        next(u32::from(height)) as u16,
+                    ),
+                };
+                let colors = match next(3) {
+                    0 => None,
+                    _ => Some(2 + next(255)),
+                };
+                let size = colors.unwrap_or(global.len() as u32 / 3);
+                let mut frame = GifFrame {
+                    left,
+                    top,
+                    width: w,
+                    height: h,
+                    dispose: [
+                        DisposalMethod::Any,
+                        DisposalMethod::Keep,
+                        DisposalMethod::Background,
+                        DisposalMethod::Previous,
+                    ][next(4) as usize],
+                    transparent: (next(2) == 0).then(|| next(size) as u8),
+                    delay: if next(3) == 0 { 0 } else { next(500) as u16 },
+                    interlaced: next(3) == 0,
+                    palette: colors.map(|colors| palette(colors, &mut next)),
+                    ..GifFrame::default()
+                };
+                // ときどきパレットの外の番号も使う。
+                let range = if next(40) == 0 { 256 } else { size };
+                frame.buffer = (0..u32::from(w) * u32::from(h))
+                    .map(|_| next(range) as u8)
+                    .collect::<Vec<_>>()
+                    .into();
+                if encoder.write_frame(&frame).is_err() {
+                    break;
+                }
+            }
+        }
+        if strip {
+            bytes[10] &= 0x7f;
+            bytes.drain(13..19);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut expected = Vec::new();
+        let mut expected_error = false;
+        match image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)) {
+            Ok(decoder) => {
+                for frame in decoder.into_frames() {
+                    match frame {
+                        Ok(frame) => expected.push(frame),
+                        Err(_) => {
+                            expected_error = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => expected_error = true,
+        }
+        let actual = match super::gif::GifFrames::open(File::open(&path).unwrap(), LIMIT) {
+            Ok((mut frames, file)) => gif_all(&mut frames, file),
+            Err(refused) => vec![Err(refused)],
+        };
+        let actual_error = actual.last().is_some_and(Result::is_err);
+        let actual: Vec<_> = actual.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(
+            (actual.len(), actual_error),
+            (expected.len(), expected_error),
+            "case {case}: frames and failure"
+        );
+        for (index, ((pixels, delay), expected)) in actual.iter().zip(&expected).enumerate() {
+            let mut rgba = pixels.clone();
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            assert!(
+                rgba == expected.buffer().as_raw()[..],
+                "case {case} frame {index}"
+            );
+            assert_eq!(
+                (*delay, 1),
+                expected.delay().numer_denom_ms(),
+                "case {case}"
+            );
+            compared += 1;
+        }
+        errors += usize::from(expected_error);
+        stripped += usize::from(strip);
+        unpaletted += usize::from(strip && expected_error);
+    }
+    // 比べたフレームの数と、エラーになった入力の数（作った入力の偏りの確認用）。
+    eprintln!(
+        "compared {compared} frames, {errors} gifs failed on both sides, \
+         {unpaletted} of {stripped} without a global palette failed"
+    );
+    assert!(compared > 1000 && unpaletted > 0 && unpaletted < stripped);
     std::fs::remove_dir_all(folder).unwrap();
 }

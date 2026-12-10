@@ -264,6 +264,7 @@ nothing-to-show = There is nothing to show
 decode-crashed = Loading stopped unexpectedly (it may have exceeded the memory limit)
 decode-timeout = Loading did not finish in time
 decoded-size-limit = The decoded size exceeds the limit ({ $limit } MiB)
+save-size-limit = The GIF to save exceeds the size limit ({ $limit } MiB)
 too-large = Too large to display
 dimensions-invalid = Invalid dimensions
 loading-cancelled = Loading was cancelled

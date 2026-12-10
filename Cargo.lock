@@ -3634,6 +3634,7 @@ dependencies = [
 name = "nagame-codec"
 version = "0.1.0"
 dependencies = [
+ "gif",
  "hayro-jpeg2000",
  "image",
  "jxl",

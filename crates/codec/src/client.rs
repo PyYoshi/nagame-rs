@@ -174,6 +174,11 @@ impl<P: Protocol> RoleClient<P> {
         self.lane.get().map_or(0, Lane::rss)
     }
 
+    /// 補助プロセスのpid。動いていなければ0。
+    pub(crate) fn helper_pid(&self) -> u32 {
+        self.lane.get().map_or(0, Lane::helper_pid)
+    }
+
     /// レーンを作ったか（テスト用。PDFiumが見つからなければ作らないことの確認）。
     #[cfg(test)]
     pub(crate) fn has_lane(&self) -> bool {

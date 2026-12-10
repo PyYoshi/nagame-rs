@@ -18,6 +18,9 @@ fault-injection = []
 [dependencies]
 nagame-helper = { path = "../helper" }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
+# GIFのフレーム列（アニメーションの補助プロセス。src/decode/gif.rs）。imageクレートが使う版と同じ。
+# フレームの合成は自前で行い、転送バッファーへ直接書く。
+gif = "0.14"
 # AVIF・HEIC・HEIFの復号（静止画の補助プロセス）。配布物は1.17系を同梱するので、そのAPIに限る。
 libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 # ICNSが含むJPEG 2000の画像を復号する（src/decode/icon.rs）。純Rustで、システムライブラリは

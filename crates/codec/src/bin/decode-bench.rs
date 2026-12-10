@@ -11,9 +11,13 @@
 //! 中央値と、補助プロセスが測った復号そのものの時間の中央値を出す。最初の1回は補助プロセスの起動を
 //! 含むので、別に測って捨てる。公開のAPI（クライアント）だけを使う。復号に失敗したら、残りの画像は
 //! 測らずに終了コード1で終わる。
+//!
+//! GIFは、続けてアニメーションの補助プロセス（`--helper animation`）からフレーム列を引く時間も測る
+//! （再生と同じく、1回にチャンク1つ＝16 MiB（16枚まで）を引き、先頭から最後まで）。1フレームあたりの
+//! 中央値と、補助プロセスが測った復号そのものの時間（1フレームあたり）を、別の表に出す。
 
 use nagame_codec::{
-    Class, Launch,
+    Class, Launch, animation,
     still::{Client, ROLE},
 };
 use std::{
@@ -29,6 +33,40 @@ const TRANSFER: u64 = 64 << 20;
 fn median(mut values: Vec<Duration>) -> Duration {
     values.sort();
     values[values.len() / 2]
+}
+
+/// pathのGIFを、アニメーションの補助プロセスから先頭から最後まで引く。(枚数, 全体の時間,
+/// 補助プロセスが測った時間の合計)。
+fn pull_all(
+    client: &animation::Client,
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<(u64, Duration, Duration), nagame_codec::Failure> {
+    let start = Instant::now();
+    let canvas = client.probe(path, limit, Class::Current, || false)?;
+    let count = (animation::PULL_BYTES / canvas.bytes()).clamp(1, 16) as u32;
+    let session = client.session();
+    let (mut position, mut micros) = (0, 0);
+    loop {
+        let pulled = client.pull(
+            path,
+            session,
+            position,
+            count,
+            canvas,
+            limit,
+            Class::Current,
+            || false,
+        )?;
+        position += pulled.frames.len() as u64;
+        micros += pulled.micros;
+        match pulled.after {
+            animation::After::More => {}
+            animation::After::End => break,
+            animation::After::Failed(failure) => return Err(failure),
+        }
+    }
+    Ok((position, start.elapsed(), Duration::from_micros(micros)))
 }
 
 fn main() {
@@ -69,6 +107,7 @@ fn main() {
         let _ = client.probe(path, limit, Class::Open, || false);
     }
     println!("image\tformat\tsize\tprobe\tdecode\thelper decode");
+    let mut gifs = Vec::new();
     for path in &paths {
         let mut probes = Vec::new();
         let mut decodes = Vec::new();
@@ -93,12 +132,44 @@ fn main() {
             }
         }
         let (format, (width, height)) = shape.expect("decoded at least once");
+        if format == "GIF" {
+            gifs.push(path);
+        }
         println!(
             "{}\t{format}\t{width}×{height}\t{:?}\t{:?}\t{:?}",
             path.display(),
             median(probes),
             median(decodes),
             median(inside),
+        );
+    }
+    if gifs.is_empty() {
+        return;
+    }
+    let client = animation::Client::new(Launch::helper(animation::ROLE), limit, TRANSFER);
+    println!();
+    println!("gif\tframes\tpull per frame\thelper decode per frame");
+    for path in gifs {
+        let pull = || {
+            pull_all(&client, path, limit).unwrap_or_else(|failure| {
+                eprintln!("{}: {failure:?}", path.display());
+                std::process::exit(1);
+            })
+        };
+        // 補助プロセスの起動を含む最初の1回は捨てる。
+        pull();
+        let (mut each, mut inside, mut frames) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..repeat {
+            let (count, total, helper) = pull();
+            frames = count.max(1);
+            each.push(total / frames as u32);
+            inside.push(helper / frames as u32);
+        }
+        println!(
+            "{}\t{frames}\t{:?}\t{:?}",
+            path.display(),
+            median(each),
+            median(inside)
         );
     }
 }

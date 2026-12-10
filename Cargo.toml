@@ -15,8 +15,8 @@ ui-smoke = ["nagame-codec/synthetic", "nagame-codec/fault-injection"]
 
 [dependencies]
 gpui = "=0.2.2"
-# 画素の操作（回転・見開きの合成）と、保存・コピーの符号化。画像ファイルの復号は補助プロセス
-# （nagame-codec）だけが行う（GIFのフレーム列は段階4まで nagame_codec::animation を本体で呼ぶ）。
+# 画素の操作（回転・見開きの合成）と、保存・コピーの符号化（featuresは保存できる形式。どれも
+# 符号化に使う）。画像ファイルの復号は補助プロセス（nagame-codec）だけが行う。
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
 i18n-embed = { version = "0.16", default-features = false, features = ["fluent-system", "rust-embed", "desktop-requester"] }
 i18n-embed-fl = "0.10"

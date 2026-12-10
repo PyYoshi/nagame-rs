@@ -263,6 +263,7 @@ nothing-to-show = 表示できる内容がありません
 decode-crashed = 読み込みの処理が異常終了しました（メモリーの上限を超えた可能性があります）
 decode-timeout = 読み込みが時間内に終わりませんでした
 decoded-size-limit = 展開後の大きさが上限（{ $limit } MiB）を超えています
+save-size-limit = 保存するGIFの大きさが上限（{ $limit } MiB）を超えています
 too-large = 大きすぎて表示できません
 dimensions-invalid = 寸法が不正です
 loading-cancelled = 読み込みを中止しました

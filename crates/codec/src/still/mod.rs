@@ -25,6 +25,7 @@ use crate::{
     client::{RoleClient, no_descriptors},
     decode::Refused,
 };
+pub(crate) use helper::rules as helper_rules;
 pub use helper::run as run_helper;
 use nagame_helper::{Band, Class, Exchange, Launch, Protocol, Settings, printable};
 use serde::{Deserialize, Serialize};
@@ -79,8 +80,8 @@ const HINT_BYTES: usize = 16;
 const DATA_FACTOR: u64 = 4;
 const DATA_EXTRA: u64 = 256 << 20;
 
-/// 展開上限limitで復号する仕事の、補助プロセスのRLIMIT_DATA。
-fn data_limit(limit: u64) -> u64 {
+/// 展開上限limitで復号する仕事の、補助プロセスのRLIMIT_DATA（アニメーションの役割も同じ式）。
+pub(crate) fn data_limit(limit: u64) -> u64 {
     limit.saturating_mul(DATA_FACTOR).saturating_add(DATA_EXTRA)
 }
 
@@ -455,7 +456,7 @@ pub(crate) fn refused(refused: Refused, limit: u64) -> Failure {
 }
 
 /// 寸法が1以上 [`MAX_SIDE`] 以下であることを確かめる。
-fn check_sides(width: u32, height: u32) -> Result<(), Failure> {
+pub(crate) fn check_sides(width: u32, height: u32) -> Result<(), Failure> {
     if width == 0 || height == 0 {
         Err(Failure::Size)
     } else if width > MAX_SIDE || height > MAX_SIDE {

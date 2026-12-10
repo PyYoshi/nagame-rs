@@ -1272,6 +1272,95 @@ fn one_band(lane: &Lane<Test>, path: &Path, output: u64, total: u64, offset: u64
     .unwrap()
 }
 
+/// 本体が出力をpart_bytesバイトの部分parts個として受け取る（[`Exchange::receive_parts`]）。補助
+/// プロセスは出力全体に模様を書き、書いた部分の数としてdeclaredを名乗る（Noneなら名乗らない＝全部）。
+/// 頼んだ帯と、読んだ部分を返す。
+fn receive_parts(
+    lane: &Lane<Test>,
+    path: &Path,
+    part_bytes: u64,
+    parts: usize,
+    declared: Option<usize>,
+) -> Result<(Vec<Band>, Vec<Vec<u8>>), Error> {
+    const ALL: u64 = u64::MAX;
+    let total = part_bytes * parts as u64;
+    let claim = declared.map_or(ALL, |declared| declared as u64);
+    lane.call(
+        open_input(path).unwrap(),
+        None,
+        Class::Open,
+        move |exchange| {
+            let mut bands = Vec::new();
+            let outputs = exchange.receive_parts(
+                part_bytes,
+                parts,
+                Instant::now() + TIMEOUT,
+                LIMIT,
+                |band| {
+                    bands.push(band);
+                    Request::Fill {
+                        total,
+                        band,
+                        claim,
+                        spill: false,
+                        slow: false,
+                    }
+                },
+                |response, fds| match response {
+                    Response::Filled { claim } if fds.is_empty() => {
+                        Ok((claim != ALL).then_some(claim as usize))
+                    }
+                    _ => Err(Error::Crashed),
+                },
+            )?;
+            Ok((bands, outputs))
+        },
+        || false,
+    )?
+}
+
+#[test]
+fn parts_are_read_separately_and_only_the_declared_ones() {
+    let lane = lane();
+    let path = write("received-parts");
+    let size = SETTINGS.transfer_limit;
+    // 部分は帯の境界をまたぐ（5部分で4帯）。
+    let part = 700_000;
+    let pattern_of = |index: usize| -> Vec<u8> {
+        let start = index * part as usize;
+        patterned(start + part as usize)[start..].to_vec()
+    };
+    let starts = |bands: &[Band]| bands.iter().map(|band| band.offset).collect::<Vec<_>>();
+    let (bands, outputs) = receive_parts(&lane, &path, part, 5, None).unwrap();
+    assert_eq!(starts(&bands), [0, size, 2 * size, 3 * size]);
+    assert_eq!(outputs.len(), 5);
+    for (index, output) in outputs.iter().enumerate() {
+        assert!(*output == pattern_of(index), "part {index}");
+        assert_eq!(output.capacity(), part as usize, "part {index}");
+    }
+    let before = pid(&lane, &path);
+    // 書いたのが先頭の3部分（k＜n）なら、その3部分の終わり（2,100,000バイト）を含む帯までを頼み、
+    // 3部分だけを読む。補助プロセスは止めない。
+    let (bands, outputs) = receive_parts(&lane, &path, part, 5, Some(3)).unwrap();
+    assert_eq!(starts(&bands), [0, size, 2 * size]);
+    assert_eq!(outputs.len(), 3);
+    for (index, output) in outputs.iter().enumerate() {
+        assert!(*output == pattern_of(index), "part {index}");
+    }
+    assert_eq!(pid(&lane, &path), before);
+    // 0部分なら、最初の帯だけで終わる。
+    let (bands, outputs) = receive_parts(&lane, &path, part, 5, Some(0)).unwrap();
+    assert_eq!(starts(&bands), [0]);
+    assert!(outputs.is_empty());
+    assert_eq!(pid(&lane, &path), before);
+    // 頼んだより多い部分を名乗れば、本体の誤り（読まない）。帯が残っているので補助プロセスを止める。
+    assert_eq!(
+        receive_parts(&lane, &path, part, 5, Some(6)).err(),
+        Some(Error::Invalid)
+    );
+    assert_ne!(pid(&lane, &path), before);
+}
+
 #[test]
 fn helpers_drop_outputs_of_other_numbers_and_unfinished_receives_stop_them() {
     let lane = lane();

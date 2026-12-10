@@ -233,17 +233,24 @@ impl Retained {
         }
     }
 
-    /// 先頭のlengthバイト（補助プロセスが書いた帯）を、outputの後ろへ読み足す。outputの未使用の
-    /// 容量はlength以上あること。8 MiB以上の帯は、重ならない範囲に分けて最大4本のスレッドで読む
+    /// バッファーのfromからlengthバイト（補助プロセスが書いた帯の一部）を、outputの後ろへ読み足す。
+    /// outputの未使用の容量はlength以上あること。8 MiB以上の帯は、重ならない範囲に分けて最大4本のスレッドで読む
     /// （0で埋めてから分けない。ページの確保を並べて進めるため）。どこか1つでも読めなければ、
     /// outputの長さは変えずに失敗する（中途半端な帯を返さない）。スレッドを作れなければ、帯全体を
     /// 呼んだスレッドで読む。
-    pub(crate) fn append(&mut self, output: &mut Vec<u8>, length: usize) -> io::Result<()> {
+    pub(crate) fn append(
+        &mut self,
+        output: &mut Vec<u8>,
+        from: u64,
+        length: usize,
+    ) -> io::Result<()> {
         let buffer = self
             .buffer
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no buffer"))?;
-        if length as u64 > buffer.size || output.capacity() - output.len() < length {
+        if from.saturating_add(length as u64) > buffer.size
+            || output.capacity() - output.len() < length
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "larger than the buffer or the output",
@@ -253,13 +260,13 @@ impl Retained {
         let spare = &mut output.spare_capacity_mut()[..length];
         let threads = if length >= SPLIT_FROM { readers() } else { 1 };
         if threads <= 1 {
-            read_uninit(file, spare, 0)?;
+            read_uninit(file, spare, from)?;
         } else {
             let part = part_length(length, threads);
             let spawned = std::thread::scope(|scope| {
                 let mut readers = Vec::new();
                 for (index, range) in spare.chunks_mut(part).enumerate() {
-                    let offset = (index * part) as u64;
+                    let offset = from + (index * part) as u64;
                     match std::thread::Builder::new()
                         .spawn_scoped(scope, move || read_uninit(file, range, offset))
                     {
@@ -277,7 +284,7 @@ impl Retained {
                 read.map(|()| all)
             })?;
             if !spawned {
-                read_uninit(file, spare, 0)?;
+                read_uninit(file, spare, from)?;
             }
         }
         // 台帳の更新（確保されたページの量）は長さを伸ばす前に行う（失敗したら長さを変えずに返る）。
@@ -425,7 +432,10 @@ impl Outgoing {
     /// bandを転送バッファーの先頭へ書く。fdは要求に付いていた転送バッファーの記述子。totalは出力の
     /// 大きさ。bandの `offset` が0なら新しい出力をmakeで作る。出力全体が1つの帯なら転送バッファーへ
     /// 直接作り、そうでなければ自分のヒープに作って持つ。makeは渡した領域の全バイトを書くこと
-    /// （1つの帯のときの領域には、前の出力が残っている）。続きの帯は持っている出力から写す。
+    /// （1つの帯のときの領域には、前の出力が残っている）。例外は、出力を部分ごとに受け取る本体
+    /// （[`crate::Exchange::receive_parts`]）へ先頭の一部の部分だけを書いたと答える場合で、書かな
+    /// かった部分は本体が読まない（その帯も頼まないので、書いた範囲を運び終えたら
+    /// [`Outgoing::discard`] で捨てる）。続きの帯は持っている出力から写す。
     /// 外側の失敗は、帯・バッファー・確保の問題、内側はmakeの失敗。
     pub fn write<E>(
         &mut self,
@@ -485,6 +495,12 @@ impl Outgoing {
             self.output = Some((band.output, output));
         }
         self.copy(band, fd, total, place).map(Ok)
+    }
+
+    /// 帯に分けて運んでいる途中の出力を捨てる。出力の先頭の一部だけを書いたと答え、本体が残りの帯を
+    /// 頼まないとき（[`crate::Exchange::receive_parts`]）に、残りをヒープに持ち続けない。
+    pub fn discard(&mut self) {
+        self.output = None;
     }
 
     /// bandを検査し、番号の違う出力と、新しい出力を作る帯の前の出力を捨てる。出力の大きさを返す。
@@ -964,7 +980,7 @@ mod tests {
         ] {
             let mut output = Vec::with_capacity(length + 7);
             output.extend_from_slice(&[9; 7]);
-            retained.append(&mut output, length).unwrap();
+            retained.append(&mut output, 0, length).unwrap();
             let mut one = vec![0; length];
             retained.read(&mut one).unwrap();
             assert_eq!(output.len(), 7 + length);
@@ -972,12 +988,24 @@ mod tests {
             assert!(output[7..] == one[..], "{length}");
             assert!(output[7..] == content[..length], "{length}");
         }
-        // 容量が足りない、バッファーより長い帯は、長さを変えずに断る。
+        // バッファーの途中からも読める（フレームごとの部分。8 MiB以上は分けて読む）。
+        for (from, length) in [(4096 * 5 + 12, 4096), (MIB as u64, 8 * MIB + 4)] {
+            let mut output = Vec::with_capacity(length);
+            retained.append(&mut output, from, length).unwrap();
+            assert!(
+                output[..] == content[from as usize..from as usize + length],
+                "{from}"
+            );
+        }
+        // 容量が足りない、バッファーより長い帯、バッファーの終わりを超える範囲は、長さを変えずに断る。
+        let mut beyond = Vec::with_capacity(8192);
+        assert!(retained.append(&mut beyond, size - 4096, 8192).is_err());
+        assert!(beyond.is_empty());
         let mut short = Vec::with_capacity(16);
-        assert!(retained.append(&mut short, 4096).is_err());
+        assert!(retained.append(&mut short, 0, 4096).is_err());
         assert!(short.is_empty());
         let mut long = Vec::with_capacity(size as usize + 4096);
-        assert!(retained.append(&mut long, size as usize + 4096).is_err());
+        assert!(retained.append(&mut long, 0, size as usize + 4096).is_err());
         assert!(long.is_empty());
     }
 

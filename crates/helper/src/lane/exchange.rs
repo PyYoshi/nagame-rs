@@ -13,7 +13,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -25,6 +25,8 @@ pub(super) struct Service<P: Protocol> {
     pub(super) launch: Launch,
     pub(super) settings: Settings,
     pub(super) rss: Arc<AtomicU64>,
+    /// 動いている補助プロセスのpid（なければ0）。
+    pub(super) pid: Arc<AtomicU32>,
     pub(super) helper: Option<Helper>,
     pub(super) queue: Queue<P>,
     pub(super) strikes: Strikebook,
@@ -153,6 +155,10 @@ impl<P: Protocol> Service<P> {
             }
             self.rss.store(
                 self.helper.as_ref().map_or(0, Helper::rss),
+                Ordering::Relaxed,
+            );
+            self.pid.store(
+                self.helper.as_ref().map_or(0, Helper::pid),
                 Ordering::Relaxed,
             );
         }
@@ -330,6 +336,12 @@ impl<'a, P: Protocol> Exchange<'a, P> {
         self.resend_input = true;
     }
 
+    /// 仕事の対象のファイルの大きさ（バイト）。本体が開いたときの同一性（失敗の記録のキー）の値で、
+    /// 補助プロセスの申告ではない。読む量の上限を、本体の値で決めるのに使う。
+    pub fn input_size(&self) -> u64 {
+        self.key.0.size
+    }
+
     /// この会話の最初の要求を送った時刻（補助プロセスの起動を含まない）。まだ送っていなければNone。
     /// 会話全体の時間制限を、ここから数える。
     pub fn started(&self) -> Option<Instant> {
@@ -357,24 +369,56 @@ impl<'a, P: Protocol> Exchange<'a, P> {
         bytes: u64,
         deadline: Instant,
         limit: usize,
-        mut request: impl FnMut(Band) -> P::Request,
+        request: impl FnMut(Band) -> P::Request,
         mut accept: impl FnMut(P::Response, Vec<OwnedFd>) -> Result<(), E>,
     ) -> Result<Vec<u8>, E> {
+        let mut output =
+            self.receive_parts(bytes, 1, deadline, limit, request, |response, fds| {
+                accept(response, fds).map(|()| None)
+            })?;
+        output.pop().ok_or_else(|| Error::Invalid.into())
+    }
+
+    /// [`Exchange::receive`] と同じく受け取るが、出力をpart_bytesバイトの部分parts個（例: フレーム）
+    /// とみなし、部分ごとに別の `Vec` へ読む（1つに読んでから分けない）。最初の帯の応答のacceptが
+    /// `Some(k)` を返したら、補助プロセスが書いたのは先頭のk個（parts以下）だけで、本体はそのk個だけを
+    /// 読み、k個を読み終えたら会話を終える（残りの帯は頼まない。補助プロセスは、書かなかった部分の
+    /// 出力を持ち続けないこと。本体は止めない）。`None` ならparts個すべて。続きの帯のacceptの値は
+    /// 使わない。確保する量（部分ごとの容量）と読む範囲は、part_bytes×partsとkだけで決まる。
+    pub fn receive_parts<E: From<Error>>(
+        &mut self,
+        part_bytes: u64,
+        parts: usize,
+        deadline: Instant,
+        limit: usize,
+        mut request: impl FnMut(Band) -> P::Request,
+        mut accept: impl FnMut(P::Response, Vec<OwnedFd>) -> Result<Option<usize>, E>,
+    ) -> Result<Vec<Vec<u8>>, E> {
         // 対象を付け直す印は最初の帯のもの。帯を送る前に失敗しても持ち越さない。
         let attach = std::mem::take(&mut self.resend_input);
-        let length = usize::try_from(bytes).map_err(|_| Error::Invalid)?;
+        let part_length = usize::try_from(part_bytes).map_err(|_| Error::Invalid)?;
+        let length = part_length.checked_mul(parts).ok_or(Error::Invalid)?;
         if length == 0 {
             return Err(Error::Invalid.into());
         }
         self.service.outputs += 1;
         let output_id = self.service.outputs;
         // 0で埋めない（ページの確保は、帯を分けて読むスレッドで並べて進める）。
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(length)
+        let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(parts)
             .map_err(|_| Error::Buffer)?;
+        for _ in 0..parts {
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(part_length)
+                .map_err(|_| Error::Buffer)?;
+            outputs.push(output);
+        }
+        // 補助プロセスが書いた部分の数（最初の帯の応答で決まる）。
+        let mut written = parts;
         let mut offset = 0;
-        while offset < length {
+        while offset < written * part_length {
             if offset > 0 && self.yields() {
                 self.service.stop();
                 self.failed = Some(Error::Cancelled);
@@ -410,22 +454,50 @@ impl<'a, P: Protocol> Exchange<'a, P> {
                 }
             };
             let last = offset + part == length;
-            if let Err(error) = accept(response, fds) {
-                if !last {
-                    self.service.stop();
+            match accept(response, fds) {
+                Ok(declared) if offset == 0 => {
+                    if let Some(declared) = declared {
+                        if declared > parts {
+                            if !last {
+                                self.service.stop();
+                            }
+                            return Err(Error::Invalid.into());
+                        }
+                        written = declared;
+                    }
                 }
-                return Err(error);
+                Ok(_) => {}
+                Err(error) => {
+                    if !last {
+                        self.service.stop();
+                    }
+                    return Err(error);
+                }
             }
-            if self.service.transfer.append(&mut output, part).is_err() {
-                if !last {
-                    self.service.stop();
+            // この帯のうち、書かれた部分に当たる範囲を、部分ごとに読む。
+            let end = (offset + part).min(written * part_length);
+            let mut at = offset;
+            while at < end {
+                let index = at / part_length;
+                let count = (end - at).min(part_length - at % part_length);
+                if self
+                    .service
+                    .transfer
+                    .append(&mut outputs[index], (at - offset) as u64, count)
+                    .is_err()
+                {
+                    if !last {
+                        self.service.stop();
+                    }
+                    self.failed = Some(Error::Buffer);
+                    return Err(Error::Buffer.into());
                 }
-                self.failed = Some(Error::Buffer);
-                return Err(Error::Buffer.into());
+                at += count;
             }
             offset += part;
         }
-        Ok(output)
+        outputs.truncate(written);
+        Ok(outputs)
     }
 
     /// レーンの転送バッファー（なければ作る）。

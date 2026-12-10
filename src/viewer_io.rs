@@ -20,8 +20,112 @@ pub(crate) enum Frames {
     /// 全フレームを保持したアニメーション。
     Clip(Arc<crate::animation::Clip>),
     /// 全フレームを保持していないアニメーション（1周目のデコード中・逐次デコード中）。
-    /// 元ファイルから順に読み直す（回転、1フレームの上限）。
-    File(PathBuf, u8, u64),
+    /// 元ファイルからアニメーションの補助プロセスで順に読み直す（回転、1フレームの展開上限）。
+    File {
+        helpers: Arc<crate::helpers::Helpers>,
+        path: PathBuf,
+        turns: u8,
+        limit: u64,
+    },
+}
+
+/// アニメーションの補助プロセスから、保存の読み直しのフレームを順に引く（1回にチャンク1つ分まで。
+/// 全フレームを展開した状態では持たない）。種類は「開く」で、再生の引きとは別のデコーダーを使う。
+/// 読み直しの間は補助プロセスを使う番人を持つ。
+struct Reread<'a> {
+    client: &'a nagame_codec::animation::Client,
+    _using: crate::animation::Using,
+    path: &'a Path,
+    turns: u8,
+    limit: u64,
+    canvas: nagame_codec::animation::Canvas,
+    session: nagame_codec::animation::Session,
+    position: u64,
+    /// 引いたがまだ返していないフレーム。
+    frames: std::collections::VecDeque<nagame_codec::animation::Frame>,
+    /// 引いた後の状態。Moreでなければ、残りのフレームを返したら終わる（失敗はその後に返す）。
+    after: nagame_codec::animation::After,
+}
+
+impl<'a> Reread<'a> {
+    fn new(
+        helpers: &'a Arc<crate::helpers::Helpers>,
+        path: &'a Path,
+        turns: u8,
+        limit: u64,
+    ) -> Result<Self, String> {
+        let using = crate::animation::Using::new(helpers.clone());
+        let client = &helpers.animation;
+        let canvas = client
+            .probe(path, limit, nagame_codec::Class::Open, || false)
+            .map_err(crate::failure::message)?;
+        Ok(Self {
+            client,
+            _using: using,
+            path,
+            turns,
+            limit,
+            canvas,
+            session: client.session(),
+            position: 0,
+            frames: Default::default(),
+            after: nagame_codec::animation::After::More,
+        })
+    }
+}
+
+impl Iterator for Reread<'_> {
+    type Item = RgbaFrame;
+    fn next(&mut self) -> Option<RgbaFrame> {
+        use nagame_codec::animation::{After, PULL_BYTES};
+        if self.frames.is_empty() {
+            match std::mem::replace(&mut self.after, After::End) {
+                After::More => {}
+                After::End => return None,
+                After::Failed(failure) => return Some(Err(crate::failure::message(failure))),
+            }
+            let count = (PULL_BYTES / self.canvas.bytes().max(1)).clamp(1, 16) as u32;
+            let pulled = self.client.pull(
+                self.path,
+                self.session,
+                self.position,
+                count,
+                self.canvas,
+                self.limit,
+                nagame_codec::Class::Open,
+                || false,
+            );
+            match pulled {
+                Ok(pulled) => {
+                    self.position += pulled.frames.len() as u64;
+                    self.frames.extend(pulled.frames);
+                    self.after = pulled.after;
+                }
+                Err(failure) => return Some(Err(crate::failure::message(failure))),
+            }
+            if self.frames.is_empty() {
+                return self.next();
+            }
+        }
+        let frame = self.frames.pop_front()?;
+        let delay = image::Delay::from_numer_denom_ms(frame.delay, 1);
+        let pixels =
+            image::RgbaImage::from_raw(self.canvas.width, self.canvas.height, frame.pixels)
+                .ok_or(tr!("dimensions-invalid"));
+        Some(pixels.map(|pixels| {
+            let mut pixels = match self.turns % 4 {
+                1 => image::imageops::rotate90(&pixels),
+                2 => image::imageops::rotate180(&pixels),
+                3 => image::imageops::rotate270(&pixels),
+                _ => pixels,
+            };
+            // BGRAからRGBAへ。
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            (pixels, delay)
+        }))
+    }
 }
 
 fn rgba_pixels(image: &RenderImage, index: usize) -> Result<image::RgbaImage, String> {
@@ -57,19 +161,12 @@ fn rgba_frames<'a>(
     Ok(match frames {
         Frames::Image => Box::new(of(image)),
         Frames::Clip(clip) => Box::new(clip.images.iter().flat_map(move |image| of(image))),
-        Frames::File(path, turns, limit) => Box::new(
-            nagame_codec::animation::gif_frames(path, *turns, *limit)
-                .map_err(crate::failure::message)?
-                .map(|frame| {
-                    let frame = frame.map_err(crate::failure::message)?;
-                    let delay = frame.delay();
-                    let mut pixels = frame.into_buffer();
-                    for pixel in pixels.as_chunks_mut::<4>().0 {
-                        pixel.swap(0, 2);
-                    }
-                    Ok((pixels, delay))
-                }),
-        ),
+        Frames::File {
+            helpers,
+            path,
+            turns,
+            limit,
+        } => Box::new(Reread::new(helpers, path, *turns, *limit)?),
     })
 }
 /// PDFのページを基準解像度（limitまで）で描き直し、追加回転を反映する。
@@ -97,6 +194,43 @@ fn full_page(
     };
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
+/// 書いた量がlimitバイトを超えると書けない出力（超えたらexceeded）。
+struct Capped {
+    bytes: Vec<u8>,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() as u64 + buf.len() as u64 > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("the output exceeds the limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 全フレームを無限ループのGIFとしてoutputへ符号化する（終わりの印はエンコーダーの破棄で書く）。
+fn encode_gif(image: &RenderImage, frames: &Frames, output: &mut Capped) -> Result<(), String> {
+    let mut encoder = image::codecs::gif::GifEncoder::new(output);
+    encoder
+        .set_repeat(image::codecs::gif::Repeat::Infinite)
+        .map_err(|e| e.to_string())?;
+    for frame in rgba_frames(image, frames)? {
+        let (pixels, delay) = frame?;
+        encoder
+            .encode_frame(image::Frame::from_parts(pixels, 0, 0, delay))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 拡張子から形式を決めて保存する。GIFは全フレームを無限ループで、それ以外は先頭フレームを
 /// 書き出す。
 fn save(image: &RenderImage, frames: &Frames, path: &Path) -> Result<(), String> {
@@ -122,16 +256,25 @@ fn save(image: &RenderImage, frames: &Frames, path: &Path) -> Result<(), String>
     }
     let mut output = Cursor::new(Vec::new());
     if format == image::ImageFormat::Gif {
-        let mut encoder = image::codecs::gif::GifEncoder::new(&mut output);
-        encoder
-            .set_repeat(image::codecs::gif::Repeat::Infinite)
-            .map_err(|e| e.to_string())?;
-        for frame in rgba_frames(image, frames)? {
-            let (pixels, delay) = frame?;
-            encoder
-                .encode_frame(image::Frame::from_parts(pixels, 0, 0, delay))
-                .map_err(|e| e.to_string())?;
+        // ファイルから読み直すときは、符号化の結果の大きさも予算から決めた上限（1フレームの展開
+        // 上限）までにする（小さいファイルに多数のフレームを持つGIFでも、本体のメモリーに際限なく
+        // 溜めない）。
+        let limit = match frames {
+            Frames::File { limit, .. } => *limit,
+            Frames::Image | Frames::Clip(_) => u64::MAX,
+        };
+        let mut capped = Capped {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        };
+        let encoded = encode_gif(image, frames, &mut capped);
+        if capped.exceeded {
+            let limit = limit / (1024 * 1024);
+            return Err(tr!("save-size-limit", limit = limit));
         }
+        encoded?;
+        output = Cursor::new(capped.bytes);
     } else {
         let pixels = image::DynamicImage::ImageRgba8(rgba_pixels(image, 0)?);
         if format == image::ImageFormat::Jpeg {
@@ -275,10 +418,15 @@ impl Viewer {
             Some(player) => match player.clip() {
                 Some(clip) => Frames::Clip(clip.clone()),
                 None => {
-                    // 再生のために一度デコードできたフレームなので、その後に予算が下がっても
-                    // （メモリー逼迫時など）書き出しを失敗させない。
+                    // 1フレームの展開上限は、再生と同じく現在の予算から（逼迫で予算が下がって
+                    // いれば、再生できた大きさのフレームでも上限のエラーになることがある）。
                     let (path, turns) = player.source();
-                    Frames::File(path.to_path_buf(), turns, crate::memory::STILL_MAX)
+                    Frames::File {
+                        helpers: self.helpers.clone(),
+                        path: path.to_path_buf(),
+                        turns,
+                        limit: self.budget.still,
+                    }
                 }
             },
         };
@@ -525,8 +673,10 @@ mod tests {
             resident: u64::MAX,
             ahead: u64::MAX,
         };
+        let helpers = Arc::new(crate::helpers::Helpers::new());
         let (sender, stored) = std::sync::mpsc::channel();
         let stream = Stream::start(
+            helpers.clone(),
             source.clone(),
             1,
             limits,
@@ -548,22 +698,137 @@ mod tests {
             ("clip.gif", Frames::Clip(clip)),
             (
                 "file.gif",
-                Frames::File(source.clone(), 1, crate::memory::STILL_MAX),
+                Frames::File {
+                    helpers: helpers.clone(),
+                    path: source.clone(),
+                    turns: 1,
+                    limit: crate::memory::STILL_MAX,
+                },
             ),
         ] {
             let path = root.join(name);
             save(&first.image, &frames, &path).unwrap();
-            let frames: Vec<_> =
-                nagame_codec::animation::gif_frames(&path, 0, crate::memory::STILL_MAX)
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
+            // 書き出したGIFも、アニメーションの補助プロセスで読み直して確かめる（RGBAで返る）。
+            let frames: Vec<_> = Reread::new(&helpers, &path, 0, crate::memory::STILL_MAX)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
             assert_eq!(frames.len(), 2, "{name}");
-            // 90°回転、元の色（デコード後はBGRA）、遅延が保たれている。
-            assert_eq!(frames[0].buffer().dimensions(), (2, 3), "{name}");
-            assert_eq!(frames[0].buffer().get_pixel(0, 0).0, [0, 0, 255, 255]);
-            assert_eq!(frames[1].delay().numer_denom_ms(), (80, 1));
+            // 90°回転、元の色、遅延が保たれている。
+            assert_eq!(frames[0].0.dimensions(), (2, 3), "{name}");
+            assert_eq!(frames[0].0.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            assert_eq!(frames[1].1.numer_denom_ms(), (80, 1));
         }
+        // 1フレームの展開上限（3×2×4＝24バイト）を超える読み直しは、上限のエラーで保存しない。
+        let refused = root.join("refused.gif");
+        let small = Frames::File {
+            helpers: helpers.clone(),
+            path: source.clone(),
+            turns: 0,
+            limit: 23,
+        };
+        assert!(save(&first.image, &small, &refused).is_err());
+        // 符号化の結果も、読み直しの上限（ここでは1フレームちょうどの24バイト）を超えたら保存しない。
+        // 既存のファイルは書き換えない。
+        let existing = root.join("existing.gif");
+        std::fs::write(&existing, b"keep").unwrap();
+        let tight = Frames::File {
+            helpers: helpers.clone(),
+            path: source.clone(),
+            turns: 0,
+            limit: 24,
+        };
+        assert_eq!(
+            save(&first.image, &tight, &existing),
+            Err(tr!("save-size-limit", limit = 0u64))
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        // 途中で壊れたGIFは、読めたフレームの後に失敗して保存しない（移行前と同じ）。
+        let bytes = std::fs::read(&source).unwrap();
+        let broken = root.join("broken.gif");
+        std::fs::write(&broken, &bytes[..bytes.len() - 8]).unwrap();
+        let frames = Frames::File {
+            helpers,
+            path: broken,
+            turns: 0,
+            limit: crate::memory::STILL_MAX,
+        };
+        assert!(save(&first.image, &frames, &root.join("partial.gif")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 保存の読み直しは番人を持つ。読み直しだけなら終われば補助プロセスは居なくなり、再生中なら
+    /// 終わっても再生の補助プロセス（とそのデコーダー）は残る。
+    #[test]
+    fn rereading_for_a_save_holds_the_animation_helper_only_while_it_runs() {
+        use std::os::unix::fs::FileExt;
+        let root = std::env::temp_dir().join(format!("nagame-export-users-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |name: &str| {
+            let path = root.join(name);
+            let mut encoder =
+                image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+            for color in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(3, 2, image::Rgba(color)),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+            }
+            path
+        };
+        let (playing, source) = (write("playing.gif"), write("source.gif"));
+        let helpers = Arc::new(crate::helpers::Helpers::new());
+        let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+        let frames = || Frames::File {
+            helpers: helpers.clone(),
+            path: source.clone(),
+            turns: 0,
+            limit: crate::memory::STILL_MAX,
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() && start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(done());
+        };
+        // 読み直しだけ。
+        save(&image, &frames(), &root.join("alone.gif")).unwrap();
+        wait(&|| helpers.animation.helper_rss() == 0);
+        // 再生中（番人を持つ再生の代わり）。再生のデコーダーで1枚引いてから、同一性を変えずに
+        // 先頭を壊す（続きから読めれば、補助プロセスは止まっていない）。
+        let client = &helpers.animation;
+        let playback = crate::animation::Using::new(helpers.clone());
+        let limit = crate::memory::STILL_MAX;
+        let open = nagame_codec::Class::Open;
+        let canvas = client.probe(&playing, limit, open, || false).unwrap();
+        let session = client.session();
+        let pull = |position| {
+            client.pull(&playing, session, position, 1, canvas, limit, open, || {
+                false
+            })
+        };
+        pull(0).unwrap();
+        let modified = std::fs::metadata(&playing).unwrap().modified().unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&playing)
+            .unwrap();
+        file.write_all_at(b"XXXXXX", 0).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        save(&image, &frames(), &root.join("while-playing.gif")).unwrap();
+        assert_eq!(
+            pull(1).unwrap().frames.len(),
+            1,
+            "the playback helper was kept"
+        );
+        drop(playback);
+        wait(&|| helpers.animation.helper_rss() == 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
