@@ -4,7 +4,7 @@
 
 use crate::i18n::tr;
 use crate::model::{Viewport, supported};
-use crate::{decoder, diff, memory, pdf, resample};
+use crate::{diff, memory, pdf, resample, still};
 use gpui::{ImageId, RenderImage};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -390,13 +390,14 @@ pub fn file_name(path: &Path) -> String {
 pub fn load(
     pair: &Pair,
     budget: memory::Budget,
+    still: &still::Client,
     cancelled: impl Fn() -> bool,
 ) -> Result<Loaded, String> {
-    let failed = |path: &Path, error: String| {
+    let failed = |path: &Path, failure: nagame_codec::Failure| {
         tr!(
             "compare-load-error",
             filename = file_name(path),
-            error = error
+            error = crate::failure::message(failure)
         )
     };
     let paths: Vec<(Role, &Path)> = [
@@ -409,6 +410,7 @@ pub fn load(
     .collect();
     let mut bytes = 0u64;
     let mut frame = [0u32; 2];
+    let mut probes = Vec::with_capacity(paths.len());
     for (_, path) in &paths {
         if pdf::is_pdf(path) {
             return Err(tr!("compare-pdf"));
@@ -416,9 +418,13 @@ pub fn load(
         if !supported(path) {
             return Err(tr!("compare-unsupported", filename = file_name(path)));
         }
-        let [width, height] = decoder::dimensions(path).map_err(|e| failed(path, e))?;
+        let probed = still
+            .probe(path, budget.still, still::Class::Open, &cancelled)
+            .map_err(|e| failed(path, e))?;
+        let [width, height] = [probed.width, probed.height];
         bytes += u64::from(width) * u64::from(height) * 4;
         frame = [frame[0].max(width), frame[1].max(height)];
+        probes.push(probed);
     }
     // 枠の1画素につき、不一致度が1バイト、差分マップの画像が4バイト。
     let required = bytes + u64::from(frame[0]) * u64::from(frame[1]) * 5;
@@ -427,18 +433,21 @@ pub fn load(
         return Err(tr!("compare-too-large", required = required, limit = limit));
     }
     let mut members = Vec::with_capacity(paths.len());
-    for (role, path) in paths {
+    for ((role, path), probed) in paths.into_iter().zip(&probes) {
         if cancelled() {
             return Err("cancelled".into());
         }
-        // all_framesがfalseなので、GIFも1フレームだけの画像になる。
-        let decoded = decoder::decode_limited(path, 0, budget.still, false, &cancelled)
+        // GIFは先頭フレームだけの画像になる。予算を検査した寸法のとおりに書かせる（調べてから
+        // ファイルが変わった、または補助プロセスの申告が仕事によって違っても、予算を超えない）。
+        let decoded = still
+            .decode_probed(path, budget.still, still::Class::Open, &cancelled, probed)
             .map_err(|e| failed(path, e))?;
+        let (width, height) = decoded.pixels.dimensions();
         members.push(Member {
             role,
             path: path.to_path_buf(),
-            size: [decoded.dimensions[0] as u32, decoded.dimensions[1] as u32],
-            image: Arc::new(RenderImage::new(decoded.frames)),
+            size: [width, height],
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(decoded.pixels)])),
             resampling: resample::State::default(),
         });
     }
@@ -568,6 +577,20 @@ impl Default for DiffMap {
 }
 
 impl DiffMap {
+    /// 実ウィンドウのテストが待ちの時間切れのときに出す、作り直しの状態。
+    #[cfg(feature = "ui-smoke")]
+    pub fn describe(&self) -> String {
+        format!(
+            "image {:?}, wanted {:?}, sent {}, since {:?}, regions {}, generation {}",
+            self.image.as_ref().map(|(key, _)| key),
+            self.wanted,
+            self.sent,
+            self.since.elapsed(),
+            self.regions.is_some(),
+            self.generation.load(Ordering::Relaxed)
+        )
+    }
+
     /// 表示する画像（キーが今の表示と違うこともある）。
     pub fn image(&self) -> Option<&Arc<RenderImage>> {
         self.image.as_ref().map(|(_, image)| image)
@@ -1150,6 +1173,8 @@ mod tests {
 
     #[test]
     fn load_reads_every_member_and_measures_the_difference() {
+        let helpers = crate::helpers::Helpers::new();
+        let still = &helpers.still;
         let directory =
             std::env::temp_dir().join(format!("nagame-compare-load-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -1170,8 +1195,13 @@ mod tests {
             diff: diff.map(file),
         };
 
-        let loaded = load(&pair("a-actual.png", Some("a-diff.png")), budget, || false)
-            .unwrap_or_else(|error| panic!("{error}"));
+        let loaded = load(
+            &pair("a-actual.png", Some("a-diff.png")),
+            budget,
+            still,
+            || false,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         let roles: Vec<_> = loaded.members.iter().map(|m| (m.role, m.size)).collect();
         assert_eq!(
             roles,
@@ -1194,7 +1224,7 @@ mod tests {
         assert_eq!(loaded.field.magnitude[4 * 40 + 3], loaded.field.max());
 
         // 寸法が違う組は左上で揃え、どちらかの画像に無い範囲を差分にする。
-        let taller = load(&pair("tall-actual.png", None), budget, || false)
+        let taller = load(&pair("tall-actual.png", None), budget, still, || false)
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(taller.members.len(), 2);
         assert_eq!(taller.members[1].size, [40, 36]);
@@ -1209,14 +1239,14 @@ mod tests {
         let required = 3 * 40 * 30 * 4 + 40 * 30 * 5;
         let limited = |total| memory::Budget { total, ..budget };
         let three = pair("a-actual.png", Some("a-diff.png"));
-        assert!(load(&three, limited(required), || false).is_ok());
-        assert!(load(&three, limited(required - 1), || false).is_err());
+        assert!(load(&three, limited(required), still, || false).is_ok());
+        assert!(load(&three, limited(required - 1), still, || false).is_err());
         // 中止された読み込みと、読めないファイルは失敗にする。
-        assert!(load(&three, budget, || true).is_err());
+        assert!(load(&three, budget, still, || true).is_err());
         std::fs::write(file("broken-actual.png"), b"not an image").unwrap();
-        let broken = load(&pair("broken-actual.png", None), budget, || false).err();
+        let broken = load(&pair("broken-actual.png", None), budget, still, || false).err();
         assert!(broken.is_some_and(|error| error.contains("broken-actual.png")));
-        assert!(load(&pair("missing.png", None), budget, || false).is_err());
+        assert!(load(&pair("missing.png", None), budget, still, || false).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1224,13 +1254,17 @@ mod tests {
     fn load_rejects_documents_and_unsupported_files_without_reading_them() {
         // どちらも拡張子で判定するので、ファイルが無くても同じ結果になる。
         let budget = memory::Budget::from_total(0);
+        let helpers = crate::helpers::Helpers::new();
         for name in ["/r/a-actual.pdf", "/r/a-actual.txt", "/r/a-actual"] {
             let pair = Pair {
                 baseline: "/r/a-expected.png".into(),
                 current: "/r/a-actual.png".into(),
                 diff: Some(name.into()),
             };
-            assert!(load(&pair, budget, || false).is_err(), "{name}");
+            assert!(
+                load(&pair, budget, &helpers.still, || false).is_err(),
+                "{name}"
+            );
         }
     }
 

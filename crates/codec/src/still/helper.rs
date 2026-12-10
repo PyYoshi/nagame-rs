@@ -1,0 +1,155 @@
+//! 静止画の補助プロセスの処理。libheifを読み込んで持ち続け、権限を絞った後に、本体から受け取った
+//! 記述子のファイルを調べ・復号して、本体が頼んだ帯を転送バッファーへ書く。
+
+use super::{MAX_PARALLELISM, Request, Response, tiles};
+use crate::decode::{self, Context, Heif, Refused};
+use nagame_helper::{Afterwards, Connection, Outgoing, sandbox};
+use std::{fs::File, os::fd::OwnedFd, time::Instant};
+
+/// libheifを読み込み（準備の5）、権限を絞って（6・7）、準備完了を返す（8）。復号に使うものと、
+/// 掛けた制限を返す。補助プロセスの本体と、テスト用の役割が同じ準備を通る。権限を絞れなければNone。
+///
+/// 準備ではスレッドを作らない（作ったスレッドが残ると、絞る直前の「スレッドが1本」の検査で起動に
+/// 失敗する）。権限を絞った後にファイルを開こうとするもの（拒否を監査ログへ記録させて全形式の復号で
+/// 確かめた。docs/development.md）は、ここで済ませる。
+/// - libheifのプラグイン（AV1・HEVCのデコーダー）は、`LibHeif` を作るときに読み込まれる。
+/// - libheifは復号のたびにプラグインへ形式の対応を問い合わせる。ffmpegのプラグインはその中で
+///   libx265の10・12bit版を読み込もうとする（`x265_api_get`）。先に一度問い合わせて読み込ませる
+///   （読み込めたものは残り、以後は開かない）。
+/// - glibcのアロケーターのアリーナの数の上限（決まるまで `/sys` からCPUの数を読む）は、基盤が準備の4で
+///   設定してある（`nagame_helper::Connection::accept`）。
+///
+/// 残る1件は、glibcのアロケーターがスレッドのアリーナを縮めるときに1回だけ読む
+/// `/proc/sys/vm/overcommit_memory`（`check_may_shrink_heap`）。開けなければ、厳格な
+/// overcommit（2）でない環境と同じ扱いになる（縮めた分のコミット量を返さないだけで、ページは返す）。
+/// 準備で済ませるにはスレッドが要るので、拒否されたままにする。
+pub(super) fn prepare(connection: &Connection) -> Option<(Context, sandbox::Report)> {
+    // 並列度は本体が必ず渡し（`Client::new`）、基盤がアフィニティをその数に絞ってある。渡されて
+    // いなければ準備しない（起動の失敗）: アフィニティを絞らないままでは、dav1dが使えるCPUの数だけ
+    // スレッドを作り、本体が並列度から決めたスレッドの上限と合わない。
+    let threads = connection.parallelism()?.clamp(1, MAX_PARALLELISM);
+    let context = Context {
+        heif: Heif::new(),
+        threads,
+        tiles: tiles(threads),
+    };
+    let decoders = context.heif.decoders();
+    let restricted = connection.restrict(&[], &rules()).ok()?;
+    if std::env::var_os("NAGAME_PROFILE").is_some() {
+        eprintln!(
+            "still helper restricted: {restricted:?}, threads {}, tiles {}, heif decoders {decoders:?}",
+            context.threads, context.tiles,
+        );
+    }
+    connection.ready(restricted).ok()?;
+    Some((context, restricted))
+}
+
+/// 静止画の役割が基本の項目に足すseccompの項目。準備の後はファイルを開く必要がない（入力は本体が
+/// 開いた記述子で受け取る）ので、開くこと自体を拒否する（Landlockが使えない環境でも読めない
+/// ようにする）。スレッドの作成は許す（JPEG XLの並列実行、libheifとコーデック）。
+pub(crate) fn rules() -> Vec<sandbox::Rule> {
+    let mut rules = vec![sandbox::Rule::deny(libc::SYS_openat)];
+    #[cfg(target_arch = "x86_64")]
+    rules.push(sandbox::Rule::deny(libc::SYS_open));
+    rules
+}
+
+/// 補助プロセスの本体。本体がソケットを閉じたら終了する。
+pub fn run() -> i32 {
+    let Some(connection) = Connection::accept() else {
+        return 2;
+    };
+    let Some((context, _)) = prepare(&connection) else {
+        return 1;
+    };
+    // 大きい帯は、タイルの並列度と同じmin(W, 4)本で写す（スレッドの数の上限の式の範囲内）。
+    let mut outgoing = Outgoing::with_places(context.tiles);
+    connection.serve(|request, fds| respond(&context, &mut outgoing, request, fds))
+}
+
+/// 1件の要求に応える。応答と、その後にすること（出力を運び終えたか失敗したら、空きを返す）を返す。
+/// fdsは要求に付いていた記述子で、使い終えたら閉じる（入力のファイルを要求をまたいで持たない）。
+fn respond(
+    context: &Context,
+    outgoing: &mut Outgoing,
+    request: Request,
+    fds: Vec<OwnedFd>,
+) -> (Response, Afterwards) {
+    match request {
+        Request::Probe { limit, hint } => {
+            let response = match fds.into_iter().next() {
+                Some(file) => match decode::probe(File::from(file), &hint, limit, context) {
+                    Ok(probed) => Response::Probed {
+                        format: probed.format,
+                        width: probed.width,
+                        height: probed.height,
+                    },
+                    Err(refused) => Response::Failed(refused),
+                },
+                None => Response::Failed(Refused::Io),
+            };
+            (response, Afterwards::ReleaseFreeMemory)
+        }
+        Request::Decode {
+            limit,
+            hint,
+            width,
+            height,
+            band,
+        } => {
+            let total = u64::from(width) * u64::from(height) * 4;
+            let mut fds = fds.into_iter();
+            // 最初の帯はファイルと転送バッファー、続きの帯は転送バッファーだけ。
+            let file = if band.offset == 0 { fds.next() } else { None };
+            let buffer = fds.next();
+            let mut micros = 0;
+            let make = || {
+                let file = file.ok_or(Refused::Io)?;
+                let start = Instant::now();
+                let image = decode::decode(File::from(file), &hint, limit, context)?;
+                micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                // コンテナーと中身の寸法が食い違うファイルは、書かずに「壊れている」にする。
+                if [image.width, image.height] != [width, height] {
+                    return Err(Refused::Corrupt(format!(
+                        "decoded {}×{} instead of {width}×{height}",
+                        image.width, image.height
+                    )));
+                }
+                Ok(image.pixels)
+            };
+            // 最後の帯なら、出力を運び終えるので空きを返す。
+            let afterwards = if band.offset.saturating_add(band.length) >= total {
+                Afterwards::ReleaseFreeMemory
+            } else {
+                Afterwards::Nothing
+            };
+            match outgoing.write_owned(band, buffer, total, make, bgra) {
+                Ok(Ok(())) => (
+                    Response::Decoded {
+                        width,
+                        height,
+                        micros,
+                    },
+                    afterwards,
+                ),
+                Ok(Err(refused)) => (Response::Failed(refused), Afterwards::ReleaseFreeMemory),
+                // 帯・転送バッファー・確保の問題。
+                Err(_) => (Response::Failed(Refused::Io), Afterwards::ReleaseFreeMemory),
+            }
+        }
+    }
+}
+
+/// RGBAの帯を、BGRAに並べ替えながら転送バッファーへ写す（帯の境界は4096の倍数で、画素の途中に
+/// 来ない）。
+fn bgra(from: &[u8], to: &mut [u8]) {
+    for (to, from) in to
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(from.as_chunks::<4>().0)
+    {
+        *to = [from[2], from[1], from[0], from[3]];
+    }
+}

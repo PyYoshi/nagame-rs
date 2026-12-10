@@ -63,7 +63,7 @@ target/dist-linux-x86_64/x86_64-unknown-linux-gnu/release/nagame
 
 ツール本体・実行ランタイムはaquaでチェックサム照合する。`aqua which` はパスを返すだけで導入しないため、[package_appimage.py](../tools/package_appimage.py) は先に `aqua install` を実行してからパスを取る。コンテナーへ渡すツール・バイナリー・ディレクトリーは、マウント前に実在を確かめる。Dockerの `-v` は存在しないホストのパスをrootのディレクトリーとして作り、コンテナー内での実行が `Permission denied` で失敗するため。appimagetoolには `--runtime-file` を渡し、最新ランタイムの自動取得を避ける。[公式のオプション説明](https://github.com/AppImage/appimagetool#usage) を参照。FUSEのないコンテナーでは生成ツールを展開して実行する。
 
-`target/dist/appimage/` に次を生成する。ファイル名の版はCargo.tomlに従う。
+`target/dist/appimage/` に次を生成する。ファイル名の版はルートの `Cargo.toml` の `[package]` の `version` に従う（[package_appimage.py](../tools/package_appimage.py) が読む。`crates/` のメンバーの版は使わない）。
 
 | ファイル | 内容 |
 |---|---|
@@ -72,7 +72,7 @@ target/dist-linux-x86_64/x86_64-unknown-linux-gnu/release/nagame
 | `build-info.json` | 元コミット、未コミット変更の有無、元バイナリとランタイムのSHA256、PDFiumの版・URL・SHA256、同梱ライブラリとソースパッケージの版 |
 | `SHA256SUMS` | 上記3ファイルのSHA256 |
 
-AppDirにはPNGアイコン・desktopファイル・独自のAppRunと、`usr/share/doc/nagame/` のライセンス一覧を含む。ライブラリはUbuntuのものを収集し、AVIFには `libheif-aomdec.so`、HEICには `libheif-libde265.so` を同梱する。`LIBHEIF_PLUGIN_PATH` をAppDir内へ向け、ホスト側やエンコーダーのプラグインを参照しない。PDFiumはUbuntuのパッケージではなく、[pdfium.json](../packaging/linux/pdfium.json) で固定した配布物（`tools/fetch_pdfium.py` がSHA256を照合して取得）を `usr/lib/libpdfium.so` に置く。PDFの補助プロセスが実行ファイルから見た `../lib/libpdfium.so` を読み込む。依存はglibcとlibgcc_sだけ。ライセンスは `usr/share/doc/nagame/third-party/pdfium/` にPDFium本体と組み込みの第三者分（FreeType・ICU・libjpeg-turbo・OpenJPEG・LCMS・abseil等）を含める。glibc・libgcc・libstdc++・Waylandクライアント／カーソルライブラリ・VulkanローダーやGPUドライバーは同梱しない。実行環境にはglibc 2.39以降と対応するC++ランタイム、X11またはWayland、Vulkan環境、フォントが必要。Waylandで起動する場合はホストの `libwayland-client.so.0` と `libwayland-cursor.so.0` を使う。
+AppDirにはPNGアイコン・desktopファイル・独自のAppRunと、`usr/share/doc/nagame/` のライセンス一覧を含む。ライブラリはUbuntuのものを収集し、AVIFには `libheif-aomdec.so`、HEICには `libheif-libde265.so` を同梱する。`LIBHEIF_PLUGIN_PATH` をAppDir内へ向け、ホスト側やエンコーダーのプラグインを参照しない。AppRunが設定する `LD_LIBRARY_PATH`（同梱のライブラリー）と `LIBHEIF_PLUGIN_PATH` は、補助プロセスへ写す環境変数の表に入っている（補助プロセスは本体の環境を受け継がず、表の名前だけを写す。[環境変数と標準エラー](architecture.md#環境変数と標準エラー)）。表から外すと、AppImageで補助プロセスが起動できない、またはAVIF・HEICが読めない。PDFiumはUbuntuのパッケージではなく、[pdfium.json](../packaging/linux/pdfium.json) で固定した配布物（`tools/fetch_pdfium.py` がSHA256を照合して取得）を `usr/lib/libpdfium.so` に置く。PDFの補助プロセスが実行ファイルから見た `../lib/libpdfium.so` を読み込む。依存はglibcとlibgcc_sだけ。ライセンスは `usr/share/doc/nagame/third-party/pdfium/` にPDFium本体と組み込みの第三者分（FreeType・ICU・libjpeg-turbo・OpenJPEG・LCMS・abseil等）を含める。glibc・libgcc・libstdc++・Waylandクライアント／カーソルライブラリ・VulkanローダーやGPUドライバーは同梱しない。実行環境にはglibc 2.39以降と対応するC++ランタイム、X11またはWayland、Vulkan環境、フォントが必要。Waylandで起動する場合はホストの `libwayland-client.so.0` と `libwayland-cursor.so.0` を使う。
 
 WaylandライブラリはホストのGPUドライバーと揃える。古い `libwayland-client` を同梱すると `LD_LIBRARY_PATH` で優先され、ホストの新しいMesaドライバーが必要とするシンボルを提供できない場合がある。実際に `wl_fixes_interface` が解決できず、GPUIが `NoSupportedDeviceFound` で停止したため、linuxdeployの `--exclude-library libwayland-*.so*` で明示的に除外している。ライブラリ構成を変更する際は、古いUbuntu内の描画テストに加え、新しいホストのドライバーでも検証する。
 
@@ -117,7 +117,7 @@ PDFiumはBSD-3-Clause／Apache-2.0で、ソースの提供義務はない。Ubun
 
 PDF対応の組み込み後（同日）に、`just dist-test` でPDFの描画テスト（コンテナー内で補助プロセスを起動し、取得済みのPDFiumで合成PDFを描く）を含む単体テストが成功した。`just dist-check-appimage` と `just dist-check-appimage-host` では、同梱した `libpdfium.so` とライセンスの配置、隔離環境（PDFiumなし）とホストのWayland・X11での合成PDFの読み込みを確認した。
 
-段階2（fontconfigによる代替フォント、補助プロセスのLandlock・seccomp）の組み込み後も、`just dist-test`（コンテナー内で制限を掛けた補助プロセスの確認を含む）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
+PDF対応の段階2（fontconfigによる代替フォント、補助プロセスのLandlock・seccomp。[PDF対応](pdf-support.md#段階)）の組み込み後も、`just dist-test`（コンテナー内で制限を掛けた補助プロセスの確認を含む）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
 
 2026-11-18の依存更新（Rust 1.100.0、PDFium `chromium/8165`、Ubuntu 24.04のベースイメージのdigest、Cargoの依存）の後にも、`just dist-test`（単体テスト77件）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
 
@@ -127,7 +127,7 @@ PDF対応の組み込み後（同日）に、`just dist-test` でPDFの描画テ
 
 `readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18・2026-11-27・2026-12-09の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
 
-AppImageは [Smoke.Containerfile](../packaging/linux/Smoke.Containerfile) のUbuntu 24.04内で確認する。この環境にはシステムのlibheifやプラグインを導入しない。`just dist-check-appimage` は既存の実コーデックテストから8/10bit AVIF/HEICを生成し、AppImageのSHA256、展開・FUSE不要モード、同梱プラグインの構成、Xvfb＋Mesa VulkanでのGUI起動とPNG・AVIF/HEIC・PDF（スクリプトが生成する1ページの合成PDF）、拡張子と中身が違うファイル（中身がPNGの `.avif`、中身がAVIFの `.png`）の読み込み完了を検証する。ピクセル比較・入力操作の回帰テストではなく、配布物の起動とデコードの検証。
+AppImageは [Smoke.Containerfile](../packaging/linux/Smoke.Containerfile) のUbuntu 24.04内で確認する。この環境にはシステムのlibheifやプラグインを導入しない。`just dist-check-appimage` は既存の実コーデックテスト（`nagame-codec` の `avif_and_heic_decode_real_encoded_images`）から8/10bit AVIF/HEICを生成し、AppImageのSHA256、展開・FUSE不要モード、同梱プラグインの構成、Xvfb＋Mesa VulkanでのGUI起動とPNG・AVIF/HEIC・PDF（スクリプトが生成する1ページの合成PDF）、拡張子と中身が違うファイル（中身がPNGの `.avif`、中身がAVIFの `.png`）の読み込み完了を検証する。ピクセル比較・入力操作の回帰テストではなく、配布物の起動とデコードの検証。
 
 `just dist-check-appimage-host` は生成済みのAppImageとコーデック検証用画像を使い、利用できるWaylandとX11の両方で、通常のAppImage実行経路（FUSE）からGUI起動と読み込みを確認する。ホストの設定は変更せず、一時的な設定ディレクトリを使う。同梱Waylandライブラリの再混入とVulkanドライバーのシンボル解決エラーも検出する。
 

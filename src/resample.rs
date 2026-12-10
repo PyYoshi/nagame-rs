@@ -1,7 +1,7 @@
 //! 表示専用のリサイズ（補間）。元画像の画素は、保存・コピーと倍率の変更のために残す。
 //! 文字・図形を含むPDFのページを拡大するときは、補間の代わりに表示解像度で描き直す。
 use crate::i18n::tr;
-use crate::pdf;
+use crate::{helpers::Helpers, pdf};
 use gpui::{ImageId, RenderImage};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -81,11 +81,13 @@ pub struct Vector {
 struct Request {
     key: Key,
     sources: Images,
-    vector: Option<Vector>,
+    /// 描き直すページと、描かせるクライアント。
+    vector: Option<(Vector, Arc<Helpers>)>,
     generation: u64,
 }
 /// PDFのページをwidth×height（追加回転後の寸法）で描き直す。
 fn redraw(
+    client: &pdf::Client,
     vector: &Vector,
     width: u32,
     height: u32,
@@ -97,15 +99,16 @@ fn redraw(
         (width, height)
     };
     let draw = |page, width, height| {
-        pdf::render(
-            &vector.path,
-            page,
-            pdf::Mode::Size { width, height },
-            pdf::Class::Display,
-            &cancelled,
-        )
-        .map(|rendered| rendered.pixels)
-        .map_err(pdf::Failure::message)
+        client
+            .render(
+                &vector.path,
+                page,
+                pdf::Mode::Size { width, height },
+                pdf::Class::Display,
+                &cancelled,
+            )
+            .map(|rendered| rendered.pixels)
+            .map_err(crate::failure::message)
     };
     let pixels = match vector.spread {
         None => draw(vector.page, width, height)?,
@@ -167,7 +170,7 @@ fn resize(
             u32::from(dimensions.height),
             bytes.to_vec(),
         )
-        .ok_or(tr!("image-size-invalid"))?;
+        .ok_or(tr!("dimensions-invalid"))?;
         let pixels = if algorithm == Algorithm::Nearest {
             image::imageops::resize(&original, width, height, algorithm.filter())
         } else {
@@ -218,7 +221,7 @@ pub struct State {
     generation: u64,
     wanted: Option<(Key, Images)>,
     /// wantedがPDFのページの描き直しなら、そのページ。
-    wanted_vector: Option<Vector>,
+    wanted_vector: Option<(Vector, Arc<Helpers>)>,
     since: Instant,
     sent: bool,
     ready: Option<(Key, Images)>,
@@ -243,9 +246,15 @@ impl Default for State {
                     continue;
                 }
                 let cancelled = || cancellation.load(Ordering::Relaxed) != request.generation;
-                let result = if let Some(vector) = &request.vector {
-                    redraw(vector, request.key.width, request.key.height, cancelled)
-                        .map(|image| Images::from(vec![image]))
+                let result = if let Some((vector, helpers)) = &request.vector {
+                    redraw(
+                        &helpers.pdf,
+                        vector,
+                        request.key.width,
+                        request.key.height,
+                        cancelled,
+                    )
+                    .map(|image| Images::from(vec![image]))
                 } else {
                     request
                         .sources
@@ -324,14 +333,14 @@ impl State {
     }
     /// sourcesの補間済み画像があれば返す。なければ元画像をGPUで拡大縮小して表示する。
     /// limitは出力の全フレーム合計の上限。vectorのページを元画像より大きく表示するときは、
-    /// 方式によらず表示解像度で描き直す。
+    /// 方式によらず表示解像度で描き直す（helpersのPDFの補助プロセスで描く）。
     pub fn prepare(
         &mut self,
         sources: &[Arc<RenderImage>],
         target: [u32; 2],
         algorithm: Algorithm,
         limit: u64,
-        vector: Option<&Vector>,
+        vector: Option<(&Vector, &Arc<Helpers>)>,
         retired: &mut Vec<Arc<RenderImage>>,
     ) -> Option<Images> {
         let [width, height] = target;
@@ -345,7 +354,7 @@ impl State {
         // 丸めによる1画素程度の拡大では描き直さない。
         let enlarged = width as f32 > u32::from(original.width) as f32 * 1.02
             || height as f32 > u32::from(original.height) as f32 * 1.02;
-        if let Some(vector) = vector
+        if let Some((vector, helpers)) = vector
             && enlarged
             && !fallback
             && sources.len() == 1
@@ -359,12 +368,12 @@ impl State {
                 vector: true,
             };
             if self.wanted.as_ref().map(|(k, _)| *k) != Some(key)
-                || self.wanted_vector.as_ref() != Some(vector)
+                || self.wanted_vector.as_ref().map(|(wanted, _)| wanted) != Some(vector)
             {
                 self.clear(retired);
                 self.since = Instant::now();
                 self.wanted = Some((key, sources.into()));
-                self.wanted_vector = Some(vector.clone());
+                self.wanted_vector = Some((vector.clone(), helpers.clone()));
             }
             return self
                 .ready
@@ -450,16 +459,13 @@ impl Drop for State {
 
 #[cfg(test)]
 mod tests {
-    use super::{Algorithm, Vector, redraw, resize};
+    use super::{Algorithm, Helpers, Vector, redraw, resize};
     use crate::pdf;
     use gpui::RenderImage;
 
     #[test]
     fn pdf_spreads_are_redrawn_side_by_side_at_one_scale() {
         use crate::pdf::synthetic::{Item, Page};
-        let _serial = pdf::CLASS_TESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let page = |size: [f32; 2], rgb| Page {
             size,
             items: vec![Item::Rect {
@@ -468,6 +474,7 @@ mod tests {
             }],
             ..Page::default()
         };
+        let helpers = Helpers::new();
         let path = std::env::temp_dir().join(format!("nagame-spread-{}.pdf", std::process::id()));
         std::fs::write(
             &path,
@@ -492,7 +499,7 @@ mod tests {
                 }),
                 turns: 0,
             };
-            let image = redraw(&vector, 300, 100, || false).unwrap();
+            let image = redraw(&helpers.pdf, &vector, 300, 100, || false).unwrap();
             assert_eq!(
                 (
                     u32::from(image.size(0).width),

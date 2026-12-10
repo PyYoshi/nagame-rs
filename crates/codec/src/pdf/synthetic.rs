@@ -32,7 +32,6 @@ pub enum Item {
         rect: [f32; 4],
     },
     /// JPEG（DCTDecode）の画像をそのまま長方形へ配置する（スキャンしたPDFと同じ形）。
-    #[cfg_attr(not(test), allow(dead_code))]
     Jpeg {
         data: Vec<u8>,
         pixels: [u32; 2],
