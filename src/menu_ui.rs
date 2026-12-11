@@ -108,13 +108,14 @@ fn preferred_key<'a>(
                 .iter()
                 .position(|(default, default_action)| default == *key && default_action == action)
                 .unwrap_or(usize::MAX);
-            let modifiers = Keystroke::parse(key).map_or(0, |keystroke| {
-                let m = keystroke.modifiers;
-                [m.control, m.alt, m.shift, m.platform, m.function]
-                    .into_iter()
-                    .filter(|pressed| *pressed)
-                    .count()
-            });
+            let modifiers =
+                Keystroke::parse_with_os(key, crate::bindings::KEY_OS).map_or(0, |keystroke| {
+                    let m = keystroke.modifiers;
+                    [m.control, m.alt, m.shift, m.platform, m.function]
+                        .into_iter()
+                        .filter(|pressed| *pressed)
+                        .count()
+                });
             (*action == Shortcut::Advance, preference, modifiers, *key)
         })
         .map(|(key, _)| key)
@@ -122,7 +123,7 @@ fn preferred_key<'a>(
 
 /// 割り当てたキーの表示。`ctrl-shift-o` を `Ctrl+Shift+O`、矢印キーを記号にする。
 fn key_label(keystroke: &str) -> String {
-    let Ok(keystroke) = Keystroke::parse(keystroke) else {
+    let Ok(keystroke) = Keystroke::parse_with_os(keystroke, crate::bindings::KEY_OS) else {
         return keystroke.to_owned();
     };
     let mut parts = Vec::new();

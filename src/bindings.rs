@@ -147,12 +147,22 @@ pub const DEFAULTS: &[(&str, Shortcut)] = {
         ("c", Compare),
     ]
 };
+/// 設定に保存するキーの綴りのOS。GPUI 0.3.0はキーの読み書きにOSを取る（Linuxでは `cmd` を
+/// `super` と書く）。NagameはLinux向けなので固定し、設定ファイルの綴りを変えない。
+pub const KEY_OS: gpui::OperatingSystem = gpui::OperatingSystem::Linux;
 /// `DEFAULTS` のキーを、設定に保存する形（`Keystroke::unparse`。Linuxでは `cmd` が `super`）へ
 /// そろえたもの。並びは `DEFAULTS` と同じ。
 pub static DEFAULT_KEYS: LazyLock<Vec<(String, Shortcut)>> = LazyLock::new(|| {
     DEFAULTS
         .iter()
-        .map(|(key, action)| (gpui::Keystroke::parse(key).unwrap().unparse(), *action))
+        .map(|(key, action)| {
+            (
+                gpui::Keystroke::parse_with_os(key, KEY_OS)
+                    .unwrap()
+                    .unparse(KEY_OS),
+                *action,
+            )
+        })
         .collect()
 });
 pub fn defaults() -> BTreeMap<String, Shortcut> {

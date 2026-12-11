@@ -14,7 +14,8 @@ members = ["crates/helper", "crates/codec"]
 ui-smoke = ["nagame-codec/synthetic", "nagame-codec/fault-injection"]
 
 [dependencies]
-gpui = "=0.2.2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
 # 画素の操作（回転・見開きの合成）と、保存・コピーの符号化（featuresは保存できる形式。どれも
 # 符号化に使う）。画像ファイルの復号は補助プロセス（nagame-codec）だけが行う。
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
@@ -31,10 +32,10 @@ nagame-codec = { path = "crates/codec" }
 nagame-helper = { path = "crates/helper" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-# GPUI 0.2.2と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
+# GPUI 0.3.0（gpui_platform_linux）と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
 x11rb = { version = "0.13", default-features = false }
 # Waylandのコンポジターがサーバー側装飾（xdg-decoration）を提供するかを起動時に調べる
-# （src/window_frame.rs）。GPUI 0.2.2と同じ0.31系。
+# （src/window_frame.rs）。GPUI 0.3.0（gpui_platform_linux）と同じ0.31系。
 wayland-client = "0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -50,11 +51,6 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
-
-[patch.crates-io]
-# GPUI → gpui_http_client → zed-async-tar → xattr 0.2.3 が、Linuxでは削除済みのlibcの別名を使う。
-xattr = { path = "vendor/xattr" }
-
 
 [dev-dependencies]
 # テストは合成PDF（pdf::synthetic）を使う。

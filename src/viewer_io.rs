@@ -307,7 +307,7 @@ fn save(image: &RenderImage, frames: &Frames, path: &Path) -> Result<(), String>
     }
     result.map_err(|e| e.to_string())
 }
-// GPUI 0.2.2は、Linuxで他のアプリにクリップボードの内容をテキストとしてしか提示しない。
+// GPUI 0.3.0は、Linuxで他のアプリにクリップボードの内容をテキストとしてしか提示しない。
 // image/pngの実データは、デスクトップのクリップボードツール（wl-copy・xclip）で渡す。
 #[cfg(target_os = "linux")]
 fn publish_png(bytes: &[u8]) -> Result<(), String> {

@@ -1,9 +1,9 @@
 # Nagame source bundle
 
 Distribute this archive alongside the matching AppImage and SHA256SUMS.
-`nagame/` contains the exact working-tree snapshot, Cargo.lock, the local xattr
-patch and vendored Rust dependencies. `licenses/` contains the application,
-Rust dependency, Rust toolchain, native library and AppImage runtime notices.
+`nagame/` contains the exact working-tree snapshot, Cargo.lock and vendored
+Rust dependencies. `licenses/` contains the application, Rust dependency, Rust
+toolchain, native library and AppImage runtime notices.
 
 ## Application
 

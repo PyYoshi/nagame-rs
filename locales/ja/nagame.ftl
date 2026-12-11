@@ -311,6 +311,8 @@ settings-error-status = 設定: { $error }
 resampling-error = { "    " }補間: { $error }
 
 window-open-error = ウィンドウを開けません: { $error }
+window-open-no-display = 表示サーバーがありません（WAYLAND_DISPLAY・DISPLAY が未設定か空）
+window-open-headless-requested = GPUI_HEADLESS が設定されているため、表示サーバーに接続しません
 
 window-state-save-error = ウィンドウの状態を保存できません: { $error }
 

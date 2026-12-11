@@ -52,7 +52,7 @@ impl Viewer {
                         let geometry = Geometry::new(
                             height,
                             f32::from(handle.bounds().size.height),
-                            f32::from(handle.max_offset().height),
+                            f32::from(handle.max_offset().y),
                             f32::from(handle.offset().y),
                         );
                         window.paint_quad(fill(bounds, rgb(0x171b23)));

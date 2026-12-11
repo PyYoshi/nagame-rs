@@ -1296,8 +1296,8 @@ fn gif_frames_compose_like_the_image_crate_on_random_gifs() {
 
 /// imageクレートが読める形式でも、対応形式（PNG・JPEG・GIF・WebP・BMP・TIFF・ICO）の外は、中身から
 /// 判定しても拡張子から決めても、調べる・復号のどちらでも断る（「壊れている」。形式が分からない入力と
-/// 同じ）。imageクレートのfeatureの宣言は実際のビルドを絞らない（ワークスペースでgpuiの既定のfeatureと
-/// 統合される）ので、通す形式はコードで決める。中身はPNM・QOI・Farbfeldの1×1の画像。
+/// 同じ）。imageクレートのfeatureの宣言は実際のビルドを絞らない（ワークスペースでgpuiが有効にする形式の
+/// featureと統合される）ので、通す形式はコードで決める。中身はPNM・QOI・Farbfeldの1×1の画像。
 #[test]
 fn image_crate_formats_outside_the_supported_ones_are_refused() {
     let pnm = b"P1\n1 1\n0\n".to_vec();

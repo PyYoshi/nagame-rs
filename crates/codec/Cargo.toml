@@ -21,7 +21,7 @@ fault-injection = []
 nagame-helper = { path = "../helper" }
 # GIF以外のimageクレートの形式の判定・寸法・復号（静止画の補助プロセス）。GIFはgifクレートで読む
 # ので、GIFのfeatureは付けない（テストで比べる相手としてだけ使う。dev-dependencies）。featureの宣言は
-# 実際のビルドを絞らない（ワークスペースでgpuiの既定のfeatureと統合される）ので、通す形式は
+# 実際のビルドを絞らない（ワークスペースでgpuiが有効にする形式のfeatureと統合される）ので、通す形式は
 # src/decode/mod.rsの許可リスト（IMAGE_FORMATS）で決める。
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp", "tiff", "ico"] }
 # GIFの解釈（src/decode/gif.rs）: アニメーションの補助プロセスのフレーム列と、静止画の補助プロセスの
@@ -50,7 +50,9 @@ pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdf
 libc = "0.2"
 # PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
 # libfontconfig.so.1を実行時に読み込む（dlopen）。リンクはしないので、使えない環境ではPDFium既定の
-# 探索に戻る。GPUIのフォント処理も同じ版を同じ形で使う。
+# 探索に戻る。GPUI 0.3.0はfontconfigを呼ばない（文字はcosmic-textで扱う）。依存のzed-font-kitは
+# このクレートをdlopenなしで持つが、fontconfigを使う部分（featureの `source`）を有効にしていないので、
+# ワークスペースのfeatureの統合でdlopenになっても影響しない。
 yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
 
 [dev-dependencies]

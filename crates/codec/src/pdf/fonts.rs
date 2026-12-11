@@ -330,8 +330,8 @@ fn choose(candidates: Vec<Found>) -> Option<Found> {
     candidates.into_iter().nth(position)
 }
 
-/// fontconfigの設定。補助プロセスの終了まで使う。GPUIと同じく `libfontconfig.so.1` を
-/// 実行時に読み込む（読み込めなければPDFium既定の探索を使う）。
+/// fontconfigの設定。補助プロセスの終了まで使う。`libfontconfig.so.1` を実行時に読み込む
+/// （読み込めなければPDFium既定の探索を使う）。
 struct Fontconfig {
     lib: &'static fc::Fc,
     config: *mut fc::FcConfig,

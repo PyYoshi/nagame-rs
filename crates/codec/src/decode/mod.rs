@@ -143,9 +143,9 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
 
 /// imageクレートで読む形式と、情報画面に出す形式名（対応形式の一覧はここだけ）。GIFは形式の判定だけ
 /// imageクレートで行い、解釈は `gif`（gifクレート）で行う。imageクレートのfeatureの宣言は実際のビルドを
-/// 絞らない（ワークスペースでgpuiの既定のfeatureと統合され、EXR・HDR・DDS・TGA・QOI・PNM・Farbfeldの
-/// デコーダーも入る）ので、この表の外の形式は、中身から判定しても拡張子から決めても、imageクレートへ
-/// 渡さない。
+/// 絞らない（ワークスペースでgpuiが有効にする形式のfeatureと統合され、EXR・HDR・DDS・TGA・QOI・PNM・
+/// Farbfeldのデコーダーも入る）ので、この表の外の形式は、中身から判定しても拡張子から決めても、
+/// imageクレートへ渡さない。
 const IMAGE_FORMATS: [(ImageFormat, &str); 7] = [
     (ImageFormat::Png, "PNG"),
     (ImageFormat::Jpeg, "JPEG"),
