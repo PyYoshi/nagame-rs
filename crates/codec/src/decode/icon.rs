@@ -1,10 +1,15 @@
 //! アイコンの入れ物（ICNS・ICO）から、表示する1枚を選ぶ。
-//! ICNSは大きさの違う画像を複数持つ。最も大きいものを選び、PNG・JPEG 2000は `decoder` が
+//! ICNSは大きさの違う画像を複数持つ。最も大きいものを選び、PNG・JPEG 2000は `decode` が
 //! それぞれのデコーダーで復号し、旧形式（RLE圧縮の色と、別要素のマスク）はここで展開する。
 //! ICOはimageクレートが読むが、RGBA以外のPNGの要素を拒否するため、PNGの要素だけここで選ぶ。
 
-use crate::{decoder::MAX_SIDE, i18n::tr};
+use super::{MAX_SIDE, Refused};
 use std::io::{Read, Seek, SeekFrom};
+
+/// 展開できない旧形式のアイコン。
+fn corrupt() -> Refused {
+    Refused::Corrupt("icon data corrupt".into())
+}
 
 /// ICNSの先頭にある識別子。
 pub const ICNS: &[u8] = b"icns";
@@ -230,16 +235,16 @@ fn jp2_size(data: &[u8]) -> Option<[u32; 2]> {
 
 /// ICNSから表示する1枚を選ぶ。最も大きい画像で、同じ大きさならPNG、JPEG 2000、ARGB、
 /// 24bitとマスクの順。1・4・8bitの旧形式（`ICN#`・`icl8` など）は対象にしない。
-pub fn icns(bytes: &[u8]) -> Result<Icon<'_>, String> {
+pub fn icns(bytes: &[u8]) -> Result<Icon<'_>, Refused> {
     if !bytes.starts_with(ICNS) {
-        return Err(tr!("icns-no-image"));
+        return Err(Refused::Empty);
     }
     let (_, mut icon) = elements(bytes)
         .filter_map(|(kind, data)| candidate(kind, data))
         .max_by_key(|(preference, icon)| {
             (u64::from(icon.width) * u64::from(icon.height), *preference)
         })
-        .ok_or_else(|| tr!("icns-no-image"))?;
+        .ok_or(Refused::Empty)?;
     // マスクは選んだ1枚の分だけ探す。大きさが合わないものは使わない。
     if let Source::Packed(packed) = &mut icon.source
         && let Alpha::Mask { kind, data } = &mut packed.alpha
@@ -323,7 +328,7 @@ fn candidate<'a>(kind: &[u8; 4], data: &'a [u8]) -> Option<(u8, Icon<'a>)> {
 
 impl Packed<'_> {
     /// RGBAへ展開する。
-    pub fn unpack(&self) -> Result<image::RgbaImage, String> {
+    pub fn unpack(&self) -> Result<image::RgbaImage, Refused> {
         let mut pixels = vec![[255u8; 4]; (self.side * self.side) as usize];
         match self.alpha {
             Alpha::Packed => {
@@ -352,7 +357,7 @@ impl Packed<'_> {
             }
         }
         image::RgbaImage::from_raw(self.side, self.side, pixels.into_flattened())
-            .ok_or_else(|| tr!("icon-data-corrupt"))
+            .ok_or_else(corrupt)
     }
 }
 
@@ -364,8 +369,7 @@ fn unpack_channel<'a>(
     mut input: &'a [u8],
     pixels: &mut [[u8; 4]],
     channel: usize,
-) -> Result<&'a [u8], String> {
-    let corrupt = || tr!("icon-data-corrupt");
+) -> Result<&'a [u8], Refused> {
     let mut pixels = pixels.iter_mut();
     while pixels.len() > 0 {
         let (&control, rest) = input.split_first().ok_or_else(corrupt)?;
@@ -464,7 +468,7 @@ pub fn ico_alpha(entry: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 要素を並べたICNS。
@@ -582,7 +586,7 @@ pub mod tests {
         png(image::RgbaImage::new(width, height))
     }
 
-    fn unpacked(file: &[u8]) -> Result<Vec<u8>, String> {
+    fn unpacked(file: &[u8]) -> Result<Vec<u8>, Refused> {
         match icns(file)?.source {
             Source::Packed(packed) => Ok(packed.unpack()?.into_raw()),
             _ => panic!("expected a packed icon"),

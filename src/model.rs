@@ -72,11 +72,27 @@ impl Entry {
         Self { path, page: None }
     }
     /// 画素を展開せずに得る縦横の大きさ（向き情報を反映、利用者の追加回転は含まない）。
-    /// 比率だけを使う（見開きで横長のページを単独表示するかの判定）。PDFは論理寸法。
-    pub fn proportions(&self) -> Result<[f32; 2], String> {
+    /// 比率だけを使う（見開きで横長のページを単独表示するかの判定）。PDFは論理寸法。画像は静止画の
+    /// 補助プロセスで、classの要求として調べる（ワーカーとバックグラウンドのタスクから呼ぶ）。
+    /// cancelledがtrueになったら待つのをやめる（待つ人がいなくなった仕事は、補助プロセスの規則で
+    /// 止まる）。それまでは「調べる」の時間制限まで待つ。
+    pub fn proportions(
+        &self,
+        still: &crate::still::Client,
+        class: crate::still::Class,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<[f32; 2], String> {
         match self.page {
             Some(page) => Ok(page.size),
-            None => crate::decoder::dimensions(&self.path).map(|[w, h]| [w as f32, h as f32]),
+            None => still
+                .probe(
+                    &self.path,
+                    crate::memory::current(0).still,
+                    class,
+                    cancelled,
+                )
+                .map(|probed| [probed.width as f32, probed.height as f32])
+                .map_err(crate::failure::message),
         }
     }
 }
@@ -104,10 +120,10 @@ pub struct Album {
 impl Album {
     /// ファイルならそのフォルダを開いてそのファイルを選び、フォルダなら先頭を選ぶ。並びは自然順。
     /// PDFならそのページ列を開いて先頭のページを選ぶ。
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path, pdf: &crate::pdf::Client) -> Result<Self, String> {
         let path = path.canonicalize().map_err(|e| e.to_string())?;
         if !path.is_dir() && crate::pdf::is_pdf(&path) {
-            return Self::open_document(&path);
+            return Self::open_document(&path, pdf);
         }
         if !path.is_dir() && !supported(&path) {
             return Err(tr!("supported-formats"));
@@ -144,8 +160,8 @@ impl Album {
     }
 
     /// PDFのページ列。ページ数と寸法は補助プロセスで一度に取得する。
-    fn open_document(path: &Path) -> Result<Self, String> {
-        let pages = crate::pdf::open(path).map_err(crate::pdf::Failure::message)?;
+    fn open_document(path: &Path, pdf: &crate::pdf::Client) -> Result<Self, String> {
+        let pages = pdf.open(path).map_err(crate::failure::message)?;
         Ok(Self {
             directory: path.to_path_buf(),
             entries: pages
@@ -167,17 +183,27 @@ impl Album {
 
     /// 利用者が選んだファイル・フォルダを開く。画像がなくPDFだけがあるフォルダなら、
     /// 先頭のPDFを開く（親フォルダへの移動では使わない。直前のPDFへ戻ってしまうため）。
-    pub fn open_selected(path: &Path) -> Result<Self, String> {
-        let album = Self::open(path)?;
+    pub fn open_selected(path: &Path, pdf: &crate::pdf::Client) -> Result<Self, String> {
+        let album = Self::open(path, pdf)?;
         if !album.document
             && album.entries.is_empty()
             && let Some(first) = directories(&album.directory)
                 .into_iter()
                 .find(|path| crate::pdf::is_pdf(path))
         {
-            return Self::open(&first);
+            return Self::open(&first, pdf);
         }
         Ok(album)
+    }
+
+    /// 見開きで現在の項目と並べる項目（mangaのとき次の項目）。読み込みの要求と、F5で失敗の記録を
+    /// 消す対象が同じ規則で使う（表示できたページ数には依らない）。
+    pub fn second(&self, manga: bool) -> Option<&Entry> {
+        if manga {
+            self.entries.get(self.index + 1)
+        } else {
+            None
+        }
     }
 
     /// 画像の一覧があるフォルダ。PDFのアルバムではPDFのあるフォルダ。
@@ -281,12 +307,17 @@ impl Album {
     /// 前後のフォルダを開く。adjacentなら同じ階層の隣のフォルダ（画像がなくてもよい）、
     /// そうでなければサブフォルダを含む深さ優先の順で、次に画像があるフォルダ。
     /// 並べ替えと選択位置は呼び出し側が決め直す。
-    pub fn folder(&self, direction: isize, adjacent: bool) -> Result<Self, String> {
+    pub fn folder(
+        &self,
+        direction: isize,
+        adjacent: bool,
+        pdf: &crate::pdf::Client,
+    ) -> Result<Self, String> {
         let mut directory = self.directory.clone();
         for _ in 0..4096 {
             directory = next_directory(&directory, direction, adjacent)
                 .ok_or(tr!("destination-missing"))?;
-            match Self::open(&directory) {
+            match Self::open(&directory, pdf) {
                 Ok(mut album) if adjacent || !album.entries.is_empty() => {
                     if direction < 0 {
                         album.index = album.entries.len().saturating_sub(1);
@@ -309,9 +340,9 @@ impl Album {
         Err(tr!("search-limit"))
     }
 
-    pub fn parent(&self) -> Result<Self, String> {
+    pub fn parent(&self, pdf: &crate::pdf::Client) -> Result<Self, String> {
         let parent = self.directory.parent().ok_or(tr!("parent-missing"))?;
-        let mut album = Self::open(parent)?;
+        let mut album = Self::open(parent, pdf)?;
         album.index = album.entries.len().saturating_sub(1);
         Ok(album)
     }
@@ -524,16 +555,56 @@ mod tests {
     }
 
     #[test]
+    fn spreads_pair_the_next_entry_whatever_was_shown() {
+        let album = Album {
+            entries: ["/r/1.png", "/r/2.png", "/r/3.png"]
+                .map(|path| Entry::file(path.into()))
+                .to_vec(),
+            index: 1,
+            ..Album::default()
+        };
+        // 見開きでは次の項目。読み込みが失敗して1ページも表示できていなくても同じ（F5で消す対象）。
+        assert_eq!(
+            album.second(true).map(|entry| entry.path.as_path()),
+            Some(Path::new("/r/3.png"))
+        );
+        assert_eq!(album.second(false), None);
+        let last = Album { index: 2, ..album };
+        assert_eq!(last.second(true), None);
+    }
+
+    #[test]
+    fn proportions_stop_waiting_when_cancelled() {
+        let helpers = crate::helpers::Helpers::new();
+        let path =
+            std::env::temp_dir().join(format!("nagame-proportions-{}.png", std::process::id()));
+        image::RgbaImage::new(6, 3).save(&path).unwrap();
+        let entry = Entry::file(path.clone());
+        let class = crate::still::Class::Current;
+        assert_eq!(
+            entry.proportions(&helpers.still, class, || false),
+            Ok([6., 3.])
+        );
+        // 待つのをやめれば、補助プロセスの答えを待たずに失敗する。
+        let start = std::time::Instant::now();
+        assert!(entry.proportions(&helpers.still, class, || true).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn album_filters_directories_and_preserves_selected_file() {
+        let helpers = crate::helpers::Helpers::new();
+        let pdf = &helpers.pdf;
         let root = std::env::temp_dir().join(format!("nagame-album-{}", std::process::id()));
         fs::create_dir_all(root.join("folder.png")).unwrap();
         for name in ["10.png", "2.PNG", "20.JPE", "notes.txt"] {
             fs::write(root.join(name), []).unwrap();
         }
-        let album = Album::open(&root.join("10.png")).unwrap();
+        let album = Album::open(&root.join("10.png"), pdf).unwrap();
         assert_eq!(album.entries.len(), 3);
         assert_eq!(album.index, 1);
-        assert_eq!(Album::open(&root.join("20.JPE")).unwrap().index, 2);
+        assert_eq!(Album::open(&root.join("20.JPE"), pdf).unwrap().index, 2);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -543,6 +614,8 @@ mod folder_tests {
     use super::*;
     #[test]
     fn folder_navigation_distinguishes_tree_siblings_and_parent() {
+        let helpers = crate::helpers::Helpers::new();
+        let pdf = &helpers.pdf;
         let root = std::env::temp_dir().join(format!("nagame-folders-{}", std::process::id()));
         for name in ["01/child", "02-empty", "03"] {
             fs::create_dir_all(root.join(name)).unwrap();
@@ -550,17 +623,17 @@ mod folder_tests {
         for name in ["01/1.png", "01/2.png", "01/child/1.avif", "03/1.heic"] {
             fs::write(root.join(name), []).unwrap();
         }
-        let album = Album::open(&root.join("01")).unwrap();
-        let child = album.folder(1, false).unwrap();
+        let album = Album::open(&root.join("01"), pdf).unwrap();
+        let child = album.folder(1, false, pdf).unwrap();
         assert!(child.directory.ends_with("01/child"));
-        let sibling = album.folder(1, true).unwrap();
+        let sibling = album.folder(1, true, pdf).unwrap();
         assert!(sibling.directory.ends_with("02-empty"));
         assert!(sibling.entries.is_empty());
-        let next = child.folder(1, false).unwrap();
+        let next = child.folder(1, false, pdf).unwrap();
         assert!(next.directory.ends_with("03"));
-        let previous = next.folder(-1, false).unwrap();
+        let previous = next.folder(-1, false, pdf).unwrap();
         assert_eq!(previous.directory, child.directory);
-        let parent = child.parent().unwrap();
+        let parent = child.parent(pdf).unwrap();
         assert_eq!(parent.index, 1);
         fs::remove_dir_all(root).unwrap();
     }
@@ -571,12 +644,14 @@ mod sort_tests {
     use super::*;
     #[test]
     fn sorting_preserves_selection_and_supports_size_reverse_and_lexical_names() {
+        let helpers = crate::helpers::Helpers::new();
+        let pdf = &helpers.pdf;
         let root = std::env::temp_dir().join(format!("nagame-sort-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         for (name, size) in [("1.png", 3), ("2.png", 1), ("10.png", 2)] {
             fs::write(root.join(name), vec![0; size]).unwrap();
         }
-        let mut album = Album::open(&root.join("2.png")).unwrap();
+        let mut album = Album::open(&root.join("2.png"), pdf).unwrap();
         album.sort(&Settings {
             sort: SortOrder::Size,
             ..Settings::default()
@@ -615,10 +690,12 @@ mod document_tests {
 
     #[test]
     fn documents_open_as_page_lists_that_keep_document_order() {
+        let helpers = crate::helpers::Helpers::new();
+        let pdf = &helpers.pdf;
         let root = std::env::temp_dir().join(format!("nagame-document-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("book.pdf"), pages(3)).unwrap();
-        let mut album = Album::open(&root.join("book.pdf")).unwrap();
+        let mut album = Album::open(&root.join("book.pdf"), pdf).unwrap();
         assert!(album.document);
         assert_eq!(album.entries.len(), 3);
         assert_eq!(album.index, 0);
@@ -652,6 +729,8 @@ mod document_tests {
 
     #[test]
     fn folder_moves_treat_documents_as_containers_and_skip_unreadable_ones() {
+        let helpers = crate::helpers::Helpers::new();
+        let pdf = &helpers.pdf;
         let root = std::env::temp_dir().join(format!("nagame-shelf-{}", std::process::id()));
         fs::create_dir_all(root.join("shelf")).unwrap();
         fs::write(root.join("shelf/vol1.pdf"), pages(2)).unwrap();
@@ -659,32 +738,37 @@ mod document_tests {
         fs::write(root.join("shelf/vol3.pdf"), pages(1)).unwrap();
         fs::write(root.join("cover.png"), []).unwrap();
         // PDFだけのフォルダを選んだら先頭のPDFを開く。親フォルダへの移動では開かない。
-        let first = Album::open_selected(&root.join("shelf")).unwrap();
+        let first = Album::open_selected(&root.join("shelf"), pdf).unwrap();
         assert!(first.document && first.directory.ends_with("vol1.pdf"));
-        let parent = first.parent().unwrap();
+        let parent = first.parent(pdf).unwrap();
         assert!(!parent.document && parent.entries.is_empty());
         // 画像がある前後のフォルダを探す移動では、開けないPDFを飛ばす。
-        let next = first.folder(1, false).unwrap();
+        let next = first.folder(1, false, pdf).unwrap();
         assert!(next.directory.ends_with("vol3.pdf"));
-        let back = next.folder(-1, false).unwrap();
+        let back = next.folder(-1, false, pdf).unwrap();
         assert!(back.directory.ends_with("vol1.pdf"));
         assert_eq!(back.index, 1);
         // 同階層の隣接移動では、空の一覧として移って理由を示し、次の移動でその先へ進める。
-        let broken = first.folder(1, true).unwrap();
+        let broken = first.folder(1, true, pdf).unwrap();
         assert!(broken.directory.ends_with("vol2-broken.pdf") && broken.entries.is_empty());
-        assert_eq!(broken.failure, Some(tr!("pdf-corrupt")));
+        assert_eq!(
+            broken.failure,
+            Some(crate::failure::message(nagame_codec::Failure::Corrupt(
+                None
+            )))
+        );
         assert!(
             broken
-                .folder(1, true)
+                .folder(1, true, pdf)
                 .unwrap()
                 .directory
                 .ends_with("vol3.pdf")
         );
         // 画像のフォルダからは、子の入れ物としてPDFへ入る。
-        let images = Album::open(&root.join("cover.png")).unwrap();
+        let images = Album::open(&root.join("cover.png"), pdf).unwrap();
         assert!(
             images
-                .folder(1, false)
+                .folder(1, false, pdf)
                 .unwrap()
                 .directory
                 .ends_with("vol1.pdf")

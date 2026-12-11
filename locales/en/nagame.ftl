@@ -250,29 +250,24 @@ settings-path-invalid = Invalid settings path
 
 frame-missing = Image frame is missing
 
-image-size-invalid = Invalid image dimensions
-
 spread-data-missing = Page image data is missing
 
 image-data-missing = Image data is missing
 
 no-frames = The image has no frames
 
-image-limit = Decoded image exceeds the limit ({ $limit } MiB)
-
-heif-limit = HEIF image exceeds the decoded size limit
-
-rgba-plane-missing = RGBA plane is missing
-
-icns-no-image = The ICNS file has no image that can be shown
-
-icon-data-corrupt = The icon's image data is corrupt
-
-image-too-large = Image is too large
-
-jxl-incomplete = The JPEG XL data ends before the image is complete
-jxl-memory-limit = Decoding this JPEG XL needs more memory than the limit ({ $limit } MiB)
-jxl-data-corrupt = The JPEG XL data is corrupt
+# Loading failures (nagame_codec::Failure, src/failure.rs), shared by images and PDF files.
+file-unreadable = The file could not be read
+file-corrupt = The file is damaged or in a format that cannot be read
+file-corrupt-detail = The file is damaged or in a format that cannot be read ({ $error })
+nothing-to-show = There is nothing to show
+decode-crashed = Loading stopped unexpectedly (it may have exceeded the memory limit)
+decode-timeout = Loading did not finish in time
+decoded-size-limit = The decoded size exceeds the limit ({ $limit } MiB)
+save-size-limit = The GIF to save exceeds the size limit ({ $limit } MiB)
+too-large = Too large to display
+dimensions-invalid = Invalid dimensions
+loading-cancelled = Loading was cancelled
 
 save-extension = Choose an output extension: PNG/JPEG/GIF/BMP/WebP/TIFF/ICO
 
@@ -362,7 +357,6 @@ image-status = { $mode ->
        *[normal] { $page_range } / { $total }    { $width } × { $height }    { $percent }%    { $filename }
     }
 
-
 field-language = Language
 language-ja = 日本語
 language-en = English
@@ -372,13 +366,9 @@ window-state-x11-not-found = Nagame X11 window was not found
 window-state-directory-missing = Window state directory is missing
 
 pdf-library-missing = PDFium, which is needed to display PDF files, was not found
+helper-start-failed = The helper process could not be started
 pdf-encrypted = Password-protected PDF files cannot be opened
-pdf-corrupt = The file could not be read as a PDF
-pdf-empty = The PDF has no pages
 pdf-page-error = The PDF page could not be rendered
-pdf-crashed = The PDF renderer stopped unexpectedly
-pdf-timeout = The PDF page did not finish rendering in time
-pdf-io = The PDF file could not be read
 
 # Numbers on the information screen (page numbers, sizes) arrive as grouped strings, so they cannot select plurals.
 pdf-information = File: { $path }

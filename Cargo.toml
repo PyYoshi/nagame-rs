@@ -7,32 +7,29 @@ rust-version = "1.100"
 description = "A fast single-window image viewer built with Rust and GPUI"
 license = "GPL-3.0-or-later"
 
+[workspace]
+members = ["crates/helper", "crates/codec"]
+
 [features]
-ui-smoke = []
+ui-smoke = ["nagame-codec/synthetic", "nagame-codec/fault-injection"]
 
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
+# 画素の操作（回転・見開きの合成）と、保存・コピーの符号化（featuresは保存できる形式。どれも
+# 符号化に使う）。画像ファイルの復号は補助プロセス（nagame-codec）だけが行う。
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp", "tiff", "ico"] }
-libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
-# ICNSが含むJPEG 2000の画像を復号する（src/icon.rs）。純Rustで、システムライブラリは要らない。
-# imageクレートのデコーダーとして使う。版を固定する。src/icon.rsが、このデコーダーと同じ読み方で
-# ヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
-hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
-# JPEG XLを復号する（libjxl/jxl-rs）。純Rustで、システムライブラリは要らない。版を固定する。
-# src/heap.rsの上限が、このデコーダーの確保のしかた（画像のバッファーは8バイト境界で、失敗を
-# エラーとして返す）に合わせてある（更新するときの確認は docs/architecture.md を参照）。
-jxl = "=0.8.0"
 i18n-embed = { version = "0.16", default-features = false, features = ["fluent-system", "rust-embed", "desktop-requester"] }
 i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
-# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8193とは
-# Cの公開ヘッダーが同一。0.9.7はthread_safeなしではPDFiumを初期化しないため使わない
-# （docs/pdf-support.md）。
-pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
+# 補助プロセスの役割（静止画・アニメーション・PDF）と、本体が使うクライアント（crates/codec）。
+nagame-codec = { path = "crates/codec" }
+# 補助プロセスの基盤（crates/helper）。本体は、補助プロセスと同じglibcのアロケーター設定
+# （tune_allocator）、解放した空きを返すこと（release_free_memory）、並列度を決めるCPUの
+# アフィニティの数（affinity_count）に使う。
+nagame-helper = { path = "crates/helper" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # GPUI 0.3.0（gpui_platform_linux）と同じ0.13系を使う。0.14へ上げると別の版が二重に入る。
@@ -42,12 +39,8 @@ x11rb = { version = "0.13", default-features = false }
 wayland-client = "0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# src/memory.rsのメモリー逼迫の監視（PSIのpoll）と、glibcのアロケーター設定に使う。
+# src/memory.rsのメモリー逼迫の監視（PSIのpoll）に使う。
 libc = "0.2"
-# PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
-# GPUI 0.3.0のフォント処理（zed-font-kit）が同じ版をdlopenなしで使い、libfontconfigを
-# ビルド時にリンクする。featureを足さず、GPUIと同じ1つの版・同じリンクのしかたに揃える。
-yeslogic-fontconfig-sys = "6"
 
 [profile.dev]
 debug = 0
@@ -59,11 +52,11 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 
-[[bin]]
-name = "decode-bench"
-path = "src/bin/decode-bench.rs"
-test = false
-
 [dev-dependencies]
+# テストは合成PDF（pdf::synthetic）を使う。
+nagame-codec = { path = "crates/codec", features = ["synthetic"] }
+# テストバイナリーを補助プロセスとして起動し直すとlibtestのスレッドが残るので、テストの入口だけが
+# スレッドが1本であることの確認を緩める（sandbox::allow_threads）。
+nagame-helper = { path = "crates/helper", features = ["probe"] }
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"

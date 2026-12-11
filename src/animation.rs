@@ -2,22 +2,73 @@
 //! フレームを数枚ずつの `RenderImage`（チャンク）にまとめ、Viewerが再生位置のフレームを描画する。
 //! 全フレームが予算内なら保持して繰り返し再生し、超えたら再生済みのチャンクを捨てて
 //! ループごとにファイルから読み直す（逐次デコード）。切り替えに先頭からの読み直しは要らない。
+//!
+//! GIFの復号はアニメーションの補助プロセス（`nagame_codec::animation`）だけが行う。復号スレッドは
+//! 流れ制御（チャンク化・公開・先読みの抑制・全フレーム保持と逐次デコードの切り替え・ループ）を
+//! 受け持ち、補助プロセスへ「セッションの番号、ループ内の位置、最大の枚数」で引いて、受け取った
+//! フレーム（BGRA）に利用者の回転を反映する。クライアントの持ち主は `Viewer`（`helpers::Helpers`）。
+//! 補助プロセスのメモリー上限・転送バッファーを保持する上限の決定もここで受け持つ（静止画の同じ層は
+//! `still`）。
 
-use crate::decoder;
+use crate::{helpers::Helpers, memory::Budget};
 use gpui::RenderImage;
 use image::Frame;
+use nagame_codec::Class;
+pub use nagame_codec::animation::Client;
+use nagame_codec::{
+    Failure,
+    animation::{After, Canvas, PULL_BYTES, Pulled},
+};
 use std::{
     collections::VecDeque,
-    path::PathBuf,
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::{Duration, Instant},
 };
+
+/// クライアントを作る（補助プロセスは最初の要求で起動する。事前に起動しない）。メモリー上限も
+/// 転送バッファーの大きさも、逼迫していないときの予算（base）から決める（[`set_budget`]）。
+pub fn client(_current: &Budget, base: &Budget) -> Client {
+    Client::new(
+        crate::helpers::launch(nagame_codec::animation::ROLE),
+        base.still,
+        base.transfer,
+    )
+}
+
+/// 予算を求め直すたびに呼ぶ。静止画・PDFと違い、転送バッファーの大きさも逼迫していないときの予算
+/// から決める（逼迫や空き容量の変動で現在の予算が下がっても、転送バッファーを手放さず、補助
+/// プロセスも止めない。止めると、再生中のGIFを先頭から復号し直すことになる）。補助プロセスの
+/// メモリー上限は、静止画と同じく逼迫していないときの展開上限から「展開上限×4＋256 MiB」。設定で
+/// 予算を変えたとき（baseが変わる）は、静止画と同じく手放す・止めることがある。
+pub fn set_budget(client: &Client, _current: &Budget, base: &Budget) {
+    client.set_transfer_limit(base.transfer);
+    client.set_limit(base.still);
+}
+
+/// アニメーションの補助プロセスを使っている間の番人（再生の復号スレッドと保存の読み直しが持つ）。
+/// 最後の番人が外れると、アニメーションの補助プロセスと転送バッファーを手放す（`Client::release`）。
+/// 次のGIFを始めるときは、ワーカーが前の復号スレッドへ停止を求める前に番人を持ち、次の復号スレッドの
+/// 番人ができてから外す（`pipeline::open_animation`）ので、止めない。
+pub struct Using(Arc<Helpers>);
+impl Using {
+    pub fn new(helpers: Arc<Helpers>) -> Self {
+        helpers.animation.hold();
+        Self(helpers)
+    }
+}
+impl Drop for Using {
+    fn drop(&mut self) {
+        self.0.animation.release();
+    }
+}
 
 /// 1チャンクの最大フレーム数。Viewerがアトラスから手放す（`drop_image`）のはチャンク単位。
 /// GPUI 0.3.0はフレームごとに、最初に描くときに載せ、描かなくなったフレームを自分でも捨てる。
 const CHUNK_FRAMES: usize = 16;
-/// 1チャンクの最大容量。大きなフレームは少ない枚数でチャンクにする。
-const CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+/// 1チャンクの最大容量。大きなフレームは少ない枚数でチャンクにする。補助プロセスから1回に引く量の
+/// 上限と同じ（1回の引きでチャンク1つを満たす）。
+const CHUNK_BYTES: u64 = PULL_BYTES;
 /// 逐次デコードで、時間・容量の目標に関係なく先に用意するフレーム数。
 const MIN_AHEAD_FRAMES: usize = 2;
 /// 逐次デコードで先に用意する再生時間（先読み時間）の下限・初期値・上限。
@@ -116,10 +167,8 @@ struct State {
     target: Duration,
     /// メモリー逼迫中。先読みを最小にし、全フレーム保持の試みもやめる。
     low_memory: bool,
-    /// 停止の要求（Streamの最後の参照が外れた）。
+    /// 停止の要求（Streamの最後の参照が外れた、または次のアニメーションを始めた）。
     stop: bool,
-    /// デコードスレッドが終了した。
-    exited: bool,
 }
 struct Shared {
     state: Mutex<State>,
@@ -138,8 +187,10 @@ impl Drop for Stream {
 }
 impl Stream {
     /// streamingがfalseなら、全フレームが `limits.resident` に収まる限り保持を試み、
-    /// 収まったときに `stored` を呼ぶ（キャッシュへの登録）。
+    /// 収まったときに `stored` を呼ぶ（キャッシュへの登録）。フレームはhelpersのアニメーションの
+    /// 補助プロセスから引く。
     pub fn start(
+        helpers: Arc<Helpers>,
         path: PathBuf,
         turns: u8,
         limits: Limits,
@@ -159,34 +210,25 @@ impl Stream {
                 target: TARGET_START,
                 low_memory: false,
                 stop: false,
-                exited: false,
             }),
             wake: Condvar::new(),
         });
         let worker = shared.clone();
+        // 番人は呼び出し元のスレッドで作る（呼び出し元が持つ番人を外す前に数に入る）。
+        let using = Using::new(helpers.clone());
         std::thread::Builder::new()
             .name("nagame-animation".into())
             .spawn(move || {
-                /// デコード中にパニックしても、終了を記録する。
-                struct Exit(Arc<Shared>);
-                impl Drop for Exit {
-                    fn drop(&mut self) {
-                        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        state.exited = true;
-                        drop(state);
-                        self.0.wake.notify_all();
-                    }
-                }
-                let _exit = Exit(worker.clone());
-                Decoder::new(worker, limits, resume, streaming).run(&path, turns, stored)
+                let _using = using;
+                Decoder::new(worker, limits, resume, streaming).run(&helpers, &path, turns, stored)
             })
             .expect("spawn animation decoder");
         Arc::new(Self { shared })
     }
 
-    /// 停止の完了を待つための参照。デコードスレッドを生かし続けない。
-    pub fn watch(&self) -> Watch {
-        Watch(Arc::downgrade(&self.shared))
+    /// 停止を求めるための参照。デコードスレッドとフレームを生かし続けない。
+    pub fn stopper(&self) -> Stopper {
+        Stopper(Arc::downgrade(&self.shared))
     }
 
     /// 先頭チャンクかエラーを待つ。cancelledがtrueになったらNone。
@@ -211,37 +253,39 @@ impl Stream {
         }
     }
 
+    /// 停止を求められ、復号スレッドが終わった（テスト用。スレッドはSharedの参照を1つ持つ）。
+    #[cfg(test)]
+    pub fn stopped_for_tests(&self) -> bool {
+        self.shared.state.lock().unwrap().stop && Arc::strong_count(&self.shared) == 1
+    }
+
     fn set_low_memory(&self, low: bool) {
         self.shared.state.lock().unwrap().low_memory = low;
         self.shared.wake.notify_all();
     }
 }
 
-/// 停止を求められたデコードスレッドの終了を待つ。デコードは1フレームの途中では止まらない
-/// ため、待たずに次を始めると、素早い画像送りで大きなフレームのデコードが重なる。
-/// 弱い参照なので、デコード済みのフレーム（Clipや未取得のチャンク）を生かし続けない。
-pub struct Watch(Weak<Shared>);
-impl Watch {
-    /// 停止を求められていて、まだ終了していなければ待つ。終了した（または停止を求められて
-    /// いない）ならtrue。cancelledがtrueになって待つのをやめたらfalse。
-    pub fn wait_stopped(&self, cancelled: impl Fn() -> bool) -> bool {
-        let Some(shared) = self.0.upgrade() else {
-            return true;
-        };
-        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if !state.stop || state.exited {
-                return true;
-            }
-            if cancelled() {
-                return false;
-            }
-            state = shared
-                .wake
-                .wait_timeout(state, Duration::from_millis(10))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+/// 次のアニメーションを始めるときに、前のアニメーションの復号スレッドへ停止を求める（待たない）。
+/// 止められた復号スレッドは、待っている引きを中止して終わる。補助プロセスの中で処理中の引きは、
+/// レーンが次の仕事と直列にする（終わるのを待つか、待つ人がいなくなって長引けば補助プロセスごと
+/// 止める）。弱い参照なので、デコード済みのフレーム（Clipや未取得のチャンク）を生かし続けない。
+pub struct Stopper(Weak<Shared>);
+impl Stopper {
+    pub fn stop(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.state.lock().unwrap().stop = true;
+            shared.wake.notify_all();
         }
+    }
+
+    /// 復号スレッドかStreamが残っている。
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// 同じアニメーションの復号スレッドを指す。
+    pub fn same(&self, other: &Stopper) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -296,38 +340,62 @@ impl Decoder {
         self.shared.wake.notify_all();
     }
 
-    /// ファイルを先頭から読み、逐次デコードならループごとに読み直す。
-    /// 全フレームを保持できたら1周で終える。
-    fn run(mut self, path: &std::path::Path, turns: u8, stored: impl FnOnce(Arc<Clip>)) {
-        let mut skip = self.resume.frame;
+    /// アニメーションの補助プロセスでキャンバスを調べ、先頭（再開位置）から引いて、逐次デコードなら
+    /// ループごとに先頭から引き直す。全フレームを保持できたら1周で終える。
+    fn run(mut self, helpers: &Helpers, path: &Path, turns: u8, stored: impl FnOnce(Arc<Clip>)) {
+        let client = &helpers.animation;
+        let shared = self.shared.clone();
+        let cancelled = move || shared.state.lock().unwrap().stop;
+        let limit = self.limits.frame;
+        let canvas = match self.request(|| client.probe(path, limit, Class::Current, &cancelled)) {
+            Ok(canvas) => canvas,
+            Err(None) => return,
+            Err(Some(failure)) => return self.fail(crate::failure::message(failure)),
+        };
+        let session = client.session();
+        let mut position = self.resume.frame as u64;
         let mut first_lap = true;
         loop {
-            let frames = match decoder::gif_frames(path, turns, self.limits.frame) {
-                Ok(frames) => frames,
-                Err(error) => return self.fail(error),
-            };
-            let mut count = 0usize;
-            for frame in frames {
-                if self.stopped() {
-                    return;
-                }
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    // 途中で壊れていたら、ブラウザと同じく読めたところでループを終える。
-                    Err(error) if count > 0 => {
-                        self.shared.state.lock().unwrap().error = Some(error);
-                        break;
-                    }
-                    Err(error) => return self.fail(error),
+            // このループで読んだフレームの数（再開位置までの分を含む）。
+            let mut count = position as usize;
+            let broken = loop {
+                let n = self.pull_count(canvas, count);
+                let pulled = self.request(|| {
+                    client.pull(
+                        path,
+                        session,
+                        position,
+                        n,
+                        canvas,
+                        limit,
+                        Class::Current,
+                        &cancelled,
+                    )
+                });
+                let Pulled { frames, after, .. } = match pulled {
+                    Ok(pulled) => pulled,
+                    Err(None) => return,
+                    Err(Some(failure)) => return self.fail(crate::failure::message(failure)),
                 };
-                count += 1;
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
+                position += frames.len() as u64;
+                for frame in frames {
+                    count += 1;
+                    if !self.push(rotated(frame, canvas, turns)) {
+                        return;
+                    }
                 }
-                if !self.push(frame) {
-                    return;
+                match after {
+                    After::More => {}
+                    After::End => break None,
+                    // 途中で壊れていたら、ブラウザと同じく読めたところでループを終える。
+                    After::Failed(failure) if count > 0 => break Some(failure),
+                    After::Failed(failure) => {
+                        return self.fail(crate::failure::message(failure));
+                    }
                 }
+            };
+            if let Some(failure) = broken {
+                self.shared.state.lock().unwrap().error = Some(crate::failure::message(failure));
             }
             self.publish();
             if count == 0 {
@@ -355,7 +423,53 @@ impl Decoder {
                 return;
             }
             first_lap = false;
+            position = 0;
         }
+    }
+
+    /// 補助プロセスへの要求callを行う。停止を求められたらErr(None)。前のアニメーションの引きと
+    /// 入れ替わって中止になった（自分は止められていない）なら頼み直す。補助プロセスが異常終了したら、
+    /// 同じ要求（位置）でもう一度だけ頼む（起動し直した補助プロセスは、先頭から開いて読み飛ばす）。
+    /// 2回目の異常終了と、ほかの失敗はErr(Some)。
+    fn request<T>(
+        &self,
+        mut call: impl FnMut() -> Result<T, Failure>,
+    ) -> Result<T, Option<Failure>> {
+        let mut crashed = false;
+        loop {
+            match call() {
+                Ok(value) => return Ok(value),
+                Err(_) if self.stopped() => return Err(None),
+                Err(Failure::Cancelled) => {}
+                Err(Failure::Crashed) if !crashed => crashed = true,
+                Err(failure) => return Err(Some(failure)),
+            }
+        }
+    }
+
+    /// 次に引く枚数。次のチャンクを満たす枚数（1回の引きは [`CHUNK_BYTES`] まで）で、先読みが
+    /// 足りないときは1枚。先読みの上限（ahead）の残りと、1ループのフレーム数が分かっていればその
+    /// 残りも超えない（どれも1枚以上）。countはこのループで読んだフレームの数。
+    fn pull_count(&mut self, canvas: Canvas, count: usize) -> u32 {
+        let bytes = canvas.bytes().max(1);
+        let per_chunk = ((CHUNK_BYTES / bytes) as usize).clamp(1, CHUNK_FRAMES);
+        let mut n = self
+            .chunk_limit
+            .min(per_chunk)
+            .saturating_sub(self.pending.len())
+            .max(1);
+        if self.running_low() {
+            n = 1;
+        }
+        let held = self.pending_bytes + self.unplayed.iter().map(|(.., b)| b).sum::<u64>();
+        let room = (self.limits.ahead.saturating_sub(held) / bytes) as usize;
+        if self.streaming || self.kept_bytes + self.pending_bytes + bytes > self.limits.ahead {
+            n = n.min(room.max(1));
+        }
+        if let Some(frames) = self.shared.state.lock().unwrap().frames {
+            n = n.min(frames.saturating_sub(count).max(1));
+        }
+        n as u32
     }
 
     /// フレームを保留し、必要ならチャンクを公開して先読みの上限まで待つ。
@@ -483,6 +597,21 @@ impl Decoder {
     }
 }
 
+/// 補助プロセスから受け取ったフレーム（BGRA）に、利用者の回転（時計回りにturns×90°）を反映する。
+/// 遅延は元の値（ミリ秒）を保つ。
+fn rotated(frame: nagame_codec::animation::Frame, canvas: Canvas, turns: u8) -> Frame {
+    let delay = image::Delay::from_numer_denom_ms(frame.delay, 1);
+    let pixels = image::RgbaImage::from_raw(canvas.width, canvas.height, frame.pixels)
+        .expect("the client returns frames of the probed canvas");
+    let pixels = match turns % 4 {
+        1 => image::imageops::rotate90(&pixels),
+        2 => image::imageops::rotate180(&pixels),
+        3 => image::imageops::rotate270(&pixels),
+        _ => pixels,
+    };
+    Frame::from_parts(pixels, 0, 0, delay)
+}
+
 /// Viewerが所有する再生状態。tickで時刻を進め、描画は `current` のフレームを使う。
 pub struct Player {
     stream: Option<Arc<Stream>>,
@@ -505,6 +634,9 @@ pub struct Player {
     path: PathBuf,
     turns: u8,
     chunks_changed: bool,
+    /// 全フレーム保持の試みの途中でデコードスレッドが失敗した（補助プロセスが落ち続けた等）。
+    /// Streamを手放す前に受け取っておき、`take_error` で返す。
+    failed: Option<String>,
 }
 impl Player {
     /// 全フレームを保持したClipを先頭から再生する。
@@ -541,6 +673,7 @@ impl Player {
             path,
             turns,
             chunks_changed: true,
+            failed: None,
         }
     }
     fn start(&mut self, now: Instant) {
@@ -561,6 +694,9 @@ impl Player {
         self.frames = state.frames.or(self.frames);
         let clip = state.clip.clone();
         let finished = state.finished;
+        if finished && !state.streaming && state.clip.is_none() && state.frames != Some(1) {
+            self.failed = state.error.take().or(self.failed.take());
+        }
         drop(state);
         if let Some(clip) = clip {
             self.clip = Some(clip);
@@ -664,6 +800,10 @@ impl Player {
     pub fn take_chunks_changed(&mut self) -> bool {
         std::mem::take(&mut self.chunks_changed)
     }
+    /// 動いている復号スレッドへ停止を求めるための参照（なければNone）。
+    pub fn stopper(&self) -> Option<Stopper> {
+        self.stream.as_ref().map(|stream| stream.stopper())
+    }
     /// 全フレームを保持していればそのアニメーション。表示補間と保存に使う。
     pub fn clip(&self) -> Option<&Arc<Clip>> {
         self.clip.as_ref().filter(|_| !self.streaming)
@@ -692,7 +832,12 @@ impl Player {
 
     /// メモリー逼迫時に使用量を下げる。デコード中は先読みを最小にし、全フレームを保持して
     /// いる場合は現在のチャンクだけ残して逐次デコードへ移る（ahead以下の小さなものは除く）。
-    pub fn reduce(&mut self, limits: Limits, retired: &mut Vec<Arc<RenderImage>>) {
+    pub fn reduce(
+        &mut self,
+        helpers: &Arc<Helpers>,
+        limits: Limits,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) {
         self.low_memory = true;
         if let Some(stream) = &self.stream {
             stream.set_low_memory(true);
@@ -719,6 +864,7 @@ impl Player {
         self.streaming = true;
         let next = current.seq + current.frames() as u64;
         let stream = Stream::start(
+            helpers.clone(),
             self.path.clone(),
             self.turns,
             limits,
@@ -738,6 +884,9 @@ impl Player {
     /// デコードスレッドが致命的なエラーで止まった場合のエラー（ファイルの削除など）。
     /// 1周目の途中の破損はそこでループを終えるだけなので含めない。
     pub fn take_error(&mut self) -> Option<String> {
+        if let Some(error) = self.failed.take() {
+            return Some(error);
+        }
         let stream = self.stream.as_ref()?;
         let mut state = stream.shared.state.lock().unwrap();
         if state.finished && state.clip.is_none() && state.frames != Some(1) {
@@ -784,9 +933,14 @@ mod tests {
         path
     }
 
+    /// テストごとに自分のクライアント（テストバイナリーを補助プロセスとして起動する）。
+    fn helpers() -> Arc<Helpers> {
+        Arc::new(Helpers::new())
+    }
+
     fn limits(resident: u64, ahead: u64) -> Limits {
         Limits {
-            frame: decoder::DEFAULT_LIMIT,
+            frame: crate::memory::STILL_MAX,
             resident,
             ahead,
         }
@@ -831,6 +985,7 @@ mod tests {
         let path = gif("resident", 10, 4, 50);
         let (sender, stored) = std::sync::mpsc::channel();
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(u64::MAX, u64::MAX),
@@ -869,6 +1024,7 @@ mod tests {
         let frame = 8 * 8 * 4;
         // 全フレーム保持の上限は3フレーム分、先読みの上限は4フレーム分。
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(frame * 3, frame * 4),
@@ -907,6 +1063,7 @@ mod tests {
         let frame = 8 * 8 * 4;
         // 先読みの上限は3フレーム分。全フレーム保持の上限には20フレームすべてが収まる。
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(frame * 20, frame * 3),
@@ -940,6 +1097,7 @@ mod tests {
         let path = gif("abandon", 20, 8, 20);
         let frame = 8 * 8 * 4;
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(u64::MAX, frame * 3),
@@ -950,7 +1108,7 @@ mod tests {
         stream.first(|| false).unwrap().unwrap();
         let mut player = Player::from_stream(stream, path.clone(), 0, Instant::now());
         let mut retired = Vec::new();
-        player.reduce(limits(u64::MAX, frame * 3), &mut retired);
+        player.reduce(&helpers(), limits(u64::MAX, frame * 3), &mut retired);
         for _ in 0..25 {
             advance(&mut player, &mut retired).unwrap();
         }
@@ -965,6 +1123,7 @@ mod tests {
         let path = gif("reduce", 12, 4, 30);
         let (sender, stored) = std::sync::mpsc::channel();
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(u64::MAX, u64::MAX),
@@ -981,7 +1140,7 @@ mod tests {
             advance(&mut player, &mut retired).unwrap();
         }
         assert_eq!(red(&player), 80);
-        player.reduce(limits(u64::MAX, 4 * 4 * 4 * 3), &mut retired);
+        player.reduce(&helpers(), limits(u64::MAX, 4 * 4 * 4 * 3), &mut retired);
         assert!(player.streaming());
         assert_eq!(player.chunks().count(), 1);
         assert!(!retired.is_empty());
@@ -999,6 +1158,7 @@ mod tests {
     fn a_single_frame_over_the_resident_limit_is_decoded_once() {
         let path = gif("single", 1, 8, 50);
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(1, u64::MAX),
@@ -1007,7 +1167,7 @@ mod tests {
             |_| panic!("not resident"),
         );
         stream.first(|| false).unwrap().unwrap();
-        let watch = stream.watch();
+        let stopper = stream.stopper();
         let mut player = Player::from_stream(stream, path.clone(), 0, Instant::now());
         let mut retired = Vec::new();
         for _ in 0..20 {
@@ -1018,15 +1178,55 @@ mod tests {
         assert_eq!(player.chunks().count(), 1, "the frame is not decoded again");
         assert!(player.take_error().is_none());
         drop(player);
-        assert!(watch.wait_stopped(|| false));
+        wait_until(|| !stopper.alive());
         std::fs::remove_file(path).unwrap();
     }
 
+    /// 全フレーム保持の試みの途中で、復号スレッドが失敗した（ここではファイルが消えた）。Playerは
+    /// Streamを手放しても、そのエラーを返す。
     #[test]
-    fn a_watch_does_not_keep_decoded_frames_alive() {
-        let path = gif("watch", 6, 8, 20);
+    fn a_failure_during_a_resident_attempt_is_reported() {
+        let path = gif("vanish", 20, 8, 20);
+        let frame = 8 * 8 * 4;
+        let stream = Stream::start(
+            helpers(),
+            path.clone(),
+            0,
+            limits(u64::MAX, frame * 3),
+            Resume::default(),
+            false,
+            |_| panic!("not stored"),
+        );
+        stream.first(|| false).unwrap().unwrap();
+        let mut player = Player::from_stream(stream, path.clone(), 0, Instant::now());
+        std::fs::remove_file(&path).unwrap();
+        let mut retired = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut error = None;
+        while error.is_none() && Instant::now() < deadline {
+            player.tick(Instant::now() + Duration::from_secs(10), &mut retired);
+            error = player.take_error();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(error.is_some());
+        assert!(player.clip().is_none() && !player.decoding());
+    }
+
+    /// conditionが成り立つまで待つ（10秒まで）。
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(condition());
+    }
+
+    #[test]
+    fn a_stopper_does_not_keep_decoded_frames_alive() {
+        let path = gif("stopper", 6, 8, 20);
         let (sender, stored) = std::sync::mpsc::channel();
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(u64::MAX, u64::MAX),
@@ -1034,18 +1234,358 @@ mod tests {
             false,
             move |clip| sender.send(clip).unwrap(),
         );
-        let watch = stream.watch();
+        let stopper = stream.stopper();
         let clip = Arc::downgrade(&stored.recv_timeout(Duration::from_secs(10)).unwrap());
         let first = Arc::downgrade(&stream.first(|| false).unwrap().unwrap().image);
         drop(stream);
-        assert!(watch.wait_stopped(|| false));
-        // 終了の記録の直後に、終了を記録するガードも自分の参照を手放す。
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (clip.upgrade().is_some() || first.upgrade().is_some()) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_until(|| !stopper.alive());
+        stopper.stop();
         assert!(clip.upgrade().is_none(), "the clip was released");
         assert!(first.upgrade().is_none(), "queued chunks were released");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 止められていない2つのStream（逼迫で `Player::reduce` が始めた逐次デコードと、次のGIFの
+    /// Stream）が重なっても、どちらも「現在」の枠で入れ替わりながら進む（中止になった方は頼み直す）。
+    /// 次のGIFの先頭フレームと全フレームが届き、前のGIFの再生も順に進み続ける。どの順に重なっても
+    /// 結果は同じなので時間には頼らない。重なり方は実行ごとに違うので、同じ場面を繰り返す。
+    #[test]
+    fn two_unstopped_streams_both_make_progress() {
+        let previous = gif("overlap-previous", 12, 4, 30);
+        let next = gif("overlap-next", 12, 8, 20);
+        let helpers = helpers();
+        let (sender, stored) = std::sync::mpsc::channel();
+        let stream = Stream::start(
+            helpers.clone(),
+            previous.clone(),
+            0,
+            limits(u64::MAX, u64::MAX),
+            Resume::default(),
+            false,
+            move |clip| sender.send(clip).unwrap(),
+        );
+        stream.first(|| false).unwrap().unwrap();
+        let clip = stored.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(stream);
+        for round in 0..8 {
+            let mut player = Player::from_clip(clip.clone(), previous.clone(), 0, Instant::now());
+            let mut retired = Vec::new();
+            player.reduce(&helpers, limits(u64::MAX, 4 * 4 * 4 * 3), &mut retired);
+            assert!(player.decoding(), "reducing started a stream");
+            let (sender, stored) = std::sync::mpsc::channel();
+            let second = Stream::start(
+                helpers.clone(),
+                next.clone(),
+                0,
+                limits(u64::MAX, u64::MAX),
+                Resume::default(),
+                false,
+                move |clip| sender.send(clip).unwrap(),
+            );
+            // 前のGIFの再生を進め続けながら（前のStreamに引きを続けさせる）、次のGIFを待つ。
+            let mut reds = vec![red(&player)];
+            for _ in 0..24 {
+                advance(&mut player, &mut retired)
+                    .unwrap_or_else(|| panic!("round {round}: the reduced stream stalled"));
+                reds.push(red(&player));
+            }
+            let expected: Vec<u8> = (0..reds.len()).map(|i| ((i % 12) * 20) as u8).collect();
+            assert_eq!(reds, expected, "round {round}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let first = second
+                .first(|| Instant::now() > deadline)
+                .map(|first| first.map(|_| ()));
+            assert_eq!(first, Some(Ok(())), "round {round}");
+            let next_clip = stored.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(next_clip.frames, 12, "round {round}");
+            assert!(player.take_error().is_none(), "round {round}");
+        }
+        std::fs::remove_file(previous).unwrap();
+        std::fs::remove_file(next).unwrap();
+    }
+
+    /// 次のアニメーションを始めるときの停止の求め。止められた復号スレッドは、Streamが残っていても
+    /// 終わり、その後に始めたアニメーションは最後まで読める（前の引きと入れ替わっても頼み直す）。
+    #[test]
+    fn stopping_the_previous_stream_ends_its_decoder_and_the_next_one_plays() {
+        let previous = gif("previous", 40, 64, 20);
+        let next = gif("next", 12, 8, 20);
+        let helpers = helpers();
+        let frame = 64 * 64 * 4;
+        let first = Stream::start(
+            helpers.clone(),
+            previous.clone(),
+            0,
+            limits(frame, frame * 2),
+            Resume::default(),
+            false,
+            |_| panic!("streams"),
+        );
+        first.first(|| false).unwrap().unwrap();
+        // 再生を進め続けて、前のアニメーションに引きを続けさせる。
+        let mut player = Player::from_stream(first.clone(), previous.clone(), 0, Instant::now());
+        let (sender, stored) = std::sync::mpsc::channel();
+        first.stopper().stop();
+        let second = Stream::start(
+            helpers.clone(),
+            next.clone(),
+            0,
+            limits(u64::MAX, u64::MAX),
+            Resume::default(),
+            false,
+            move |clip| sender.send(clip).unwrap(),
+        );
+        let mut retired = Vec::new();
+        for _ in 0..20 {
+            player.tick(Instant::now() + Duration::from_secs(10), &mut retired);
+        }
+        let clip = stored.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(clip.frames, 12);
+        second.first(|| false).unwrap().unwrap();
+        // 前の復号スレッドは終わった（Streamはまだ残っている）。
+        drop(player);
+        wait_until(|| Arc::strong_count(&first.shared) == 1);
+        std::fs::remove_file(previous).unwrap();
+        std::fs::remove_file(next).unwrap();
+    }
+
+    /// 逼迫（現在の予算だけが下がる）で予算を反映しても、アニメーションの補助プロセスは転送
+    /// バッファーを手放さず止まらないので、持っているデコーダーで続きを引ける。見分け方: ファイルの
+    /// 同一性（dev・ino・大きさ・更新時刻）を変えずに先頭（シグネチャー）を壊す。続きのデコーダーは
+    /// 先頭を読み直さないので読めるが、補助プロセスが止まって開き直すと壊れている。
+    #[test]
+    fn pressure_keeps_the_animation_helper_and_its_decoder() {
+        use crate::memory::MIB;
+        use std::os::unix::fs::FileExt;
+        let path = gif("pressure", 6, 8, 20);
+        let helpers = helpers();
+        let base = Budget::from_total(2048 * MIB);
+        let pressed = Budget::from_total(512 * MIB);
+        assert!(pressed.transfer < base.transfer);
+        helpers.set_budget(&base, &base);
+        let client = &helpers.animation;
+        let canvas = client
+            .probe(&path, base.still, Class::Open, || false)
+            .unwrap();
+        let pull = |session, position, count| {
+            client.pull(
+                &path,
+                session,
+                position,
+                count,
+                canvas,
+                base.still,
+                Class::Open,
+                || false,
+            )
+        };
+        let reds = |pulled: &Pulled| -> Vec<u8> {
+            pulled.frames.iter().map(|frame| frame.pixels[2]).collect()
+        };
+        let session = client.session();
+        assert_eq!(reds(&pull(session, 0, 2).unwrap()), [0, 20]);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"XXXXXX", 0).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        // 開き直せば壊れている（見分けられることの確認）。
+        assert!(pull(client.session(), 2, 1).is_err());
+        helpers.set_budget(&pressed, &base);
+        let next = pull(session, 2, 2).expect("the helper kept its decoder under pressure");
+        assert_eq!(reds(&next), [40, 60]);
+        // 転送バッファーの上限を下げれば、手放して補助プロセスも止める（この見分け方で分かる）。
+        client.set_transfer_limit(pressed.transfer);
+        assert!(pull(session, 4, 1).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// アニメーションの補助プロセスは、使っているもの（番人）がある間だけ生かす。番人が入れ替わる間
+    /// （次のGIFの番人が先にできる）は止めず、最後の番人が外れたら手放す。見分け方は逼迫のテストと
+    /// 同じ（同一性を変えずに先頭を壊したファイルを、持っているデコーダーで続きから読めるか）。
+    #[test]
+    fn the_animation_helper_lives_only_while_something_uses_it() {
+        use std::os::unix::fs::FileExt;
+        let path = gif("users", 6, 8, 20);
+        let helpers = helpers();
+        let client = &helpers.animation;
+        let limit = crate::memory::STILL_MAX;
+        let canvas = client.probe(&path, limit, Class::Open, || false).unwrap();
+        let pull = |session, position| {
+            client.pull(
+                &path,
+                session,
+                position,
+                1,
+                canvas,
+                limit,
+                Class::Open,
+                || false,
+            )
+        };
+        let first = Using::new(helpers.clone());
+        let session = client.session();
+        assert_eq!(pull(session, 0).unwrap().frames.len(), 1);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"XXXXXX", 0).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        // 次の番人ができてから前の番人が外れても、補助プロセスはそのまま（続きから読める）。
+        let second = Using::new(helpers.clone());
+        drop(first);
+        assert_eq!(pull(session, 1).unwrap().frames[0].pixels[2], 20);
+        // 最後の番人が外れたら手放す（起動し直した補助プロセスは開き直すので、壊れている）。
+        drop(second);
+        wait_until(|| client.helper_rss() == 0);
+        assert_eq!(client.transfer_bytes(), 0);
+        assert!(pull(session, 2).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 再生の復号スレッドが番人を持つ。逐次デコードの間は補助プロセスが居て、別の画像へ移って
+    /// （Playerを手放して）復号スレッドが終われば居なくなる。全フレームを保持し終えたときも同じ。
+    #[test]
+    fn decoding_threads_keep_the_helper_until_they_end() {
+        let path = gif("held", 12, 8, 20);
+        let helpers = helpers();
+        let frame = 8 * 8 * 4;
+        let stream = Stream::start(
+            helpers.clone(),
+            path.clone(),
+            0,
+            limits(frame * 3, frame * 4),
+            Resume::default(),
+            false,
+            |_| panic!("streams"),
+        );
+        stream.first(|| false).unwrap().unwrap();
+        let player = Player::from_stream(stream, path.clone(), 0, Instant::now());
+        wait_until(|| helpers.animation.helper_rss() > 0);
+        assert!(player.decoding());
+        drop(player);
+        wait_until(|| helpers.animation.helper_rss() == 0);
+        let (sender, stored) = std::sync::mpsc::channel();
+        let stream = Stream::start(
+            helpers.clone(),
+            path.clone(),
+            0,
+            limits(u64::MAX, u64::MAX),
+            Resume::default(),
+            false,
+            move |clip| sender.send(clip).unwrap(),
+        );
+        stored.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Clipを持つStreamが残っていても、復号スレッドが終われば手放す。
+        wait_until(|| helpers.animation.helper_rss() == 0);
+        drop(stream);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 前のGIFの復号スレッドが終わって補助プロセスを手放すのと、次のGIFを始めるのが重なっても、
+    /// 次のGIFは（必要なら起動し直した補助プロセスで）最後まで正しく読める。
+    #[test]
+    fn releasing_the_helper_as_the_next_gif_starts_is_harmless() {
+        let path = gif("handover", 6, 4, 20);
+        let helpers = helpers();
+        for round in 0..10 {
+            let (sender, stored) = std::sync::mpsc::channel();
+            let stream = Stream::start(
+                helpers.clone(),
+                path.clone(),
+                0,
+                limits(u64::MAX, u64::MAX),
+                Resume::default(),
+                false,
+                move |clip| sender.send(clip).unwrap(),
+            );
+            let clip = stored.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(clip.frames, 6, "round {round}");
+            let first = clip.chunks[0].image.as_bytes(0).unwrap()[2];
+            assert_eq!(first, 0, "round {round}");
+            drop(stream);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// 最後のフレームの途中で切れたGIF（読めるのはframes−1枚）。
+    fn truncated_gif(name: &str, frames: usize, size: u32) -> PathBuf {
+        let path = gif(name, frames, size, 20);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 12]).unwrap();
+        path
+    }
+
+    /// 途中で切れたGIFは、全フレーム保持でも逐次デコード（次のテスト）でも、読めたところでループを
+    /// 終えて繰り返す（エラーにしない）。壊れ目が引きの区切りのどこに当たっても同じ（全フレーム保持の
+    /// 引きは1・2・4…枚、逐次デコードは先読み不足の1枚ずつと、2周目以降の1ループの枚数で区切る）。
+    #[test]
+    fn truncated_gifs_loop_over_the_frames_that_were_read() {
+        let helpers = helpers();
+        for frames in [2, 3, 4, 5, 8] {
+            let path = truncated_gif(&format!("truncated-resident-{frames}"), frames, 4);
+            let readable = frames - 1;
+            let (sender, stored) = std::sync::mpsc::channel();
+            let stream = Stream::start(
+                helpers.clone(),
+                path.clone(),
+                0,
+                limits(u64::MAX, u64::MAX),
+                Resume::default(),
+                false,
+                move |clip| sender.send(clip).unwrap(),
+            );
+            stream.first(|| false).unwrap().unwrap();
+            let clip = stored
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{frames} frames: no clip"));
+            assert_eq!(clip.frames, readable, "{frames} frames");
+            let mut player = Player::from_stream(stream, path.clone(), 0, Instant::now());
+            let mut retired = Vec::new();
+            let mut reds = vec![red(&player)];
+            if readable > 1 {
+                for _ in 0..readable * 3 {
+                    advance(&mut player, &mut retired).unwrap();
+                    reds.push(red(&player));
+                }
+            }
+            let expected: Vec<u8> = (0..reds.len())
+                .map(|i| ((i % readable) * 20) as u8)
+                .collect();
+            assert_eq!(reds, expected, "{frames} frames");
+            assert!(player.take_error().is_none(), "{frames} frames");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_gifs_stream_over_the_frames_that_were_read() {
+        let path = truncated_gif("truncated-streaming", 12, 8);
+        let frame = 8 * 8 * 4;
+        // 全フレーム保持の上限は3フレーム分、先読みの上限は4フレーム分。
+        let stream = Stream::start(
+            helpers(),
+            path.clone(),
+            0,
+            limits(frame * 3, frame * 4),
+            Resume::default(),
+            false,
+            |_| panic!("an over-budget animation must not be stored"),
+        );
+        stream.first(|| false).unwrap().unwrap();
+        let mut player = Player::from_stream(stream, path.clone(), 0, Instant::now());
+        let mut retired = Vec::new();
+        let mut reds = vec![red(&player)];
+        for step in 0..11 * 3 {
+            advance(&mut player, &mut retired)
+                .unwrap_or_else(|| panic!("stalled at {step}: {:?}", player.take_error()));
+            reds.push(red(&player));
+            assert!(player.take_error().is_none(), "step {step}");
+        }
+        assert!(player.streaming());
+        assert_eq!(player.frames(), Some(11));
+        let expected: Vec<u8> = (0..reds.len()).map(|i| ((i % 11) * 20) as u8).collect();
+        assert_eq!(reds, expected);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1057,6 +1597,7 @@ mod tests {
         ));
         std::fs::write(&path, b"GIF89a broken").unwrap();
         let stream = Stream::start(
+            helpers(),
             path.clone(),
             0,
             limits(u64::MAX, u64::MAX),

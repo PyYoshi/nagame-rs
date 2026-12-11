@@ -3355,20 +3355,43 @@ dependencies = [
  "fluent-syntax",
  "gpui",
  "gpui_platform",
- "hayro-jpeg2000",
  "i18n-embed",
  "i18n-embed-fl",
  "image",
- "jxl",
  "libc",
- "libheif-rs",
- "pdfium-render",
+ "nagame-codec",
+ "nagame-helper",
  "rust-embed",
  "serde",
  "serde_json",
  "wayland-client",
  "x11rb",
+]
+
+[[package]]
+name = "nagame-codec"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "hayro-jpeg2000",
+ "image",
+ "jxl",
+ "libc",
+ "libheif-rs",
+ "nagame-helper",
+ "pdfium-render",
+ "serde",
+ "serde_json",
  "yeslogic-fontconfig-sys",
+]
+
+[[package]]
+name = "nagame-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -2,8 +2,9 @@
 """JPEG XLの回帰テストに使う合成画像（tests/fixtures/jxl/）を作り直す。
 
 システムのlibjxl（0.11系の共有ライブラリー）のエンコーダーをctypesで呼ぶ。中身は色を並べた
-だけの合成データで、期待値は src/decoder.rs のテストに書いてある。エンコーダーの版が変わると
-バイト列は変わるが、可逆のものは復号結果が変わらない。
+だけの合成データで、期待値は crates/codec/src/decode/tests.rs（補助プロセスを通る経路は
+crates/codec/src/still/tests.rs）のテストに書いてある。エンコーダーの版が変わるとバイト列は
+変わるが、可逆のものは復号結果が変わらない。
 
     python3 tools/make_jxl_fixtures.py
 """

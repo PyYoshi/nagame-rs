@@ -1,4 +1,4 @@
-//! 画素データのメモリー予算、保持量の台帳、メモリー逼迫の検知、glibcの返却設定。
+//! 画素データのメモリー予算、保持量の台帳、メモリー逼迫の検知。
 //! 予算は設定（自動／上限指定）を基本とし、OSの空き容量と逼迫通知では下げる方向にだけ使う。
 
 use gpui::ImageId;
@@ -17,7 +17,7 @@ pub const MIB: u64 = 1024 * 1024;
 /// この大きさまで扱う。以前の固定上限と同じ値。
 pub const FLOOR: u64 = 128 * MIB;
 /// 1辺16,384ピクセルのRGBA。単体画像はこれを超えない。
-const STILL_MAX: u64 = 16384 * 16384 * 4;
+pub const STILL_MAX: u64 = 16384 * 16384 * 4;
 /// 全フレームを保持するアニメーションは、最大で同じ量をGPUアトラスにも載せる（GPUI 0.3.0は
 /// 描いていないフレームを窓ごとに64 MiBまで残し、超えた分は次に描くときに載せ直す。
 /// docs/architecture.mdの「メモリー予算」）。GPUIからVRAMの残量を取得できないため、空き
@@ -33,7 +33,8 @@ pub const PRESSURE_HOLD: Duration = Duration::from_secs(30);
 /// 設定画面で選べる上限（MiB）。0は自動。
 pub const LIMIT_CHOICES: [u32; 7] = [0, 256, 512, 1024, 2048, 4096, 8192];
 
-/// 用途ごとの上限。totalから導く。ahead（32 MiB以上）を除き、FLOOR未満にはしない。
+/// 用途ごとの上限。totalから導く。ahead（32 MiB以上）とtransfer（32〜64 MiB）を除き、FLOOR未満に
+/// はしない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// キャッシュ・表示中の画像・アニメーション・補間結果を合わせた保持量の目標。
@@ -46,6 +47,10 @@ pub struct Budget {
     pub ahead: u64,
     /// CPU補間の出力（全フレーム合計）の上限。超えるとGPU表示へ戻る。
     pub resample: u64,
+    /// 補助プロセスとの転送バッファーの大きさ（保持の上限。4Kの画像は約32 MiB）。超える画像は帯に
+    /// 分けて運ぶ。8 MiB単位に切り下げる（下がるとバッファーを手放して補助プロセスを止めるので、
+    /// 空き容量の小さな変動で起動し直さない）。使った範囲は台帳の画像以外の保持量に数える。
+    pub transfer: u64,
 }
 impl Budget {
     pub fn from_total(total: u64) -> Self {
@@ -56,6 +61,7 @@ impl Budget {
             resident: (total / 2).clamp(FLOOR, RESIDENT_MAX),
             ahead: (total / 8).clamp(32 * MIB, 256 * MIB),
             resample: (total / 4).clamp(FLOOR, 512 * MIB),
+            transfer: (total / 16).clamp(32 * MIB, 64 * MIB) / (8 * MIB) * (8 * MIB),
         }
     }
 }
@@ -221,6 +227,16 @@ pub fn current(held: u64) -> Budget {
     ))
 }
 
+/// 逼迫していないときの予算（設定の上限から決め、空き容量と逼迫では下げない）。補助プロセスの
+/// メモリー上限（RLIMIT_DATAのハードリミット。動いている補助プロセスでは上げられない）に使う。
+pub fn base() -> Budget {
+    let system = recent_system();
+    Budget::from_total(base_total(
+        LIMIT_MIB.load(Ordering::Relaxed),
+        system.as_ref(),
+    ))
+}
+
 /// 台帳上の画像の持ち主。ビットで表し、同じ画像を両方が持てる。
 #[derive(Clone, Copy)]
 pub enum Holder {
@@ -260,6 +276,11 @@ impl Ledger {
     /// Viewerが画像以外に保持する量を置き換える。
     pub fn set_other(&self, bytes: u64) {
         self.other.store(bytes, Ordering::Relaxed);
+    }
+    /// 画像以外の保持量。
+    #[cfg(any(test, feature = "ui-smoke"))]
+    pub fn other(&self) -> u64 {
+        self.other.load(Ordering::Relaxed)
     }
     /// 保持中の画像と、画像以外の保持量の合計。
     pub fn held(&self) -> u64 {
@@ -425,26 +446,6 @@ mod psi {
     }
 }
 
-/// glibcは大きなブロックの解放後にmmapの閾値を最大32 MiBまで引き上げるため、
-/// 以後のフレームバッファがヒープから確保され、解放してもRSSが下がらない。
-/// 閾値を固定して、1 MiB以上の画素バッファを解放時にOSへ返す。
-pub fn tune_allocator() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: 起動直後、他のスレッドが確保を始める前に一度だけ呼ぶ。
-    unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
-    }
-}
-
-/// 1 MiB未満の画素バッファが残したヒープの空きをOSへ返す。
-pub fn release_free_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: malloc_trimに前提条件はない。
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,14 +458,21 @@ mod tests {
         assert_eq!(small.resident, FLOOR);
         assert_eq!(small.resample, FLOOR);
         assert_eq!(small.ahead, 32 * MIB);
+        assert_eq!(small.transfer, 32 * MIB);
         let large = Budget::from_total(16 * 1024 * MIB);
         assert_eq!(large.still, STILL_MAX);
         assert_eq!(large.resident, RESIDENT_MAX);
         assert_eq!(large.ahead, 256 * MIB);
         assert_eq!(large.resample, 512 * MIB);
+        assert_eq!(large.transfer, 64 * MIB);
         let auto = Budget::from_total(2048 * MIB);
         assert_eq!(auto.resident, 1024 * MIB);
         assert_eq!(auto.resample, 512 * MIB);
+        // 自動の予算（RAMの1/8を256 MiB〜2 GiB）では、32〜64 MiBのあいだを動く。
+        assert_eq!(Budget::from_total(768 * MIB).transfer, 48 * MIB);
+        // 8 MiB単位に切り下げる。
+        assert_eq!(Budget::from_total(1000 * MIB).transfer, 56 * MIB);
+        assert_eq!(Budget::from_total(895 * MIB).transfer, 48 * MIB);
     }
 
     #[test]
@@ -566,6 +574,7 @@ mod tests {
         ledger.replace(Holder::Cache, [(ImageId(1), 10)]);
         ledger.replace(Holder::Viewer, [(ImageId(2), 20)]);
         ledger.set_other(7);
+        assert_eq!(ledger.other(), 7);
         assert_eq!(ledger.held(), 37);
         // キャッシュの容量からは引き、Viewerの外側（キャッシュだけが持つ量）には含めない。
         assert_eq!(ledger.outside(Holder::Cache), 27);

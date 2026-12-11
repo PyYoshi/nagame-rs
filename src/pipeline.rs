@@ -1,22 +1,28 @@
 //! デコード済み画像の予算連動LRU、単一のワーカー、アニメーションの逐次デコードの開始、
-//! 前後の画像の先読み。PDFのページは補助プロセスで描き、通常の画像と同じく扱う。
+//! 前後の画像の先読み。画像は静止画の補助プロセスで復号し、PDFのページは補助プロセスで描いて、
+//! 通常の画像と同じく扱う。
 use crate::animation::{self, Clip, Stream};
-use crate::decoder;
 use crate::i18n::tr;
 use crate::memory::{self, Budget, Holder, Ledger};
 use crate::model::Entry;
-use crate::pdf;
+use crate::{helpers::Helpers, pdf, still};
 use gpui::{ImageId, RenderImage};
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::{Instant, SystemTime},
 };
+/// キャッシュになかった読み込み（表示する画像と、先読み）の所要時間。実ウィンドウのテストが
+/// 中央値と95パーセンタイルを出す。trueは先読み。新しい要求に置き換えられて表示しなかったものも含む。
+#[cfg(feature = "ui-smoke")]
+pub static LOAD_TIMES: std::sync::Mutex<Vec<(std::time::Duration, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// 予算とは別に、キャッシュの項目数も制限する。
 const CACHE_ENTRIES: usize = 8;
 /// キャッシュのキー。更新日時か大きさが変わったファイルは、別の画像として読み直す。
@@ -50,13 +56,6 @@ impl Key {
             landscape_single: false,
             first_frame: false,
             scale: None,
-        }
-    }
-    /// 見開きのページ。GIFは先頭フレームだけを静止画として使う。
-    fn page(entry: &Entry, gif: bool) -> Self {
-        Self {
-            first_frame: gif,
-            ..Self::new(entry, 0)
         }
     }
 }
@@ -94,6 +93,7 @@ fn stale(loaded: &Loaded) -> bool {
 
 /// PDFのページを補助プロセスで描く。
 fn render_page(
+    client: &pdf::Client,
     entry: &Entry,
     mode: pdf::Mode,
     class: pdf::Class,
@@ -101,13 +101,10 @@ fn render_page(
 ) -> Result<Arc<Loaded>, String> {
     let page = entry.page.ok_or(tr!("pdf-page-error"))?;
     let pressure = memory::under_pressure();
-    let rendered = pdf::render(&entry.path, page.index, mode, class, cancelled)
-        .map_err(pdf::Failure::message)?;
-    let (width, height) = rendered.pixels.dimensions();
-    let mut loaded = Loaded::from_decoded(decoder::Decoded {
-        frames: vec![image::Frame::new(rendered.pixels)],
-        dimensions: [width as f32, height as f32],
-    });
+    let rendered = client
+        .render(&entry.path, page.index, mode, class, cancelled)
+        .map_err(crate::failure::message)?;
+    let mut loaded = Loaded::from_pixels(rendered.pixels, None);
     Arc::get_mut(&mut loaded).unwrap().pdf = Some(PdfPage {
         path: entry.path.clone(),
         page: page.index,
@@ -144,6 +141,22 @@ pub enum Motion {
     Clip(Arc<Clip>),
     Stream(Arc<Stream>),
 }
+/// 画像ファイルの形式と、向き（EXIF・HEIFの回転）を反映した元の寸法（利用者の回転を含まない）。
+/// 補助プロセスが調べた値で、情報画面に出す（ファイルを開き直さない）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub format: String,
+    pub size: [u32; 2],
+}
+impl From<&still::Probed> for Source {
+    fn from(probed: &still::Probed) -> Self {
+        Self {
+            format: probed.format.clone(),
+            size: [probed.width, probed.height],
+        }
+    }
+}
+
 /// pathとturnsは、保存と逐次デコードへの切り替えで元ファイルを読み直すために持つ。
 pub struct Animation {
     pub path: PathBuf,
@@ -162,20 +175,48 @@ pub struct Loaded {
     pub animation: Option<Animation>,
     /// PDFのページから描いた画像。
     pub pdf: Option<PdfPage>,
+    /// 画像ファイルの形式と元の寸法（見開きでは1ページ目）。PDFではNone。
+    pub source: Option<Source>,
 }
 impl Loaded {
-    fn from_decoded(decoded: decoder::Decoded) -> Arc<Self> {
-        let image = Arc::new(RenderImage::new(decoded.frames));
+    /// BGRAのフレーム（同じ寸法）から作る。dimensionsは表示上の寸法。
+    fn from_frames(frames: Vec<image::Frame>, dimensions: [f32; 2]) -> Arc<Self> {
+        let image = Arc::new(RenderImage::new(frames));
         Arc::new(Self {
             bytes: memory::image_bytes(&image),
             image,
-            dimensions: decoded.dimensions,
+            dimensions,
             pages: 1,
             animation: None,
             pdf: None,
+            source: None,
         })
     }
-    fn animated(chunk: &animation::Chunk, animation: Animation, bytes: u64) -> Arc<Self> {
+    /// BGRAの1枚の画素から作る。
+    fn from_pixels(pixels: image::RgbaImage, source: Option<Source>) -> Arc<Self> {
+        let (width, height) = pixels.dimensions();
+        let mut loaded = Self::from_frames(
+            vec![image::Frame::new(pixels)],
+            [width as f32, height as f32],
+        );
+        Arc::get_mut(&mut loaded).unwrap().source = source;
+        loaded
+    }
+    /// 静止画の補助プロセスが復号した画像。
+    fn from_still(decoded: still::Decoded) -> Arc<Self> {
+        let (width, height) = decoded.pixels.dimensions();
+        let source = Source {
+            format: decoded.format,
+            size: [width, height],
+        };
+        Self::from_pixels(decoded.pixels, Some(source))
+    }
+    fn animated(
+        chunk: &animation::Chunk,
+        animation: Animation,
+        bytes: u64,
+        source: Source,
+    ) -> Arc<Self> {
         let size = chunk.image.size(0);
         Arc::new(Self {
             image: chunk.image.clone(),
@@ -184,6 +225,7 @@ impl Loaded {
             pages: 1,
             animation: Some(animation),
             pdf: None,
+            source: Some(source),
         })
     }
     /// 保持している画像とその容量。チャンクは先頭の画像と重複し得る。
@@ -214,7 +256,7 @@ pub struct Response {
     pub generation: u64,
     pub result: Result<Arc<Loaded>, String>,
     /// ワーカーが要求を取り出してから応答するまでの時間（NAGAME_PROFILEのログ用）。
-    pub elapsed_ms: u128,
+    pub elapsed: std::time::Duration,
     /// キャッシュから返した。
     pub cached: bool,
 }
@@ -228,17 +270,52 @@ enum Message {
 /// 全フレームを保持できたアニメーションのキャッシュ登録。デコードスレッドから届き、
 /// ワーカーが次のメッセージを処理するときに反映する。
 type Stored = (Key, Arc<Loaded>);
+/// 最新の要求が指す画像（パスとPDFのページ。見開きでは2ページ）。先読みしている画像がこれに
+/// 含まれれば、世代が変わっても先読みを中止しない（終わるのを待ってキャッシュから使う）。
+type Targets = Arc<Mutex<Vec<(PathBuf, Option<u32>)>>>;
+
 /// ワーカーへの送り口。世代が変わると、古い要求の処理と先読みを打ち切らせる。
 pub struct Loader {
     sender: mpsc::Sender<Message>,
     active: Arc<AtomicU64>,
+    targets: Targets,
+    playing: Playing,
 }
+/// 再生のために始めたアニメーションの復号スレッド（ワーカーが始めたものと、`Player::reduce` が
+/// 始めたもの）。ワーカーは次のアニメーションを始めるときに、全部へ停止を求める。
+type Playing = Arc<Mutex<Vec<animation::Stopper>>>;
 impl Loader {
+    /// Viewerが始めたアニメーションの復号スレッド（`Player::reduce`）を、次のアニメーションを
+    /// 始めるときに止める対象へ足す（ほかのスレッドは止めない。読み込み中の次のGIFを止めないため）。
+    /// 終わった復号スレッドは除き、同じものは重ねて足さない（GIFを開かずに逼迫の通知が続いても
+    /// 溜まらない）。
+    pub fn playing(&self, stopper: animation::Stopper) {
+        let mut playing = self.playing.lock().unwrap();
+        playing.retain(animation::Stopper::alive);
+        if !playing.iter().any(|other| other.same(&stopper)) {
+            playing.push(stopper);
+        }
+    }
     pub fn cancel(&self, generation: u64) {
-        self.active.store(generation, Ordering::Relaxed);
+        let mut targets = self.targets.lock().unwrap();
+        targets.clear();
+        self.active.store(generation, Ordering::Release);
+    }
+    /// generationより新しい要求が来たらtrueを返す（情報画面の読み込みなど、ワーカーの外の仕事の中止）。
+    pub fn superseded(&self, generation: u64) -> impl Fn() -> bool + Send + 'static {
+        let active = self.active.clone();
+        move || active.load(Ordering::Relaxed) != generation
     }
     pub fn send(&self, request: Request) -> Result<(), mpsc::SendError<Request>> {
-        self.active.store(request.generation, Ordering::Relaxed);
+        // 世代は、指す画像を書いた後に（同じロックの中で）進める。先読みの中止の判定は、新しい
+        // 世代を見たら、新しい画像の一覧を見る。
+        let mut targets = self.targets.lock().unwrap();
+        *targets = std::iter::once(&request.entry)
+            .chain(&request.second)
+            .map(|entry| (entry.path.clone(), entry.page.map(|page| page.index)))
+            .collect();
+        self.active.store(request.generation, Ordering::Release);
+        drop(targets);
         self.sender
             .send(Message::Load(request))
             .map_err(|mpsc::SendError(message)| match message {
@@ -252,7 +329,26 @@ impl Loader {
 }
 impl Drop for Loader {
     fn drop(&mut self) {
-        self.active.store(u64::MAX, Ordering::Relaxed);
+        self.cancel(u64::MAX);
+    }
+}
+
+/// 先読みの中止の判定。世代が変わり、かつ最新の要求がentryを指していなければtrue（同じ画像なら、
+/// 先読みを最後まで続けてキャッシュから使うほうが速い。ワーカーは先読みの中にいるので、その間は
+/// 次の要求を補助プロセスへ送らない）。
+fn prefetch_cancelled(
+    active: &AtomicU64,
+    targets: &Mutex<Vec<(PathBuf, Option<u32>)>>,
+    generation: u64,
+    entry: &Entry,
+) -> bool {
+    active.load(Ordering::Acquire) != generation && {
+        let target = (entry.path.as_path(), entry.page.map(|page| page.index));
+        !targets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, page)| (path.as_path(), *page) == target)
     }
 }
 /// デコード済み画像のLRU（後ろほど新しい）。容量は予算と台帳から決め、項目数も制限する。
@@ -319,7 +415,7 @@ impl Cache {
             self.entries.iter().flat_map(|(_, loaded)| loaded.images()),
         );
         if before.saturating_sub(self.bytes()) >= 32 * memory::MIB {
-            memory::release_free_memory();
+            nagame_helper::release_free_memory();
         }
     }
     /// 入れた項目を残し、容量と項目数に収まるまで他の項目を追い出す。容量を超える画像は入れない。
@@ -385,10 +481,7 @@ fn compose(
             pixels.as_flat_samples_mut().samples[start..start + row.len()].copy_from_slice(row);
         }
     }
-    let mut result = Loaded::from_decoded(decoder::Decoded {
-        frames: vec![image::Frame::new(pixels)],
-        dimensions: [width as f32, height as f32],
-    });
+    let mut result = Loaded::from_pixels(pixels, first.source.clone());
     let composed = Arc::get_mut(&mut result).unwrap();
     composed.pages = 2;
     composed.pdf = match (&first.pdf, &second.pdf) {
@@ -422,7 +515,7 @@ fn rotate(page: &Arc<Loaded>, turns: u8) -> Result<Arc<Loaded>, String> {
                 .ok_or(tr!("frame-missing"))?
                 .to_vec(),
         )
-        .ok_or(tr!("image-size-invalid"))?;
+        .ok_or(tr!("dimensions-invalid"))?;
         let pixels = match turns % 4 {
             1 => image::imageops::rotate90(&pixels),
             2 => image::imageops::rotate180(&pixels),
@@ -440,28 +533,35 @@ fn rotate(page: &Arc<Loaded>, turns: u8) -> Result<Arc<Loaded>, String> {
     } else {
         page.dimensions
     };
-    let mut rotated = Loaded::from_decoded(decoder::Decoded { frames, dimensions });
+    let mut rotated = Loaded::from_frames(frames, dimensions);
     let result = Arc::get_mut(&mut rotated).unwrap();
     result.pages = page.pages;
     result.pdf = page.pdf.clone();
+    result.source = page.source.clone();
     Ok(rotated)
 }
 
-/// 単独表示のGIFを逐次デコードで開く。先頭フレームが揃うか、中止されるまで待つ。
+/// 単独表示のGIFを逐次デコードで開く。先頭フレームが揃うか、中止されるまで待つ。sourceは静止画の
+/// 補助プロセスが調べた形式と寸法。前に始めたアニメーションの復号スレッド（`Player::reduce` が
+/// 始めたものを含む）には停止を求める（待たない。
+/// 補助プロセスへの引きはアニメーションのレーンが直列にする）。停止を求める前に、アニメーションの
+/// 補助プロセスを使う番人を持つ（前の復号スレッドが先に終わっても、使っている数が0にならず、補助
+/// プロセスを止めない。次の復号スレッドが自分の番人を持ってから外す）。
+#[allow(clippy::too_many_arguments)]
 fn open_animation(
+    helpers: &Arc<Helpers>,
     request: &Request,
     key: &Key,
     budget: &Budget,
     store: &mpsc::Sender<Stored>,
-    previous: &mut Option<animation::Watch>,
+    playing: &Mutex<Vec<animation::Stopper>>,
+    source: Source,
     cancelled: impl Fn() -> bool,
 ) -> Option<Result<Arc<Loaded>, String>> {
-    if let Some(watch) = previous.take()
-        && !watch.wait_stopped(&cancelled)
-    {
-        // まだデコード中。重ねて始めず、次の要求でもう一度待つ。
-        *previous = Some(watch);
-        return None;
+    let handover = animation::Using::new(helpers.clone());
+    let previous = std::mem::take(&mut *playing.lock().unwrap());
+    for stopper in previous {
+        stopper.stop();
     }
     if cancelled() {
         return None;
@@ -472,8 +572,9 @@ fn open_animation(
         ahead: budget.ahead,
     };
     let (path, turns) = (request.entry.path.clone(), request.turns);
-    let (store, store_key) = (store.clone(), key.clone());
+    let (store, store_key, stored_source) = (store.clone(), key.clone(), source.clone());
     let stream = Stream::start(
+        helpers.clone(),
         path.clone(),
         turns,
         limits,
@@ -492,11 +593,13 @@ fn open_animation(
                     motion: Motion::Clip(clip.clone()),
                 },
                 bytes,
+                stored_source,
             );
             let _ = store.send((store_key, loaded));
         },
     );
-    *previous = Some(stream.watch());
+    drop(handover);
+    playing.lock().unwrap().push(stream.stopper());
     let first = stream.first(cancelled)?;
     Some(first.map(|chunk| {
         let bytes = chunk.bytes;
@@ -508,21 +611,25 @@ fn open_animation(
                 motion: Motion::Stream(stream),
             },
             bytes,
+            source,
         )
     }))
 }
 
 /// 読み込みワーカーを起動する。溜まった要求は最新のものだけを処理し、応答の後に前後の画像を
 /// 先読みする。キャッシュの保持量はledgerへ記録する。
-pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
+pub fn worker(ledger: Arc<Ledger>, helpers: Arc<Helpers>) -> (Loader, mpsc::Receiver<Response>) {
     let (sender, input) = mpsc::channel::<Message>();
     let (store, stored) = mpsc::channel::<Stored>();
     let (output, responses) = mpsc::sync_channel(2);
     let active = Arc::new(AtomicU64::new(0));
-    let cancellation = active.clone();
+    let targets = Targets::default();
+    let (cancellation, latest) = (active.clone(), targets.clone());
+    let playing = Playing::default();
+    let started = playing.clone();
     std::thread::spawn(move || {
         let mut cache = Cache::new(ledger.clone());
-        let mut previous = None;
+
         while let Ok(message) = input.recv() {
             let mut request = None;
             let mut trim = None;
@@ -563,25 +670,61 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
             let hit = cached.is_some();
             let result = if let Some(image) = cached {
                 Ok(image)
-            } else if request.second.is_none()
-                && request.entry.page.is_none()
-                && decoder::is_gif(&request.entry.path)
-            {
-                match open_animation(&request, &key, &budget, &store, &mut previous, cancelled) {
-                    Some(result) => result,
-                    None => continue,
+            } else if request.second.is_none() && request.entry.page.is_none() {
+                // 単独表示の画像。GIFは、調べた結果でアニメーションとして開く（調べる要求は1回）。
+                let page_key = Key::new(&request.entry, 0);
+                let page = (!request.reload)
+                    .then(|| cache.get(&page_key))
+                    .flatten()
+                    .filter(|page| page.animation.is_none());
+                match page {
+                    Some(page) => rotate(&page, request.turns),
+                    None => match helpers.still.decode_unless(
+                        &request.entry.path,
+                        budget.still,
+                        still::Class::Current,
+                        cancelled,
+                        still::Probed::is_gif,
+                    ) {
+                        Ok(Ok(decoded)) => {
+                            let page = Loaded::from_still(decoded);
+                            cache.insert(page_key, page.clone(), &budget);
+                            rotate(&page, request.turns)
+                        }
+                        Ok(Err(probed)) => match open_animation(
+                            &helpers,
+                            &request,
+                            &key,
+                            &budget,
+                            &store,
+                            &started,
+                            Source::from(&probed),
+                            cancelled,
+                        ) {
+                            Some(result) => result,
+                            None => continue,
+                        },
+                        Err(failure) => Err(crate::failure::message(failure)),
+                    },
                 }
             } else {
                 (|| {
-                    // scaleは見開きで揃えたPDFの倍率。Noneなら基準解像度で描く。
+                    // scaleは見開きで揃えたPDFの倍率。Noneなら基準解像度で描く。GIFは先頭フレーム
+                    // だけの静止画として使う（キーで単独表示のアニメーションと分ける）。
                     let page = |entry: &Entry, scale: Option<f32>, cache: &mut Cache| {
-                        let gif = request.second.is_some()
-                            && entry.page.is_none()
-                            && decoder::is_gif(&entry.path);
-                        let mut key = Key::page(entry, gif);
+                        let mut key = Key::new(entry, 0);
                         key.scale = scale.map(f32::to_bits);
+                        let first_frame = Key {
+                            first_frame: true,
+                            ..key.clone()
+                        };
                         if let Some(page) = (!request.reload)
-                            .then(|| cache.get(&key))
+                            .then(|| {
+                                cache
+                                    .get(&key)
+                                    .filter(|page| page.animation.is_none())
+                                    .or_else(|| cache.get(&first_frame))
+                            })
                             .flatten()
                             .filter(|page| !stale(page))
                         {
@@ -597,15 +740,16 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                                     limit: budget.still,
                                 },
                             };
-                            render_page(entry, mode, pdf::Class::Current, cancelled)?
+                            render_page(&helpers.pdf, entry, mode, pdf::Class::Current, cancelled)?
                         } else {
-                            Loaded::from_decoded(decoder::decode_limited(
-                                &entry.path,
-                                0,
-                                budget.still,
-                                false,
-                                cancelled,
-                            )?)
+                            let decoded = helpers
+                                .still
+                                .decode(&entry.path, budget.still, still::Class::Current, cancelled)
+                                .map_err(crate::failure::message)?;
+                            if decoded.is_gif() {
+                                key = first_frame;
+                            }
+                            Loaded::from_still(decoded)
                         };
                         cache.insert(key, page.clone(), &budget);
                         Ok::<_, String>(page)
@@ -614,7 +758,9 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                     let loaded = if let Some(second_entry) = &request.second {
                         if request.landscape_single
                             && (first.dimensions[0] > first.dimensions[1]
-                                || second_entry.proportions().is_ok_and(|[w, h]| w > h))
+                                || second_entry
+                                    .proportions(&helpers.still, still::Class::Current, cancelled)
+                                    .is_ok_and(|[w, h]| w > h))
                         {
                             first
                         } else {
@@ -660,6 +806,14 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                     rotate(&loaded, request.turns)
                 })()
             };
+            #[cfg(feature = "ui-smoke")]
+            if !hit
+                && result
+                    .as_ref()
+                    .is_ok_and(|loaded| loaded.animation.is_none())
+            {
+                LOAD_TIMES.lock().unwrap().push((start.elapsed(), false));
+            }
             if cancelled() {
                 continue;
             }
@@ -672,7 +826,7 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                 .send(Response {
                     generation: request.generation,
                     result,
-                    elapsed_ms: start.elapsed().as_millis(),
+                    elapsed: start.elapsed(),
                     cached: hit,
                 })
                 .is_err()
@@ -683,17 +837,18 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                 if cancelled() || memory::under_pressure() {
                     break;
                 }
-                // アニメーションは先読みしない。再生しながらデコードする。
-                if entry.page.is_none() && decoder::is_gif(&entry.path) {
-                    continue;
-                }
                 let key = Key::new(&entry, 0);
                 if cache.get(&key).is_some_and(|loaded| !stale(&loaded)) {
                     continue;
                 }
                 let budget = memory::current(ledger.held());
+                let cancelled =
+                    || prefetch_cancelled(&cancellation, &latest, request.generation, &entry);
+                #[cfg(feature = "ui-smoke")]
+                let started = Instant::now();
                 let loaded = if entry.page.is_some() {
                     render_page(
+                        &helpers.pdf,
                         &entry,
                         pdf::Mode::Base {
                             limit: budget.still,
@@ -703,17 +858,35 @@ pub fn worker(ledger: Arc<Ledger>) -> (Loader, mpsc::Receiver<Response>) {
                     )
                     .ok()
                 } else {
-                    decoder::decode_limited(&entry.path, 0, budget.still, false, || false)
-                        .ok()
-                        .map(Loaded::from_decoded)
+                    // アニメーションは先読みしない。再生しながらデコードする。
+                    match helpers.still.decode_unless(
+                        &entry.path,
+                        budget.still,
+                        still::Class::Prefetch,
+                        cancelled,
+                        still::Probed::is_gif,
+                    ) {
+                        Ok(Ok(decoded)) => Some(Loaded::from_still(decoded)),
+                        _ => None,
+                    }
                 };
                 if let Some(loaded) = loaded {
+                    #[cfg(feature = "ui-smoke")]
+                    LOAD_TIMES.lock().unwrap().push((started.elapsed(), true));
                     cache.insert(key, loaded, &budget);
                 }
             }
         }
     });
-    (Loader { sender, active }, responses)
+    (
+        Loader {
+            sender,
+            active,
+            targets,
+            playing,
+        },
+        responses,
+    )
 }
 
 #[cfg(test)]
@@ -723,7 +896,7 @@ mod tests {
     fn revisiting_uses_cache_but_changed_file_is_redecoded() {
         let path = std::env::temp_dir().join(format!("nagame-cache-{}.png", std::process::id()));
         image::RgbaImage::new(2, 2).save(&path).unwrap();
-        let (loader, results) = worker(Default::default());
+        let (loader, results) = worker(Default::default(), Arc::new(Helpers::new()));
         let request = |generation| Request {
             generation,
             entry: Entry::file(path.clone()),
@@ -762,10 +935,7 @@ mod memory_tests {
     use std::time::Duration;
 
     fn still(width: u32, height: u32) -> Arc<Loaded> {
-        Loaded::from_decoded(decoder::Decoded {
-            frames: vec![image::Frame::new(image::RgbaImage::new(width, height))],
-            dimensions: [width as f32, height as f32],
-        })
+        Loaded::from_pixels(image::RgbaImage::new(width, height), None)
     }
 
     #[test]
@@ -833,6 +1003,192 @@ mod memory_tests {
         );
     }
 
+    /// Viewerが始めた復号スレッド（`Player::reduce` の逐次デコード）も、ワーカーが次のGIFを始める
+    /// ときに止められる（`Loader::playing`）。
+    #[test]
+    fn the_next_gif_stops_streams_the_viewer_started() {
+        let root = std::env::temp_dir().join(format!("nagame-gif-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["playing.gif", "next.gif"] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for i in 0..30u8 {
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 8, 0, 0, 255])),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(30, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let helpers = Arc::new(Helpers::new());
+        let (loader, results) = worker(Default::default(), helpers.clone());
+        // 逐次デコード（先読みは2フレーム分）。再生しないので、先読みが埋まったら空きを待ち続ける。
+        let frame = 32 * 32 * 4;
+        let playing = Stream::start(
+            helpers.clone(),
+            root.join("playing.gif"),
+            0,
+            animation::Limits {
+                frame: memory::STILL_MAX,
+                resident: frame,
+                ahead: frame * 2,
+            },
+            animation::Resume::default(),
+            true,
+            |_| {},
+        );
+        playing.first(|| false).unwrap().unwrap();
+        // 逼迫の通知が続いても、同じ復号スレッドは1つだけ、終わったものは除いて持つ。
+        let ended = Stream::start(
+            helpers.clone(),
+            root.join("playing.gif"),
+            0,
+            animation::Limits {
+                frame: memory::STILL_MAX,
+                resident: u64::MAX,
+                ahead: u64::MAX,
+            },
+            animation::Resume::default(),
+            false,
+            |_| {},
+        );
+        let ended_stopper = ended.stopper();
+        drop(ended);
+        loader.playing(ended_stopper);
+        for _ in 0..3 {
+            loader.playing(playing.stopper());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while loader.playing.lock().unwrap().len() > 1 && Instant::now() < deadline {
+            loader.playing(playing.stopper());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loader.playing.lock().unwrap().len(), 1);
+        loader
+            .send(Request {
+                generation: 1,
+                entry: Entry::file(root.join("next.gif")),
+                turns: 0,
+                neighbours: vec![],
+                reload: false,
+                second: None,
+                rtl: false,
+                landscape_single: false,
+            })
+            .unwrap();
+        let next = results.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(next.result.is_ok());
+        // 止められた復号スレッドは、Streamが残っていても終わる。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !playing.stopped_for_tests() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(playing.stopped_for_tests());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 逐次デコードで再生中のGIFから次のGIFへ移っても、アニメーションの補助プロセスは止まらない
+    /// （次のGIFの番人が、前の復号スレッドへ停止を求める前に数に入る）。前の復号スレッドが止まる
+    /// 時機は実行ごとに違うので繰り返し、毎回同じpidのままであることを確かめる。
+    #[test]
+    fn the_next_gif_keeps_the_animation_helper_running() {
+        let root = std::env::temp_dir().join(format!("nagame-gif-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["playing.gif", "next.gif"] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for i in 0..30u8 {
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 8, 0, 0, 255])),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(30, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let helpers = Arc::new(Helpers::new());
+        // 逐次デコード（全フレーム保持の上限は1フレーム分、先読みは2フレーム分）。再生しないので、
+        // どちらの復号スレッドも先読みが埋まったら空きを待ち続ける（番人を持ち続ける）。
+        let frame = 32 * 32 * 4;
+        let limits = animation::Limits {
+            frame: memory::STILL_MAX,
+            resident: frame,
+            ahead: frame * 2,
+        };
+        let budget = Budget {
+            still: limits.frame,
+            resident: limits.resident,
+            ahead: limits.ahead,
+            ..Budget::from_total(1024 * memory::MIB)
+        };
+        let entry = Entry::file(root.join("next.gif"));
+        let request = Request {
+            generation: 1,
+            entry: entry.clone(),
+            turns: 0,
+            neighbours: vec![],
+            reload: false,
+            second: None,
+            rtl: false,
+            landscape_single: false,
+        };
+        let key = Key::new(&entry, 0);
+        let (store, _stored) = mpsc::channel();
+        let source = Source {
+            format: "GIF".into(),
+            size: [32, 32],
+        };
+        for round in 0..200 {
+            let playing = Stream::start(
+                helpers.clone(),
+                root.join("playing.gif"),
+                0,
+                limits,
+                animation::Resume::default(),
+                true,
+                |_| {},
+            );
+            playing.first(|| false).unwrap().unwrap();
+            let list = Mutex::new(vec![playing.stopper()]);
+            // 先読みを埋めて空きを待つ状態にする（止められたらすぐ終わる。待つのは、修正前の順序で
+            // 失敗する機会を増やすためだけで、結果は時間によらない）。
+            std::thread::sleep(Duration::from_millis(5));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while helpers.animation.helper_pid() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let before = helpers.animation.helper_pid();
+            assert_ne!(before, 0, "round {round}");
+            let next = open_animation(
+                &helpers,
+                &request,
+                &key,
+                &budget,
+                &store,
+                &list,
+                source.clone(),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+            // 次のGIFの先頭フレームを引いた後の値（補助プロセスを起動し直していれば、別のpid）。
+            assert_eq!(helpers.animation.helper_pid(), before, "round {round}");
+            drop((playing, next));
+            // 両方の復号スレッドが終われば、補助プロセスを手放す（次の回は新しい補助プロセス）。
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while helpers.animation.helper_pid() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(helpers.animation.helper_pid(), 0, "round {round}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn gifs_stream_then_cache_the_complete_clip_and_spread_pages_use_the_first_frame() {
         let root = std::env::temp_dir().join(format!("nagame-gif-cache-{}", std::process::id()));
@@ -854,7 +1210,7 @@ mod memory_tests {
                     .unwrap();
             }
         }
-        let (loader, results) = worker(Default::default());
+        let (loader, results) = worker(Default::default(), Arc::new(Helpers::new()));
         let request = |generation, path: &str, second: Option<&str>| Request {
             generation,
             entry: Entry::file(root.join(path)),
@@ -938,7 +1294,7 @@ mod manga_tests {
                 .save(root.join(name))
                 .unwrap();
         }
-        let (loader, results) = worker(Default::default());
+        let (loader, results) = worker(Default::default(), Arc::new(Helpers::new()));
         let request = |generation, second, turns, landscape_single| Request {
             generation,
             entry: Entry::file(root.join("red.png")),
@@ -1006,7 +1362,7 @@ mod manga_tests {
             .concat(),
         )
         .unwrap();
-        let (loader, results) = worker(Default::default());
+        let (loader, results) = worker(Default::default(), Arc::new(Helpers::new()));
         let request = |generation, second: Option<&str>| Request {
             generation,
             entry: Entry::file(root.join("page.png")),
@@ -1021,7 +1377,7 @@ mod manga_tests {
         let rejected = results
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        assert_eq!(rejected.result.err(), Some(tr!("image-size-invalid")));
+        assert_eq!(rejected.result.err(), Some(tr!("dimensions-invalid")));
         loader.send(request(2, None)).unwrap();
         let next = results
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -1052,11 +1408,46 @@ mod pdf_tests {
     }
 
     #[test]
+    fn prefetching_stops_unless_the_latest_request_shows_the_same_image() {
+        let (sender, _messages) = mpsc::channel();
+        let loader = Loader {
+            sender,
+            active: Arc::default(),
+            targets: Targets::default(),
+            playing: Playing::default(),
+        };
+        let file = |name: &str| Entry::file(PathBuf::from(name));
+        let page = |index| Entry {
+            path: "/r/book.pdf".into(),
+            page: Some(crate::model::Page {
+                index,
+                size: [1., 1.],
+            }),
+        };
+        let cancelled = |generation, entry: &Entry| {
+            prefetch_cancelled(&loader.active, &loader.targets, generation, entry)
+        };
+        // 世代1の先読み（b.png・2ページ目）は、世代が変わらない間は続く。
+        loader.send(request(1, file("/r/a.png"), None)).unwrap();
+        assert!(!cancelled(1, &file("/r/b.png")));
+        // 新しい要求が同じ画像を指していれば続け（見開きの2ページ目も）、違う画像なら止める。
+        loader
+            .send(request(2, file("/r/b.png"), Some(page(1))))
+            .unwrap();
+        assert!(!cancelled(1, &file("/r/b.png")));
+        assert!(!cancelled(1, &page(1)));
+        assert!(cancelled(1, &page(2)));
+        assert!(cancelled(1, &file("/r/c.png")));
+        // 同じパスでも、PDFのページが違えば別の画像。
+        assert!(cancelled(1, &Entry::file("/r/book.pdf".into())));
+        // 一覧の解決などで世代だけを進めたら（指す画像がない）、どの先読みも止める。
+        loader.cancel(3);
+        assert!(cancelled(1, &file("/r/b.png")));
+        assert!(cancelled(2, &page(1)));
+    }
+
+    #[test]
     fn pdf_pages_load_at_the_base_resolution_cache_and_align_spread_scales() {
-        // 先読みはPDFの先読みの種類を使い、他のテストの先読みと置き換え合うため順番に動かす。
-        let _serial = pdf::CLASS_TESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let root = std::env::temp_dir().join(format!("nagame-pdf-pipeline-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("book.pdf");
@@ -1080,8 +1471,9 @@ mod pdf_tests {
             ..Page::default()
         };
         std::fs::write(&path, pdf(&[scan, drawing.clone(), drawing], false)).unwrap();
-        let album = Album::open(&path).unwrap();
-        let (loader, results) = worker(Default::default());
+        let helpers = Arc::new(Helpers::new());
+        let album = Album::open(&path, &helpers.pdf).unwrap();
+        let (loader, results) = worker(Default::default(), helpers);
         let receive = || results.recv_timeout(Duration::from_secs(20)).unwrap();
 
         let mut single = request(1, album.entries[1].clone(), None);
@@ -1120,10 +1512,7 @@ mod pdf_tests {
     #[test]
     fn spread_scales_shrink_to_fit_even_when_the_pages_already_match() {
         let page = |scale: f32| {
-            let mut loaded = Loaded::from_decoded(decoder::Decoded {
-                frames: vec![image::Frame::new(image::RgbaImage::new(1, 1))],
-                dimensions: [1., 1.],
-            });
+            let mut loaded = Loaded::from_pixels(image::RgbaImage::new(1, 1), None);
             Arc::get_mut(&mut loaded).unwrap().pdf = Some(PdfPage {
                 path: "/book.pdf".into(),
                 page: 0,
@@ -1151,10 +1540,7 @@ mod pdf_tests {
     #[test]
     fn pages_reduced_under_memory_pressure_are_redrawn_once_it_ends() {
         let page = |reduced| {
-            let mut loaded = Loaded::from_decoded(decoder::Decoded {
-                frames: vec![image::Frame::new(image::RgbaImage::new(2, 2))],
-                dimensions: [2., 2.],
-            });
+            let mut loaded = Loaded::from_pixels(image::RgbaImage::new(2, 2), None);
             Arc::get_mut(&mut loaded).unwrap().pdf = Some(PdfPage {
                 path: "/book.pdf".into(),
                 page: 0,

@@ -1,0 +1,67 @@
+[package]
+name = "nagame-codec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Untrusted-input decoding of Nagame in helper processes, and the client the viewer uses"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+# テスト用の合成PDF（pdf::synthetic）。本体のテストとui-smokeが使う。
+synthetic = []
+# 試験用の異常終了。静止画の補助プロセスは、先頭が `NAGAME-FAULT-INJECTION` のファイルの形式を
+# 判定しようとすると中止する。アニメーションの補助プロセスは、GIFの終わりの後に置いた目印
+# （`NAGAME-FAULT-INJECTION`・`NAGAME-FAULT-INJECTION-ONCE`）で、2枚目以降を引くときに中止する
+# （src/animation/helper.rsの `fault`）。本体の実ウィンドウのテスト（ui-smoke）が、異常終了でも
+# その画像のエラーだけで済むことを確かめる。製品のビルドでは有効にしない。
+fault-injection = []
+
+[dependencies]
+nagame-helper = { path = "../helper" }
+# GIF以外のimageクレートの形式の判定・寸法・復号（静止画の補助プロセス）。GIFはgifクレートで読む
+# ので、GIFのfeatureは付けない（テストで比べる相手としてだけ使う。dev-dependencies）。featureの宣言は
+# 実際のビルドを絞らない（ワークスペースでgpuiが有効にする形式のfeatureと統合される）ので、通す形式は
+# src/decode/mod.rsの許可リスト（IMAGE_FORMATS）で決める。
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp", "tiff", "ico"] }
+# GIFの解釈（src/decode/gif.rs）: アニメーションの補助プロセスのフレーム列と、静止画の補助プロセスの
+# キャンバスの寸法・先頭フレーム。imageクレートが使う版と同じ。フレームの合成は自前で行う。
+gif = "0.14"
+# AVIF・HEIC・HEIFの復号（静止画の補助プロセス）。配布物は1.17系を同梱するので、そのAPIに限る。
+libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
+# ICNSが含むJPEG 2000の画像を復号する（src/decode/icon.rs）。純Rustで、システムライブラリは
+# 要らない。imageクレートのデコーダーとして使う。版を固定する。src/decode/icon.rsが、このデコーダーと
+# 同じ読み方でヘッダーを検査している（更新するときの確認は docs/architecture.md を参照）。
+hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["image", "simd"] }
+# JPEG XLを復号する（libjxl/jxl-rs。src/decode/jxl.rs）。純Rustで、システムライブラリは要らない。
+# 確保する量は補助プロセスの資源制限で抑えるので、デコーダーの確保のしかたには依存しない。版に
+# 依存するのは、エラーの種類の写し方（ImageSizeTooLargeを上限のエラーにする）、sample_limitの
+# 意味、APIの形で、どれもコンパイルとテストで確かめられる。
+jxl = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
+# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8193とは
+# Cの公開ヘッダーが同一。0.9.7はthread_safeなしではPDFiumを初期化しないため使わない
+# （docs/pdf-support.md）。
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# PDFの補助プロセスが、埋め込みのないフォントをfontconfigで選ぶ（src/pdf/fonts.rs）。
+# libfontconfig.so.1を実行時に読み込む（dlopen）。リンクはしないので、使えない環境ではPDFium既定の
+# 探索に戻る。GPUI 0.3.0はfontconfigを呼ばない（文字はcosmic-textで扱う）。依存のzed-font-kitは
+# このクレートをdlopenなしで持つが、fontconfigを使う部分（featureの `source`）を有効にしていないので、
+# ワークスペースのfeatureの統合でdlopenになっても影響しない。
+yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+
+[dev-dependencies]
+# テストで、PDFの役割の補助プロセスの中から制限を確かめる（sandbox::probe）。
+nagame-helper = { path = "../helper", features = ["probe"] }
+# テストで、合成のGIFを作り（GifEncoder）、自前の合成をimageクレートのGIFの復号と比べる。
+image = { version = "0.25", default-features = false, features = ["gif"] }
+
+[[bin]]
+name = "decode-bench"
+path = "src/bin/decode-bench.rs"
+test = false

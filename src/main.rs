@@ -5,11 +5,10 @@ mod animation;
 mod bindings;
 mod compare;
 mod compare_ui;
-mod decoder;
 mod diff;
-mod heap;
+mod failure;
+mod helpers;
 mod i18n;
-mod icon;
 mod memory;
 mod menu_ui;
 mod model;
@@ -19,6 +18,7 @@ mod resample;
 mod scrollbar;
 mod settings;
 mod settings_ui;
+mod still;
 #[cfg(feature = "ui-smoke")]
 mod ui_smoke;
 mod viewer_io;
@@ -150,6 +150,11 @@ struct Viewer {
     pages: usize,
     /// 表示中の画像がPDFのページなら、その情報。
     pdf: Option<pipeline::PdfPage>,
+    /// 表示中の画像ファイルの形式と元の寸法（補助プロセスが調べた値。情報画面に出す）。
+    source: Option<pipeline::Source>,
+    /// 補助プロセス（静止画・PDF）のクライアント。読み込みのワーカー・比較の読み込み・情報画面・
+    /// 表示解像度の描き直し・保存・一覧の解決と共有する。
+    helpers: Arc<helpers::Helpers>,
     settings: Settings,
     /// 設定画面で編集中の値。保存するまでsettingsへ反映しない。
     settings_draft: Option<Settings>,
@@ -183,6 +188,9 @@ struct Viewer {
     /// `render` が呼ばれた回数。テストが、要求した再描画が実際に行われたことを確かめる。
     #[cfg(feature = "ui-smoke")]
     frames: u64,
+    /// 最後に `render` が呼ばれた時刻。待ちの時間切れのときに、描画が止まっていたかを出す。
+    #[cfg(feature = "ui-smoke")]
+    last_frame: Instant,
 }
 
 impl Viewer {
@@ -200,10 +208,13 @@ impl Viewer {
         i18n::activate(settings.language);
         memory::set_limit_mib(settings.memory_limit_mib);
         memory::start_monitor();
+        // 補助プロセスを、最初の画像を待たずに起動しておく（libheifの読み込みを隠す）。
+        let helpers = Arc::new(helpers::Helpers::new());
+        helpers.start();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let ledger = Arc::new(memory::Ledger::default());
-        let (requests, responses) = pipeline::worker(ledger.clone());
+        let (requests, responses) = pipeline::worker(ledger.clone(), helpers.clone());
         let mut viewer = Self {
             focus,
             album: Album::default(),
@@ -246,6 +257,8 @@ impl Viewer {
             notice: None,
             pages: 1,
             pdf: None,
+            source: None,
+            helpers,
             settings,
             settings_draft: None,
             settings_tab: settings_ui::Tab::Navigation,
@@ -268,6 +281,8 @@ impl Viewer {
             probes: Default::default(),
             #[cfg(feature = "ui-smoke")]
             frames: 0,
+            #[cfg(feature = "ui-smoke")]
+            last_frame: Instant::now(),
         };
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_state.record(
@@ -333,6 +348,7 @@ impl Viewer {
             self.retired.push(image);
         }
         self.pdf = None;
+        self.source = None;
         self.live_dirty = true;
         self.release_later(held);
     }
@@ -381,10 +397,12 @@ impl Viewer {
         self.live_dirty = false;
         let images: Vec<_> = self.live_images().collect();
         self.ledger.replace(memory::Holder::Viewer, images);
+        // 画像以外の保持量: 比較モードの不一致度と、補助プロセス（静止画・PDF）との転送バッファー。
         self.ledger.set_other(
             self.compare
                 .as_ref()
-                .map_or(0, compare::Session::other_bytes),
+                .map_or(0, compare::Session::other_bytes)
+                + self.helpers.transfer_bytes(),
         );
         // 画面に残る画像を台帳へ反映してから、キャッシュを削る（例えば逐次デコードへ
         // 移ったばかりのGIFは、先頭と現在のチャンクだけを持つ）。
@@ -396,6 +414,8 @@ impl Viewer {
     fn refresh_budget(&mut self) {
         self.budget = memory::current(self.ledger.held());
         self.budget_at = Instant::now();
+        let base = memory::base();
+        self.helpers.set_budget(&self.budget, &base);
     }
 
     /// メモリー逼迫の通知に段階的に応じ、逼迫が収まったら戻す。
@@ -412,7 +432,11 @@ impl Viewer {
             if let Some(player) = &mut self.player
                 && (self.pressure_level >= 2 || player.decoding())
             {
-                player.reduce(limits, &mut self.retired);
+                player.reduce(&self.helpers, limits, &mut self.retired);
+                // 逐次デコードへ移るために始めた復号スレッドも、ワーカーが次のGIFを始めるときに止める。
+                if let Some(stopper) = player.stopper() {
+                    self.requests.playing(stopper);
+                }
             }
             if self.pressure_level >= 2 {
                 self.resampling.disable(true, &mut self.retired);
@@ -420,9 +444,10 @@ impl Viewer {
                     session.reduce(&mut self.retired);
                 }
             }
-            // PDFの補助プロセスは、段階1で開いている文書を閉じ、段階2で停止して内部の
-            // メモリーを返す（次の要求で起動し直す）。
-            pdf::trim(self.pressure_level >= 2);
+            // 補助プロセス（静止画・PDF）は、転送バッファーを手放して停止し、内部のメモリーを返す
+            // （次の要求で起動し直す。手放したバッファーのマッピングを持ち続けさせないため、段階1
+            // でも止める）。
+            self.helpers.trim();
             self.notice = Some(tr!("memory-reduced"));
             self.live_dirty = true;
             self.release_at = Some(Instant::now() + Duration::from_millis(500));
@@ -471,10 +496,11 @@ impl Viewer {
         let settings = self.settings.clone();
         // 設定が無効なら、組になる画像を探さない（ディレクトリーを走査しない）。
         let detect = request == compare::Request::Detect && settings.compare_on_open;
+        let helpers = self.helpers.clone();
         self.resolve(
-            move || {
+            move |_| {
                 let folder = path.is_dir();
-                let mut album = Album::open_selected(&path)?;
+                let mut album = Album::open_selected(&path, &helpers.pdf)?;
                 album.sort(&settings);
                 if folder {
                     album.index = 0;
@@ -495,17 +521,20 @@ impl Viewer {
 
     fn resolve_album(
         &mut self,
-        work: impl FnOnce() -> Result<Album, String> + Send + 'static,
+        work: impl FnOnce(&dyn Fn() -> bool) -> Result<Album, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.resolve(move || Ok((work()?, None)), cx);
+        self.resolve(move |superseded| Ok((work(superseded)?, None)), cx);
     }
 
     /// 背景で一覧を作って表示する。組も返れば、続けて比較に入る（組を読む間は通常の表示で、
-    /// 読めなければそのまま残る）。
+    /// 読めなければそのまま残る）。workには、別の操作に置き換えられたらtrueを返す判定を渡す
+    /// （待つ必要のなくなった補助プロセスの仕事をやめるため）。
     fn resolve(
         &mut self,
-        work: impl FnOnce() -> Result<(Album, Option<compare::Pair>), String> + Send + 'static,
+        work: impl FnOnce(&dyn Fn() -> bool) -> Result<(Album, Option<compare::Pair>), String>
+        + Send
+        + 'static,
         cx: &mut Context<Self>,
     ) {
         // 通常の表示では、別の画像へ移るので待っている比較の組の検出・読み込みを中止する。
@@ -516,10 +545,13 @@ impl Viewer {
         self.generation += 1;
         let generation = self.generation;
         self.requests.cancel(generation);
+        let superseded = self.requests.superseded(generation);
         self.boundary = None;
         self.loading = true;
         self.error = None;
-        let task = cx.background_executor().spawn(async move { work() });
+        let task = cx
+            .background_executor()
+            .spawn(async move { work(&superseded) });
         cx.spawn(async move |viewer, cx| {
             let result = task.await;
             let _ = viewer.update(cx, |this, cx| {
@@ -600,11 +632,7 @@ impl Viewer {
                     vec![]
                 },
                 reload: std::mem::take(&mut self.force_reload),
-                second: if self.settings.manga {
-                    self.album.entries.get(self.album.index + 1).cloned()
-                } else {
-                    None
-                },
+                second: self.album.second(self.settings.manga).cloned(),
                 rtl: self.settings.right_to_left,
                 landscape_single: self.settings.landscape_single,
             })
@@ -722,10 +750,11 @@ impl Viewer {
         let generation = self.generation;
         let active = self.compare_generation.clone();
         let budget = self.budget;
+        let helpers = self.helpers.clone();
         self.pending_compare = Some(compare_generation);
         self.notice = Some(tr!("compare-loading"));
         let task = cx.background_executor().spawn(async move {
-            let loaded = compare::load(&pair, budget, || {
+            let loaded = compare::load(&pair, budget, &helpers.still, || {
                 active.load(Ordering::Relaxed) != compare_generation
             });
             (pair, loaded)
@@ -783,6 +812,17 @@ impl Viewer {
     /// 比較中の組を読み直す（VRTを再実行した後の確認）。
     fn reload_compare(&mut self, cx: &mut Context<Self>) {
         if let Some(pair) = self.compare.as_ref().map(|session| session.pair.clone()) {
+            // 組の画像で記録した異常終了・時間切れを消す（通常の再読み込みと同じ）。
+            for path in [
+                Some(&pair.baseline),
+                Some(&pair.current),
+                pair.diff.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.helpers.forget(path);
+            }
             self.start_compare(pair, cx);
         }
     }
@@ -835,6 +875,7 @@ impl Viewer {
                     self.clear_image();
                     self.image = Some(decoded.image.clone());
                     self.pdf = decoded.pdf.clone();
+                    self.source = decoded.source.clone();
                     self.view.fit_upscale = self.fit_upscale();
                     let now = Instant::now();
                     self.player = decoded.animation.as_ref().map(|a| match &a.motion {
@@ -851,7 +892,7 @@ impl Viewer {
                     if std::env::var_os("NAGAME_PROFILE").is_some() {
                         eprintln!(
                             "load {} ms cached={} animation={}",
-                            response.elapsed_ms,
+                            response.elapsed.as_millis(),
                             response.cached,
                             self.player.is_some()
                         );
@@ -886,10 +927,12 @@ impl Viewer {
             self.publish_live();
             if std::env::var_os("NAGAME_PROFILE").is_some() {
                 eprintln!(
-                    "memory: held {} MiB, budget {} MiB, pdf helper {} MiB, animation {}",
+                    "memory: held {} MiB, budget {} MiB, still helper {} MiB, animation helper {} MiB, pdf helper {} MiB, animation {}",
                     self.ledger.held() / memory::MIB,
                     self.budget.total / memory::MIB,
-                    pdf::helper_rss() / memory::MIB,
+                    self.helpers.still.helper_rss() / memory::MIB,
+                    self.helpers.animation.helper_rss() / memory::MIB,
+                    self.helpers.pdf.helper_rss() / memory::MIB,
                     match &self.player {
                         Some(p) if p.streaming() => "streaming",
                         Some(p) if p.clip().is_some() => "resident",
@@ -904,7 +947,7 @@ impl Viewer {
         if self.release_at.is_some_and(|at| Instant::now() >= at) {
             self.release_at = None;
             cx.background_executor()
-                .spawn(async { memory::release_free_memory() })
+                .spawn(async { nagame_helper::release_free_memory() })
                 .detach();
         }
         if self.slide
@@ -1054,15 +1097,17 @@ impl Viewer {
             | Command::Parent => {
                 let album = self.album.clone();
                 let settings = self.settings.clone();
+                let helpers = self.helpers.clone();
                 self.resolve_album(
-                    move || {
+                    move |_| {
                         let previous =
                             matches!(command, Command::PreviousFolder | Command::PreviousSibling);
                         let mut target = match command {
-                            Command::Parent => album.parent(),
+                            Command::Parent => album.parent(&helpers.pdf),
                             _ => album.folder(
                                 if previous { -1 } else { 1 },
                                 matches!(command, Command::PreviousSibling | Command::NextSibling),
+                                &helpers.pdf,
                             ),
                         }?;
                         target.sort(&settings);
@@ -1114,15 +1159,21 @@ impl Viewer {
                     if direction < 0 && self.settings.manga {
                         let mut album = self.album.clone();
                         let landscape_single = self.settings.landscape_single;
+                        let helpers = self.helpers.clone();
                         self.resolve_album(
-                            move || {
+                            move |superseded| {
                                 // 見開きでは2ページ戻る。横長のページは単独で表示するので、
-                                // 戻る先の2ページに横長があれば1ページだけ戻る。
+                                // 戻る先の2ページに横長があれば1ページだけ戻る。別の操作に
+                                // 置き換えられたら、調べるのをやめる。
                                 let mut step = 2.min(album.index);
                                 if landscape_single {
                                     for offset in 1..=step {
-                                        let [w, h] =
-                                            album.entries[album.index - offset].proportions()?;
+                                        let [w, h] = album.entries[album.index - offset]
+                                            .proportions(
+                                                &helpers.still,
+                                                still::Class::Open,
+                                                superseded,
+                                            )?;
                                         if w > h {
                                             step = 1;
                                             break;
@@ -1189,11 +1240,12 @@ impl Viewer {
                 self.force_reload = true;
                 if self.album.document {
                     // PDFは文書を開き直し、表示中のページを保つ。異常終了・時間切れの記録も消す。
-                    pdf::forget(&self.album.directory);
+                    self.helpers.forget(&self.album.directory);
                     let (path, index) = (self.album.directory.clone(), self.album.index);
+                    let helpers = self.helpers.clone();
                     self.resolve_album(
-                        move || {
-                            let mut album = Album::open(&path)?;
+                        move |_| {
+                            let mut album = Album::open(&path, &helpers.pdf)?;
                             album.index = index.min(album.entries.len().saturating_sub(1));
                             Ok(album)
                         },
@@ -1205,6 +1257,16 @@ impl Viewer {
                             .then(|| self.album.directory.clone())
                     })
                 {
+                    // 表示しようとする画像（見開きでは読み込みの要求と同じ規則の2ページ。2ページ目
+                    // だけが失敗して1ページも表示できていなくても）で記録した異常終了・時間切れを消す。
+                    for entry in self
+                        .album
+                        .current()
+                        .into_iter()
+                        .chain(self.album.second(self.settings.manga))
+                    {
+                        self.helpers.forget(&entry.path);
+                    }
                     self.open(path, cx);
                 }
             }
@@ -1393,9 +1455,10 @@ impl Viewer {
     fn continue_to_folder(&mut self, direction: isize, cx: &mut Context<Self>) {
         let album = self.album.clone();
         let settings = self.settings.clone();
+        let helpers = self.helpers.clone();
         self.resolve_album(
-            move || {
-                let mut target = album.folder(direction, false)?;
+            move |_| {
+                let mut target = album.folder(direction, false, &helpers.pdf)?;
                 target.sort(&settings);
                 target.index = if direction < 0 {
                     target.entries.len().saturating_sub(1)
@@ -1427,7 +1490,7 @@ impl Viewer {
         self.settings_draft = None;
         self.settings_error = None;
         self.resolve_album(
-            move || {
+            move |_| {
                 let mut album = album;
                 album.sort(&sorting);
                 Ok(album)
@@ -1558,6 +1621,7 @@ impl Render for Viewer {
         {
             self.probes.borrow_mut().clear();
             self.frames += 1;
+            self.last_frame = Instant::now();
         }
         let area = self.area(window);
         self.view.clamp(self.dimensions, area);
@@ -1619,7 +1683,7 @@ impl Render for Viewer {
                     target,
                     algorithm,
                     self.budget.resample,
-                    vector.as_ref(),
+                    vector.as_ref().map(|vector| (vector, &self.helpers)),
                     &mut self.retired,
                 )
             } else {
@@ -1948,16 +2012,12 @@ impl Render for Viewer {
     }
 }
 
-/// JPEG XLの復号が確保する量に上限を付ける（`heap::Meter`）。ほかの確保はそのまま通す。
-#[global_allocator]
-static HEAP: heap::Capped = heap::Capped;
-
 fn main() {
-    // PDFの補助プロセスとして起動された場合は、GPUIを初期化せずにその処理だけを行う。
-    if let Some(code) = pdf::helper_main() {
+    // 補助プロセスとして起動された場合は、GPUIを初期化せずにその処理だけを行う。
+    if let Some(code) = nagame_codec::helper_main() {
         std::process::exit(code);
     }
-    memory::tune_allocator();
+    nagame_helper::tune_allocator();
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // ヘルプと、ウィンドウを開く前のエラーにも保存した言語の指定を使う（Viewer::newでも設定を
     // 読み直して適用する）。
