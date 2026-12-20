@@ -90,7 +90,7 @@ fn probe_role() -> i32 {
 }
 
 /// うそをつく補助プロセス（乗っ取られたものの代わり）。n回目の「調べる」に(1＋n)×1と答え、書かせる
-/// 要求には、頼まれた寸法の白い画素を書く。
+/// 要求には、頼まれた寸法の白い画素を書く。見分ける要求には、調べる要求の応答で答える。
 fn liar_role() -> i32 {
     let Some(connection) = Connection::accept() else {
         return 2;
@@ -110,6 +110,12 @@ fn liar_role() -> i32 {
                     height: 1,
                 }
             }
+            // 見分ける要求には、調べる要求の応答で答える。
+            (Request::Identify, _) => Response::Probed {
+                format: "PNG".into(),
+                width: 1,
+                height: 1,
+            },
             (
                 Request::Decode {
                     width,
@@ -305,6 +311,68 @@ fn every_format_decodes_to_bgra_through_the_helper() {
     assert_eq!(bgra(&decoded, 4, 2), [250, 20, 10, 96]);
     // 補助プロセスが測った復号の時間は、計測のログにだけ使う（0でもよい）。
     assert!(decoded.micros < 60_000_000);
+    // 拡張子のない写し: 見分ける要求で画像になり、拡張子の手がかりなしでも、拡張子のあるファイルと
+    // 同じ形式名・画素に復号される（対応形式はどれも中身で判定できる）。
+    let named = files
+        .iter()
+        .map(|(path, ..)| path.clone())
+        .chain([ico, jxl, icns]);
+    for path in named {
+        let extension = path.extension().unwrap().to_str().unwrap();
+        let bare = folder.join(format!("bare-{extension}"));
+        std::fs::copy(&path, &bare).unwrap();
+        assert_eq!(
+            client.identify(&bare, Class::Open, || false),
+            Ok(Content::Image),
+            "{extension}"
+        );
+        let (named, bare) = (
+            decode(&client, &path).unwrap(),
+            decode(&client, &bare).unwrap(),
+        );
+        assert_eq!(bare.format, named.format, "{extension}");
+        assert_eq!(bare.pixels, named.pixels, "{extension}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 見分ける要求は、拡張子によらず中身だけで決める。先頭が対応形式の識別子なら、壊れていても画像
+/// （開くと「壊れている」になる。拡張子のあるファイルと同じ）。
+#[test]
+fn identify_tells_images_pdfs_and_other_files_apart_by_contents() {
+    let client = client();
+    let folder = folder("identify");
+    for (name, contents, expected) in [
+        (
+            "broken",
+            b"\x89PNG\r\n\x1a\nnot really".as_slice(),
+            Content::Image,
+        ),
+        (
+            "document",
+            b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".as_slice(),
+            Content::Pdf,
+        ),
+        ("notes", b"just text".as_slice(), Content::Other),
+        ("empty", b"".as_slice(), Content::Other),
+        // 拡張子があっても使わない。
+        ("text.png", b"just text".as_slice(), Content::Other),
+        ("image.txt", b"\x89PNG\r\n\x1a\n".as_slice(), Content::Image),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, contents).unwrap();
+        assert_eq!(
+            client.identify(&path, Class::Open, || false),
+            Ok(expected),
+            "{name}"
+        );
+    }
+    // 待つのをやめれば、答えを待たずに失敗する。
+    assert!(
+        client
+            .identify(&folder.join("notes"), Class::Open, || true)
+            .is_err()
+    );
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -321,6 +389,10 @@ fn links_to_pseudo_files_are_not_passed_to_the_helper() {
     assert_eq!(
         client.probe(&link, LIMIT, Class::Open, || false).err(),
         Some(Failure::Io)
+    );
+    assert_eq!(
+        client.identify(&link, Class::Open, || false),
+        Err(Failure::Io)
     );
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -537,6 +609,11 @@ fn decoding_with_an_earlier_probe_returns_exactly_the_probed_size() {
     assert_eq!([probed.width, probed.height], [2, 1]);
     let decoded = liar.decode(&path, LIMIT, Class::Open, || false).unwrap();
     assert_eq!(decoded.pixels.dimensions(), (3, 1));
+    // 見分ける要求に別の種類の応答を返す補助プロセスは「壊れている」。
+    assert_eq!(
+        liar.identify(&path, Class::Open, || false),
+        Err(Failure::Corrupt(None))
+    );
     let decoded = liar
         .decode_probed(&path, LIMIT, Class::Open, || false, &probed)
         .unwrap();

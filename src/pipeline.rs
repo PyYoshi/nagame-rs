@@ -1472,7 +1472,7 @@ mod pdf_tests {
         };
         std::fs::write(&path, pdf(&[scan, drawing.clone(), drawing], false)).unwrap();
         let helpers = Arc::new(Helpers::new());
-        let album = Album::open(&path, &helpers.pdf).unwrap();
+        let album = Album::open(&path, &helpers, &|| false).unwrap();
         let (loader, results) = worker(Default::default(), helpers);
         let receive = || results.recv_timeout(Duration::from_secs(20)).unwrap();
 

@@ -1332,6 +1332,66 @@ fn image_crate_formats_outside_the_supported_ones_are_refused() {
             matches!(decode_with(&path, LIMIT), Err(Refused::Corrupt(_))),
             "{name}: decode"
         );
+        // 拡張子のないファイルの一覧にも載せない。
+        assert_eq!(
+            identify(File::open(&path).unwrap()),
+            Ok(Content::Other),
+            "{name}: identify"
+        );
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 見分ける判定は、調べる・復号と同じ中身の判定（[`detect`]）で画像を決め、拡張子の手がかりを使わない。
+/// PDFは、PDFiumと同じく `%PDF` が位置0〜1,024から始まるもの。
+#[test]
+fn identify_uses_the_contents_only_and_finds_pdf_headers_where_pdfium_looks() {
+    let folder = folder("identify");
+    let ftyp = |major: &[u8; 4]| {
+        let mut bytes = 16u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(major);
+        bytes.extend_from_slice(&[0; 4]);
+        bytes
+    };
+    let pdf_at = |offset: usize| {
+        let mut bytes = vec![b' '; offset];
+        bytes.extend_from_slice(b"%PDF-1.7\n");
+        bytes
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 4]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let cases = [
+        ("png", png.into_inner(), Content::Image),
+        ("heic", ftyp(b"heic"), Content::Image),
+        ("avif", ftyp(b"avif"), Content::Image),
+        ("jxl", vec![0xff, 0x0a, 0, 0], Content::Image),
+        ("icns", icns_file(&[(b"ic08", &jp2())]), Content::Image),
+        // MP4の動画はHEIF系ではない。
+        ("mp4", ftyp(b"isom"), Content::Other),
+        ("pdf-0", pdf_at(0), Content::Pdf),
+        ("pdf-1024", pdf_at(1024), Content::Pdf),
+        ("pdf-1025", pdf_at(1025), Content::Other),
+        ("text", b"plain text".to_vec(), Content::Other),
+        ("empty", Vec::new(), Content::Other),
+    ];
+    for (name, bytes, expected) in cases {
+        let path = folder.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(identify(File::open(&path).unwrap()), Ok(expected), "{name}");
+        // 先頭から判定できないものは、拡張子の手がかりが空なら形式が分からない（拡張子のない画像は、
+        // 見分ける判定で画像と見分けたものだけが読める）。
+        if expected != Content::Image {
+            assert!(
+                matches!(
+                    probe(File::open(&path).unwrap(), "", LIMIT, &context()),
+                    Err(Refused::Corrupt(_))
+                ),
+                "{name}"
+            );
+        }
     }
     std::fs::remove_dir_all(folder).unwrap();
 }

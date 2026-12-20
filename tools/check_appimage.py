@@ -77,6 +77,11 @@ def main():
         png(root / 'png-content.avif', 320, 240, (20, 220, 10, 255))
         shutil.copy(fixtures_directory / 'red-8.avif', root / 'avif-content.png')
         fixtures += [root / 'png-content.avif', root / 'avif-content.png']
+        # 拡張子のないファイルは、補助プロセスが中身を見分けて開く（PDFはページ列として）。
+        png(root / 'png-content', 320, 240, (20, 10, 220, 255))
+        shutil.copy(fixtures_directory / 'red-8.avif', root / 'avif-content')
+        shutil.copy(root / 'test.pdf', root / 'pdf-content')
+        fixtures += [root / 'png-content', root / 'avif-content', root / 'pdf-content']
         assert {p.suffix for p in fixtures} >= {'.avif', '.heic', '.png', '.pdf'}
         for mode, fixture in [(mode, fixture) for mode in modes for fixture in fixtures]:
             env = dict(os.environ, NAGAME_PROFILE='1', LANG='C.UTF-8', LANGUAGE='en',
