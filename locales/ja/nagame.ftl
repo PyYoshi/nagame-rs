@@ -408,6 +408,7 @@ compare-choose = 比較する
 compare-choose-current = 組になる画像が見つかりません。現在として比べる画像を選んでください
 compare-pdf = PDFは比較できません
 compare-unsupported = 比較できない形式です: { $filename }
+compare-extensionless = 拡張子のないファイルは比較できません: { $filename }
 compare-too-large = 比較する画像が大きすぎます（必要 { $required } MiB、上限 { $limit } MiB）
 compare-load-error = { $filename } を読み込めません: { $error }
 compare-unavailable = 比較モードではこの操作を使えません

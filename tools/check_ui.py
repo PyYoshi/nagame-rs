@@ -174,7 +174,8 @@ def main():
         run(source, {'NAGAME_UI_ANIMATION': '1'})
         run(source, {'NAGAME_UI_PDF': '1'})
         # 静止画の補助プロセス: 正常・壊れた画像・展開上限を超える画像・補助プロセスを異常終了させる
-        # 画像（ui-smokeのビルドだけが持つ試験用の仕組み）・正常・正常。
+        # 画像（ui-smokeのビルドだけが持つ試験用の仕組み）・正常・正常・拡張子のない画像。拡張子の
+        # ない、中身が画像でないファイル（notes）は一覧に載らない。
         stills = root / 'stills'
         stills.mkdir()
         for name in ('01.png', '05.png', '06.png'):
@@ -182,6 +183,8 @@ def main():
         (stills / '02.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'\0' * 64)
         png(stills / '03.png', 800, 800, (200, 40, 40, 255))
         (stills / '04.png').write_bytes(b'NAGAME-FAULT-INJECTION' + b'\0' * 64)
+        png(stills / '07', 40, 30, (30, 160, 90, 255))
+        (stills / 'notes').write_text('not an image\n')
         run(stills / '01.png', {'NAGAME_UI_STILL': '1'})
         # 比較モード: 基準、矩形（10×6）と離れた1画素だけ違う現在、差分画像の組。
         shots = root / 'shots'

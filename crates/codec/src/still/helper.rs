@@ -91,6 +91,17 @@ fn respond(
             };
             (response, Afterwards::ReleaseFreeMemory)
         }
+        Request::Identify => {
+            let response = match fds.into_iter().next() {
+                Some(file) => match decode::identify(File::from(file)) {
+                    Ok(content) => Response::Identified(content),
+                    Err(refused) => Response::Failed(refused),
+                },
+                None => Response::Failed(Refused::Io),
+            };
+            // 先頭の4 KiBを読むだけなので、返す空きはない。
+            (response, Afterwards::Nothing)
+        }
         Request::Decode {
             limit,
             hint,

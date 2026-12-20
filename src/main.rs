@@ -498,9 +498,9 @@ impl Viewer {
         let detect = request == compare::Request::Detect && settings.compare_on_open;
         let helpers = self.helpers.clone();
         self.resolve(
-            move |_| {
+            move |superseded| {
                 let folder = path.is_dir();
-                let mut album = Album::open_selected(&path, &helpers.pdf)?;
+                let mut album = Album::open_selected(&path, &helpers, superseded)?;
                 album.sort(&settings);
                 if folder {
                     album.index = 0;
@@ -671,6 +671,14 @@ impl Viewer {
             self.notice = Some(tr!("no-open-image"));
             return;
         };
+        // 拡張子のない画像（一覧には中身を見分けて載る）は組にしないので、相方を選ばせない。
+        if model::extensionless(&path) {
+            self.notice = Some(tr!(
+                "compare-extensionless",
+                filename = compare::file_name(&path)
+            ));
+            return;
+        }
         let compare_generation = self.next_compare_generation();
         let generation = self.generation;
         let baseline = path.clone();
@@ -1099,15 +1107,16 @@ impl Viewer {
                 let settings = self.settings.clone();
                 let helpers = self.helpers.clone();
                 self.resolve_album(
-                    move |_| {
+                    move |superseded| {
                         let previous =
                             matches!(command, Command::PreviousFolder | Command::PreviousSibling);
                         let mut target = match command {
-                            Command::Parent => album.parent(&helpers.pdf),
+                            Command::Parent => album.parent(&helpers, superseded),
                             _ => album.folder(
                                 if previous { -1 } else { 1 },
                                 matches!(command, Command::PreviousSibling | Command::NextSibling),
-                                &helpers.pdf,
+                                &helpers,
+                                superseded,
                             ),
                         }?;
                         target.sort(&settings);
@@ -1244,8 +1253,8 @@ impl Viewer {
                     let (path, index) = (self.album.directory.clone(), self.album.index);
                     let helpers = self.helpers.clone();
                     self.resolve_album(
-                        move |_| {
-                            let mut album = Album::open(&path, &helpers.pdf)?;
+                        move |superseded| {
+                            let mut album = Album::open(&path, &helpers, superseded)?;
                             album.index = index.min(album.entries.len().saturating_sub(1));
                             Ok(album)
                         },
@@ -1457,8 +1466,8 @@ impl Viewer {
         let settings = self.settings.clone();
         let helpers = self.helpers.clone();
         self.resolve_album(
-            move |_| {
-                let mut target = album.folder(direction, false, &helpers.pdf)?;
+            move |superseded| {
+                let mut target = album.folder(direction, false, &helpers, superseded)?;
                 target.sort(&settings);
                 target.index = if direction < 0 {
                     target.entries.len().saturating_sub(1)

@@ -7,10 +7,11 @@
 //! 外から待機中のスレッド数を数えるときに使う）。
 //!
 //! 常駐の補助プロセス（このバイナリーを `--helper still` で起動し直したもの）を使い、画像ごとに
-//! 寸法の取得（「調べる」だけ）と復号（調べる・書かせる・受け取る）をN回ずつ行って、それぞれの
-//! 中央値と、補助プロセスが測った復号そのものの時間の中央値を出す。最初の1回は補助プロセスの起動を
-//! 含むので、別に測って捨てる。公開のAPI（クライアント）だけを使う。復号に失敗したら、残りの画像は
-//! 測らずに終了コード1で終わる。
+//! 中身の見分け（「見分ける」。拡張子のないファイルを一覧に載せるかの判定）、寸法の取得（「調べる」
+//! だけ）と復号（調べる・書かせる・受け取る）をN回ずつ行って、それぞれの中央値と、補助プロセスが
+//! 測った復号そのものの時間の中央値を出す。最初の1回は補助プロセスの起動を含むので、別に測って
+//! 捨てる。公開のAPI（クライアント）だけを使う。見分けるか復号に失敗したら、残りの画像は測らずに
+//! 終了コード1で終わる。
 //!
 //! GIFは、続けてアニメーションの補助プロセス（`--helper animation`）からフレーム列を引く時間も測る
 //! （再生と同じく、1回にチャンク1つ＝16 MiB（16枚まで）を引き、先頭から最後まで）。1フレームあたりの
@@ -106,14 +107,22 @@ fn main() {
     if let Some(path) = paths.first() {
         let _ = client.probe(path, limit, Class::Open, || false);
     }
-    println!("image\tformat\tsize\tprobe\tdecode\thelper decode");
+    println!("image\tformat\tsize\tidentify\tprobe\tdecode\thelper decode");
     let mut gifs = Vec::new();
     for path in &paths {
+        let mut identifies = Vec::new();
         let mut probes = Vec::new();
         let mut decodes = Vec::new();
         let mut inside = Vec::new();
         let mut shape = None;
         for _ in 0..repeat {
+            let start = Instant::now();
+            let identified = client.identify(path, Class::Open, || false);
+            identifies.push(start.elapsed());
+            if let Err(failure) = identified {
+                eprintln!("{}: {failure:?} (identify)", path.display());
+                std::process::exit(1);
+            }
             let start = Instant::now();
             let probed = client.probe(path, limit, Class::Open, || false);
             probes.push(start.elapsed());
@@ -136,8 +145,9 @@ fn main() {
             gifs.push(path);
         }
         println!(
-            "{}\t{format}\t{width}×{height}\t{:?}\t{:?}\t{:?}",
+            "{}\t{format}\t{width}×{height}\t{:?}\t{:?}\t{:?}\t{:?}",
             path.display(),
+            median(identifies),
             median(probes),
             median(decodes),
             median(inside),

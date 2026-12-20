@@ -412,6 +412,7 @@ compare-choose = Compare
 compare-choose-current = No matching image was found. Choose the image to compare as the current one
 compare-pdf = PDF files cannot be compared
 compare-unsupported = This format cannot be compared: { $filename }
+compare-extensionless = Files without an extension cannot be compared: { $filename }
 compare-too-large = The images to compare are too large (needs { $required } MiB, limit { $limit } MiB)
 compare-load-error = Could not load { $filename }: { $error }
 compare-unavailable = Not available in comparison mode
