@@ -125,7 +125,9 @@ PDF対応の段階2（fontconfigによる代替フォント、補助プロセス
 
 2026-12-09の依存更新（Rust 1.100.1、PDFium `chromium/8193`、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.599.0、Cargoの依存）の後にも、`just dist-test`（単体テスト77件）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
 
-`readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18・2026-11-27・2026-12-09の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
+2026-12-20の依存更新（PDFium `chromium/8206`、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.608.0、Cargoの依存）の後にも、`just dist-test`（ワークスペースの単体テスト272件）と `just dist-check-appimage` が成功した。この日、`avif_and_heic_decode_real_encoded_images` は配布用のコンテナー（libheif 1.17）でAVIFの向きを確かめなくなった（libheif 1.18まではAV1で向きを書かないため。[開発・検証](development.md) のテストの表）。`just dist-check-appimage-host` は利用者の環境で確認する。
+
+`readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18・2026-11-27・2026-12-09・2026-12-20の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
 
 AppImageは [Smoke.Containerfile](../packaging/linux/Smoke.Containerfile) のUbuntu 24.04内で確認する。この環境にはシステムのlibheifやプラグインを導入しない。`just dist-check-appimage` は既存の実コーデックテスト（`nagame-codec` の `avif_and_heic_decode_real_encoded_images`）から8/10bit AVIF/HEICを生成し、AppImageのSHA256、展開・FUSE不要モード、同梱プラグインの構成、Xvfb＋Mesa VulkanでのGUI起動とPNG・AVIF/HEIC・PDF（スクリプトが生成する1ページの合成PDF）、拡張子と中身が違うファイル（中身がPNGの `.avif`、中身がAVIFの `.png`）の読み込み完了を検証する。ピクセル比較・入力操作の回帰テストではなく、配布物の起動とデコードの検証。
 
