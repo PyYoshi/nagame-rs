@@ -46,28 +46,28 @@
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/casey/just/1.59.0/just-1.59.0-aarch64-apple-darwin.tar.gz",
-      "checksum": "6574CEA774ED4CAE12E24B6AA11857DE33E80DAB4667CF628FD5840DF96A2A9D",
+      "id": "github_release/github.com/casey/just/1.60.0/just-1.60.0-aarch64-apple-darwin.tar.gz",
+      "checksum": "E106705404A9D8A6309378437503BC32D5E81C60AFB194996EA8079F0936DEBD",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/casey/just/1.59.0/just-1.59.0-aarch64-unknown-linux-musl.tar.gz",
-      "checksum": "23871B1702BFD550FB5F901778FD4290ECF2EE034A45A889FBE96D89B188086D",
+      "id": "github_release/github.com/casey/just/1.60.0/just-1.60.0-aarch64-unknown-linux-musl.tar.gz",
+      "checksum": "0F87F3FAA0B6DE4316E75E599543D9011476299702015191AD085870466125CA",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/casey/just/1.59.0/just-1.59.0-x86_64-apple-darwin.tar.gz",
-      "checksum": "036EAD9DF9BC31DBAE9934AE3B4236ED124D0BAFCFFD33439460AE084D5C9CB7",
+      "id": "github_release/github.com/casey/just/1.60.0/just-1.60.0-x86_64-apple-darwin.tar.gz",
+      "checksum": "B6EB1EAC785F2CDE6257B5414848E45402151B491CA1FA18DB622C7C8554EB77",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/casey/just/1.59.0/just-1.59.0-x86_64-pc-windows-msvc.zip",
-      "checksum": "9C5463E2D0974E31BEE71346AA5CBF19167DE1585A4ABC1BAE7B3B04604EA9C0",
+      "id": "github_release/github.com/casey/just/1.60.0/just-1.60.0-x86_64-pc-windows-msvc.zip",
+      "checksum": "A23FD42FF359286F4E5144C95D577C5DCDA5F8AD4087C0C57ED03178C71ADEC0",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/casey/just/1.59.0/just-1.59.0-x86_64-unknown-linux-musl.tar.gz",
-      "checksum": "409044617B6F06517C1035E55CA38C8C856FF8B650E41BC2AA1EF82D5903A23E",
+      "id": "github_release/github.com/casey/just/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz",
+      "checksum": "C8F0C3C43A4AD4061857A491DCE23427F2828F24CFF2EBB6DD8D8024BA79A131",
       "algorithm": "sha256"
     },
     {
@@ -116,8 +116,8 @@
       "algorithm": "sha256"
     },
     {
-      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.599.0/registry.yaml",
-      "checksum": "60B03E1C70778C1DA33C48F4E2BC73FC8B23AC3BC8CCF33FD2F6EF1411B202DB",
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.608.0/registry.yaml",
+      "checksum": "B4DB7C721281F78043193FBE0200E832D93C4B56F63798A6BC1EFAE211ED8763",
       "algorithm": "sha256"
     }
   ]

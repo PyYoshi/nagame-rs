@@ -34,8 +34,8 @@ extract the AppImage with `--appimage-extract`, replace the library in
 
 ## PDFium
 
-`usr/lib/libpdfium.so` in the AppDir is the prebuilt PDFium 160.0.8193.0
-(`chromium/8193`, without V8/XFA) from bblanchon/pdfium-binaries, pinned by URL
+`usr/lib/libpdfium.so` in the AppDir is the prebuilt PDFium 161.0.8206.0
+(`chromium/8206`, without V8/XFA) from bblanchon/pdfium-binaries, pinned by URL
 and SHA256 in `nagame/packaging/linux/pdfium.json` (also recorded in
 `build-info.json`). PDFium is BSD-3-Clause/Apache-2.0; its own and its bundled
 third-party notices are in `licenses/third-party/pdfium/`. `just pdfium` (or
@@ -44,8 +44,8 @@ third-party notices are in `licenses/third-party/pdfium/`. `just pdfium` (or
 Nagame loads PDFium only in its PDF helper process, from `../lib/libpdfium.so`
 relative to the executable or from the absolute path in `NAGAME_PDFIUM_LIBRARY`.
 A replacement must provide the PDFium API that Nagame is built against
-(pdfium-render's `pdfium_8125` feature; the public C headers of `chromium/8193`
-are identical to it); replace the file in an extracted AppDir as above.
+(pdfium-render's `pdfium_8125` feature; the public C headers of `chromium/8206`
+declare the same functions); replace the file in an extracted AppDir as above.
 
 ## AppImage runtime
 

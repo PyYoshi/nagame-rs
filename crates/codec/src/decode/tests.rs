@@ -529,7 +529,11 @@ fn avif_and_heic_decode_real_encoded_images() {
         assert!(color[3].abs_diff(96) <= 4, "alpha={}", color[3]);
         // 末尾まで動かした記述子でも先頭から読む（読み取り位置の共有）。
         assert_eq!(sizes_from_the_end(&path), [32, 24]);
-        // コンテナーの向き（irot・imir）を反映した寸法で調べ、復号する。
+        // コンテナーの向き（irot・imir）を反映した寸法で調べ、復号する。libheif 1.18までは、AV1で
+        // 符号化した寸法が入力と同じとき向きを書かない（`encode_image_as_av1` の中で `clap` を足す
+        // 分岐の内側にある。1.19.0から全形式の共通の経路で書く）。配布物が同梱するのは1.17なので、
+        // そのときだけ向きのないAVIFを認め、回さない寸法を期待する。向きがあってもなくても、調べた
+        // 寸法と復号した寸法は一致する。
         if bits == 8 {
             let mut options = EncodingOptions::new().unwrap();
             options.set_image_orientation(ImageOrientation::Rotate90Cw);
@@ -539,10 +543,21 @@ fn avif_and_heic_decode_real_encoded_images() {
                 .unwrap();
             let turned = folder.join(format!("turned.{extension}"));
             context.write_to_file(turned.to_str().unwrap()).unwrap();
+            let rotated = std::fs::read(&turned)
+                .unwrap()
+                .windows(4)
+                .any(|window| window == b"irot");
+            let unwritten = extension == "avif" && lib.version() < [1, 19, 0];
+            assert!(
+                rotated || unwritten,
+                "{extension} without irot (libheif {:?})",
+                lib.version()
+            );
+            let expected = if rotated { [24, 32] } else { [32, 24] };
             let probed = probed(&turned).unwrap();
-            assert_eq!([probed.width, probed.height], [24, 32]);
+            assert_eq!([probed.width, probed.height], expected, "{extension}");
             let red = decoded(&turned);
-            assert_eq!([red.width, red.height], [24, 32]);
+            assert_eq!([red.width, red.height], expected, "{extension}");
             assert!(pixel(&red, 3, 20)[0] > 180);
         }
         // 拡張子が別の形式でも、中身からlibheifで復号する。

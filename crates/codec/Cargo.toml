@@ -41,8 +41,8 @@ jxl = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # PDFのページ描画。補助プロセスだけがPDFiumを動的ロードする。APIのfeatureはPDFium本体の版
-# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8193とは
-# Cの公開ヘッダーが同一。0.9.7はthread_safeなしではPDFiumを初期化しないため使わない
+# （packaging/linux/pdfium.json）と一緒に固定する。0.9.6の最新featureは8125で、本体の8206とは
+# Cの関数の宣言が同一。0.9.7・0.9.8はthread_safeなしではPDFiumを初期化しないため使わない
 # （docs/pdf-support.md）。
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
 
