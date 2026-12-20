@@ -7,7 +7,7 @@
 use crate::memory::Budget;
 
 pub use nagame_codec::Class;
-pub use nagame_codec::still::{Client, Decoded, Probed};
+pub use nagame_codec::still::{Client, Content, Decoded, Probed};
 
 /// 補助プロセスの並列度の上限。JPEG XLの並列実行は1本あたりVmDataを約3.3 MiB、AV1のデコーダーは
 /// 約1.2 MiB使い（RLIMIT_DATAに数えられる）、「展開上限×4＋256 MiB」の余裕に収める。1枚の復号で

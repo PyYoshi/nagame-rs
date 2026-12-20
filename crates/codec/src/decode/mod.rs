@@ -104,9 +104,21 @@ enum Kind {
 
 /// 拡張子ではなく中身から形式を判定する。ダウンロードした画像には、拡張子と中身が違うもの
 /// （中身がWebPの `.avif` など）がある。中身から判定できない場合だけ拡張子（hint。小文字）を使う。
-/// 読む前と後にファイルの先頭へ戻す（本体は「調べる」と「書かせる」に同じファイルの記述（OFD）を
-/// 渡すので、読む位置は前の要求が進めたところにある）。
 fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
+    let head = head(file)?;
+    Ok(detect(&head).unwrap_or(match hint {
+        "jxl" => Kind::Jxl,
+        "avif" => Kind::Heif("AVIF"),
+        "heic" => Kind::Heif("HEIC"),
+        "heif" | "hif" => Kind::Heif("HEIF"),
+        _ => Kind::Image(None),
+    }))
+}
+
+/// 形式の判定に使う先頭（[`HEAD`] バイトまで）を読む。読む前と後にファイルの先頭へ戻す（本体は
+/// 「調べる」と「書かせる」に同じファイルの記述（OFD）を渡すので、読む位置は前の要求が進めた
+/// ところにある）。
+fn head(file: &mut File) -> Result<Vec<u8>, Refused> {
     let mut head = Vec::new();
     file.seek(SeekFrom::Start(0))?;
     file.by_ref().take(HEAD).read_to_end(&mut head)?;
@@ -115,29 +127,60 @@ fn sniff(file: &mut File, hint: &str) -> Result<Kind, Refused> {
     if head.starts_with(FAULT) {
         std::process::abort();
     }
-    if let Some(name) = heif::name(&head) {
-        return Ok(Kind::Heif(name));
+    Ok(head)
+}
+
+/// 先頭のバイト列だけから判定した、対応形式の種類。判定できなければNone（拡張子は使わない）。
+fn detect(head: &[u8]) -> Option<Kind> {
+    if let Some(name) = heif::name(head) {
+        return Some(Kind::Heif(name));
     }
     if head.starts_with(icon::ICNS) {
-        return Ok(Kind::Icns);
+        return Some(Kind::Icns);
     }
-    if jxl::signature(&head) {
-        return Ok(Kind::Jxl);
+    if jxl::signature(head) {
+        return Some(Kind::Jxl);
     }
     // imageクレートが中身から判定した形式も、対応形式（[`IMAGE_FORMATS`]）の外なら判定できなかった
     // ものとして扱う（拡張子で決め、そこでも対応形式の外なら断る。[`image_format`]）。
-    if let Some(format) = image::guess_format(&head)
+    image::guess_format(head)
         .ok()
         .filter(|format| image_format_name(*format).is_some())
+        .map(|format| Kind::Image(Some(format)))
+}
+
+/// 中身を見分けた結果（`identify`）。本体は拡張子のないファイルを、これで一覧に載せるか・PDFとして
+/// 開くかを決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Content {
+    /// 中身から判定できる対応形式の画像（壊れていても、先頭が対応形式の識別子なら画像）。
+    Image,
+    /// PDF（`%PDF` が位置0〜1,024から始まる。PDFiumがヘッダーを探す範囲）。
+    Pdf,
+    /// どちらでもない。
+    Other,
+}
+
+/// PDFのヘッダー（`%PDF`）が始まってよい位置の最大。PDFiumも位置0からここまでを探す（前に余分な
+/// バイトが付いたファイルも開ける。`CPDF_Parser::GetHeaderOffset`）。
+const PDF_HEADER_WITHIN: usize = 1024;
+
+/// 拡張子を使わず、先頭のバイト列だけから、対応形式の画像か、PDFか、どちらでもないかを見分ける
+/// （寸法も画素も読まない）。画像の判定は、調べる・復号と同じ [`detect`]。拡張子のない画像を
+/// 調べる・復号するときも拡張子の手がかりは空なので、ここで画像と見分けたものだけが中身の形式で
+/// 読める。
+pub(crate) fn identify(mut file: File) -> Result<Content, Refused> {
+    let head = head(&mut file)?;
+    Ok(if detect(&head).is_some() {
+        Content::Image
+    } else if head
+        .windows(4)
+        .take(PDF_HEADER_WITHIN + 1)
+        .any(|window| window == b"%PDF")
     {
-        return Ok(Kind::Image(Some(format)));
-    }
-    Ok(match hint {
-        "jxl" => Kind::Jxl,
-        "avif" => Kind::Heif("AVIF"),
-        "heic" => Kind::Heif("HEIC"),
-        "heif" | "hif" => Kind::Heif("HEIF"),
-        _ => Kind::Image(None),
+        Content::Pdf
+    } else {
+        Content::Other
     })
 }
 

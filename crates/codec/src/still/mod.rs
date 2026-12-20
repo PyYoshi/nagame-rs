@@ -3,7 +3,8 @@
 //! 受け取る。画素は本体が作る転送バッファーで、収まらない画像は帯に分けて運ぶ。
 //! 設計はdocs/decode-isolation.mdを参照。
 //!
-//! 1件の仕事はレーンの中の会話で、次の順に行う。
+//! 1件の仕事はレーンの中の会話で、次の順に行う（拡張子のないファイルを一覧に載せるかを決める
+//! **見分ける**（`Request::Identify`。[`Client::identify`]）は、それだけで1件の仕事）。
 //!
 //! 1. **調べる**（[`Request::Probe`]。ファイルの記述子を付ける）: 補助プロセスは形式を判定して
 //!    ヘッダーを読み、形式名と、向きを反映した寸法を返す。記述子は読んだら閉じる。寸法だけが要る
@@ -20,6 +21,7 @@ mod helper;
 #[cfg(test)]
 mod tests;
 
+pub use crate::decode::Content;
 use crate::{
     Failure,
     client::{RoleClient, no_descriptors},
@@ -147,6 +149,9 @@ fn settings(data_limit: u64, transfer_limit: u64, parallelism: usize) -> Setting
 enum Request {
     /// 形式と、向きを反映した寸法を調べる（ファイルの記述子を付ける）。
     Probe { limit: u64, hint: String },
+    /// 拡張子を使わず、先頭のバイト列だけで、対応形式の画像か、PDFか、どちらでもないかを見分ける
+    /// （ファイルの記述子を付ける。寸法も画素も読まない）。
+    Identify,
     /// width×heightのBGRAに復号した出力の、帯bandを転送バッファーの先頭へ書く。`offset` が0の帯は
     /// ファイルの記述子と転送バッファーの記述子を付け（この順）、そこで復号する。続きの帯は転送
     /// バッファーの記述子だけを付け、復号した出力から写す（[`Band`]）。
@@ -161,6 +166,8 @@ enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
+    /// 見分けた結果。
+    Identified(Content),
     /// 形式名と、向きを反映した寸法。
     Probed {
         format: String,
@@ -266,6 +273,24 @@ impl Client {
         self.call(path, class, cancelled, move |exchange| {
             exchange.set_data_limit(data_limit(limit));
             probe(exchange, hint, limit, timeout)
+        })
+    }
+
+    /// pathの中身を、拡張子を使わずに先頭のバイト列だけで見分ける（対応形式の画像・PDF・どちらでも
+    /// ない）。拡張子のないファイルを一覧に載せるか・PDFとして開くかを決めるのに使う。展開しないので
+    /// メモリー上限のソフトリミットは下げない（仕事の最初の要求でハードリミットに戻る。下げると、前の
+    /// 復号で確保したメモリーを抱えた補助プロセスが落ちうる）。cancelledがtrueになったら待つのを
+    /// やめる。
+    pub fn identify(
+        &self,
+        path: &Path,
+        class: Class,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Content, Failure> {
+        let timeout = self.probe_timeout;
+        self.call(path, class, cancelled, move |exchange| {
+            let (response, fds) = exchange.call(&Request::Identify, timeout, SMALL_MESSAGE)?;
+            identified(response, fds)
         })
     }
 
@@ -491,7 +516,18 @@ fn probed(response: Response, fds: Vec<OwnedFd>, limit: u64) -> Result<Probed, F
             })
         }
         Response::Failed(failure) => Err(refused(failure, limit)),
-        Response::Decoded { .. } => Err(Failure::Corrupt(None)),
+        Response::Decoded { .. } | Response::Identified(_) => Err(Failure::Corrupt(None)),
+    }
+}
+
+/// 見分ける要求の応答を検査する。
+fn identified(response: Response, fds: Vec<OwnedFd>) -> Result<Content, Failure> {
+    no_descriptors(&fds)?;
+    match response {
+        Response::Identified(content) => Ok(content),
+        Response::Failed(Refused::Io) => Err(Failure::Io),
+        // 先頭を読んで比べるだけなので、読めない以外の失敗は名乗れない。
+        _ => Err(Failure::Corrupt(None)),
     }
 }
 

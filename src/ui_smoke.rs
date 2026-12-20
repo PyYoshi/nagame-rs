@@ -673,6 +673,55 @@ async fn still_check(
         still.helper_rss() / memory::MIB,
         still.transfer_bytes() / memory::MIB
     );
+    // 拡張子のない画像は、補助プロセスが中身を見分けて一覧に載せる（中身が画像でない `notes` は
+    // 載らない）。形式名も中身から決まる。
+    handle
+        .read_with(cx, |v, _| {
+            let names: Vec<_> = v
+                .album
+                .entries
+                .iter()
+                .map(|entry| entry.path.file_name().unwrap().to_string_lossy())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "01.png", "02.png", "03.png", "04.png", "05.png", "06.png", "07"
+                ]
+            );
+        })
+        .unwrap();
+    key(handle, cx, "right");
+    wait_for(handle, cx, executor, "the extensionless image", |v| {
+        shown("07")(v) && v.image.is_some()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.error.is_none(), "{:?}", v.error);
+            assert_eq!(
+                v.source,
+                Some(crate::pipeline::Source {
+                    format: "PNG".into(),
+                    size: [40, 30],
+                })
+            );
+        })
+        .unwrap();
+    // 拡張子のない画像は組にしないので、比較を始めようとしても相方を選ばせずに通知する。
+    key(handle, cx, "c");
+    handle
+        .read_with(cx, |v, _| {
+            assert!(v.compare.is_none());
+            assert_eq!(
+                v.notice,
+                Some(tr!("compare-extensionless", filename = "07"))
+            );
+        })
+        .unwrap();
+    eprintln!(
+        "PASS: an extensionless image is listed and shown by its contents, and is not compared"
+    );
     memory::override_budget(None);
 }
 
@@ -2171,7 +2220,7 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
                                 ..Settings::default()
                             };
                             v.album =
-                                crate::model::Album::open(&current, &v.helpers.pdf).unwrap();
+                                crate::model::Album::open(&current, &v.helpers, &|| false).unwrap();
                             v.album.sort(&v.settings);
                             v.album.index = 0;
                             v.load(true, cx);

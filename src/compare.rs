@@ -3,7 +3,7 @@
 //! 設計と規則の出所はdocs/compare.mdを参照。
 
 use crate::i18n::tr;
-use crate::model::{Viewport, supported};
+use crate::model::{Viewport, extensionless, supported};
 use crate::{diff, memory, pdf, resample, still};
 use gpui::{ImageId, RenderImage};
 use std::path::{Path, PathBuf};
@@ -414,6 +414,10 @@ pub fn load(
     for (_, path) in &paths {
         if pdf::is_pdf(path) {
             return Err(tr!("compare-pdf"));
+        }
+        // 拡張子のないファイルは、通常の表示では中身を見分けて開けるが、組にはしない。
+        if extensionless(path) {
+            return Err(tr!("compare-extensionless", filename = file_name(path)));
         }
         if !supported(path) {
             return Err(tr!("compare-unsupported", filename = file_name(path)));
@@ -1252,17 +1256,29 @@ mod tests {
 
     #[test]
     fn load_rejects_documents_and_unsupported_files_without_reading_them() {
-        // どちらも拡張子で判定するので、ファイルが無くても同じ結果になる。
+        // どれも拡張子で判定するので、ファイルが無くても同じ結果になる（読む前に断る）。拡張子の
+        // ないファイルは、通常の表示では中身を見分けて開けるが、組にはしない。
         let budget = memory::Budget::from_total(0);
         let helpers = crate::helpers::Helpers::new();
-        for name in ["/r/a-actual.pdf", "/r/a-actual.txt", "/r/a-actual"] {
+        for (name, key) in [
+            ("/r/a-actual.pdf", "compare-pdf"),
+            ("/r/a-actual.txt", "compare-unsupported"),
+            ("/r/a-actual", "compare-extensionless"),
+        ] {
             let pair = Pair {
-                baseline: "/r/a-expected.png".into(),
-                current: "/r/a-actual.png".into(),
-                diff: Some(name.into()),
+                baseline: name.into(),
+                current: "/r/a-expected.png".into(),
+                diff: None,
             };
-            assert!(
-                load(&pair, budget, &helpers.still, || false).is_err(),
+            let filename = file_name(Path::new(name));
+            let expected = match key {
+                "compare-pdf" => tr!("compare-pdf"),
+                "compare-unsupported" => tr!("compare-unsupported", filename = filename),
+                _ => tr!("compare-extensionless", filename = filename),
+            };
+            assert_eq!(
+                load(&pair, budget, &helpers.still, || false).err(),
+                Some(expected),
                 "{name}"
             );
         }
