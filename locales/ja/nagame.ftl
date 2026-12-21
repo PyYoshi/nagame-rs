@@ -222,6 +222,7 @@ resampling-fallback = { "    " }補間: GPU（サイズ上限）
 
 resampling-pending = { "    " }表示補間中…
 resampling-texture-limit = { "    " }補間: GPUの上限（{ $side }）に合わせて縮小
+resampling-texture-tiled = { "    " }補間: GPU（上限の{ $side }を超えるので分けて描画）
 
 empty-folder = このフォルダに画像はありません
 

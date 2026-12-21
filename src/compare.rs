@@ -356,6 +356,8 @@ pub struct Member {
     pub size: [u32; 2],
     /// このメンバーの表示用リサイズ。補間結果は `Session::retire` で退役させる。
     pub resampling: resample::State,
+    /// 元の画像がGPUのテクスチャに載らず、縮めた画像より細かく表示するときの小片。
+    pub tiles: crate::tiles::Tiles,
 }
 
 impl Member {
@@ -453,6 +455,7 @@ pub fn load(
             size: [width, height],
             image: Arc::new(RenderImage::new(vec![image::Frame::new(decoded.pixels)])),
             resampling: resample::State::default(),
+            tiles: Default::default(),
         });
     }
     let field = members[0]
@@ -772,7 +775,9 @@ impl Session {
         self.members
             .iter()
             .flat_map(|member| {
-                std::iter::once(&member.image).chain(member.resampling.ready_images())
+                std::iter::once(&member.image)
+                    .chain(member.resampling.ready_images())
+                    .chain(member.tiles.ready_images())
             })
             .chain(self.map.image())
             .chain(self.map.resampling.ready_images())
@@ -790,6 +795,11 @@ impl Session {
         self.members
             .iter()
             .find_map(|member| member.resampling.reduced)
+    }
+
+    /// 元の画像を小片で描いているメンバーがある（最後の描画で小片を描いた）。
+    pub fn tiled(&self) -> bool {
+        self.members.iter().any(|member| member.tiles.shown())
     }
 
     /// 補間の集約した状態（上限によるGPU表示、エラー、補間待ち）。差分マップの拡大は、
@@ -814,17 +824,19 @@ impl Session {
         let mut changed = false;
         for member in &mut self.members {
             changed |= member.resampling.tick(retired);
+            changed |= member.tiles.tick(retired);
         }
         changed | self.map.resampling.tick(retired)
     }
 
     /// メモリー逼迫の段階2。補間結果と差分マップの拡大結果を捨て、GPU表示に戻す。GPUの
-    /// テクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。
+    /// テクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。小片は手放す。
     pub fn reduce(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         for member in &mut self.members {
             if member.resampling.reduced.is_none() {
                 member.resampling.disable(true, retired);
             }
+            member.tiles.clear(retired);
         }
         self.map.resampling.disable(true, retired);
     }
@@ -903,6 +915,7 @@ impl Session {
     pub fn retire(mut self, retired: &mut Vec<Arc<RenderImage>>) {
         for member in &mut self.members {
             member.resampling.clear(retired);
+            member.tiles.clear(retired);
         }
         retired.extend(self.members.drain(..).map(|member| member.image));
         self.map.retire(retired);
@@ -1308,6 +1321,7 @@ mod tests {
                 )])),
                 size: *size,
                 resampling: resample::State::default(),
+                tiles: Default::default(),
             })
             .collect::<Vec<_>>();
         let field = diff::compare(
