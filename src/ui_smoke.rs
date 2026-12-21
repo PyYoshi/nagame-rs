@@ -725,6 +725,112 @@ async fn still_check(
     memory::override_budget(None);
 }
 
+/// GPUのテクスチャの上限。`NAGAME_UI_TEXTURE_LIMIT=64` で起動し、上限を超える画像（200×120）を、
+/// 上限に収めて縮めた画像（64×38）で描くこと（元の画像を描かない。倍率を変えても作り直さない）を
+/// 確かめる。続けてNagameの判定を外し、実際のGPUの上限を超える画像をGPUIに描かせて、異常終了
+/// せずにステータスバーに文言が出ることと、描かなくなれば消えることを確かめる。
+async fn texture_check(
+    handle: WindowHandle<Viewer>,
+    cx: &mut AsyncApp,
+    executor: &BackgroundExecutor,
+) {
+    use crate::{gpu_limit, i18n};
+    use std::sync::Arc;
+    let side = handle.read_with(cx, |v, _| v.texture_side).unwrap();
+    assert_eq!(side, 64, "NAGAME_UI_TEXTURE_LIMIT");
+    wait_for(handle, cx, executor, "the reduced image", |v| {
+        !v.loading && v.image.is_some() && v.resampling.ready_id().is_some()
+    })
+    .await;
+    let reduced = handle
+        .read_with(cx, |v, _| v.resampling.ready_id().unwrap())
+        .unwrap();
+    for zoom in ["fit", "+", "+", "-", "-", "-"] {
+        if zoom != "fit" {
+            key(handle, cx, zoom);
+        }
+        next_frame(handle, cx, executor).await;
+        next_frame(handle, cx, executor).await;
+        handle
+            .read_with(cx, |v, _| {
+                assert_eq!(v.resampling.reduced, Some(64), "{zoom}");
+                // 倍率によらず同じ縮めた画像（作り直さない）で、それを実際に描いている。
+                assert_eq!(v.resampling.ready_id(), Some(reduced), "{zoom}");
+                assert!(!v.resampling.pending(), "{zoom}");
+                assert_eq!(v.unshown.drawn.get(), Some(reduced), "{zoom}");
+                assert_ne!(v.image.as_ref().unwrap().id, reduced);
+                let size = v.resampling.ready_image().unwrap().size(0);
+                let size = [u32::from(size.width), u32::from(size.height)];
+                assert_eq!(size, [64, 38], "{zoom}");
+                assert!(v.unshown_shown.is_none(), "{zoom}");
+                assert!(v.unshown.get().is_none(), "{zoom}");
+            })
+            .unwrap();
+    }
+    eprintln!(
+        "PASS: images larger than the GPU texture limit are drawn reduced to fit, once for any zoom"
+    );
+
+    // 実際の上限を超える画像。Nagameの判定を外し（縮めない）、GPUIに描かせる。
+    let real = handle
+        .read_with(cx, |v, _| v.gpu_texture_side)
+        .unwrap()
+        .unwrap_or(gpu_limit::UNKNOWN);
+    let width = real + 1;
+    let previous = handle
+        .update(cx, |v, _, cx| {
+            v.texture_side = u32::MAX;
+            let pixels = image::RgbaImage::from_pixel(width, 1, image::Rgba([40, 40, 200, 255]));
+            let large = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+            let previous = v.image.replace(large);
+            v.dimensions = [width as f32, 1.];
+            cx.notify();
+            previous
+        })
+        .unwrap();
+    let expected = i18n::image_unshown([width, 1]);
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the status for an image the GPU cannot draw",
+        move |v| {
+            v.unshown_shown
+                .is_some_and(|failure| i18n::image_unshown(failure.size) == expected)
+        },
+    )
+    .await;
+    // 描き続けて失敗する間は出し続ける。
+    next_frame(handle, cx, executor).await;
+    next_frame(handle, cx, executor).await;
+    assert!(
+        handle
+            .read_with(cx, |v, _| v.unshown_shown.is_some())
+            .unwrap()
+    );
+    eprintln!(
+        "PASS: an image larger than the real GPU texture limit ({real}) is reported instead of vanishing"
+    );
+    // 描ける画像へ戻すと、文言は消える。
+    handle
+        .update(cx, |v, _, cx| {
+            v.texture_side = 64;
+            v.image = previous;
+            v.dimensions = [200., 120.];
+            cx.notify();
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the status to drop the failure",
+        |v| v.unshown_shown.is_none() && v.unshown.get().is_none(),
+    )
+    .await;
+    eprintln!("PASS: the failure leaves the status bar once the image is no longer drawn");
+}
+
 /// 記録したキャッシュにない読み込み（`pipeline::LOAD_TIMES`）の、表示する画像と先読みそれぞれの
 /// 件数・中央値・95パーセンタイル。記録は空にする。
 fn load_summary() -> String {
@@ -2147,6 +2253,13 @@ pub fn start(handle: WindowHandle<Viewer>, cx: &mut App) {
         if std::env::var_os("NAGAME_UI_STILL").is_some() {
             executor.timer(Duration::from_millis(300)).await;
             still_check(handle, cx, &executor).await;
+            let any: AnyWindowHandle = handle.into();
+            any.update(cx, |_, window, _| window.remove_window()).unwrap();
+            return;
+        }
+        if std::env::var_os("NAGAME_UI_TEXTURE").is_some() {
+            executor.timer(Duration::from_millis(300)).await;
+            texture_check(handle, cx, &executor).await;
             let any: AnyWindowHandle = handle.into();
             any.update(cx, |_, window, _| window.remove_window()).unwrap();
             return;

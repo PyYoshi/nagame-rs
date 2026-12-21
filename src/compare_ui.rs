@@ -5,7 +5,7 @@ use crate::i18n::{self, tr};
 use crate::{
     Command, Viewer,
     compare::{self, Layout},
-    diff, resample,
+    diff, gpu_limit, resample,
 };
 use gpui::{prelude::*, *};
 use std::sync::{Arc, atomic::Ordering};
@@ -602,7 +602,10 @@ impl Viewer {
             self.settings.enlarge_algorithm
         };
         // 補間の上限は、メンバーと差分マップの拡大で等分する。
-        let limit = self.budget.resample / (session.members.len() as u64 + 1);
+        let limits = resample::Limits {
+            bytes: self.budget.resample / (session.members.len() as u64 + 1),
+            side: self.texture_side,
+        };
         // 表示寸法（物理画素）。位置も物理画素へ丸め、GPUでの再補間を避ける。
         let physical = |side: f32| (side * scale * device_scale).round().max(1.);
         // 枠の左上。全メンバーをここへ同じ倍率で置き、画素を1対1に対応させる。
@@ -612,14 +615,17 @@ impl Viewer {
         });
         // 隠れているメンバーも毎フレーム準備し、切り替えたときに補間を待たせない。
         let mut images = Vec::with_capacity(session.members.len());
-        for member in &mut session.members {
+        for (index, member) in session.members.iter_mut().enumerate() {
             let target = member.size.map(|side| physical(side as f32) as u32);
-            let scaled = if self.pressure_level < 2 {
+            // テクスチャに載らない元の画像は、逼迫の段階2でも縮める（元の画像は描けない）。
+            let scaled = if self.pressure_level < 2
+                || resample::exceeds(std::slice::from_ref(&member.image), limits.side)
+            {
                 member.resampling.prepare(
                     std::slice::from_ref(&member.image),
                     target,
                     algorithm,
-                    limit,
+                    limits,
                     None,
                     &mut self.retired,
                 )
@@ -629,12 +635,18 @@ impl Viewer {
                     .disable(algorithm != resample::Algorithm::Gpu, &mut self.retired);
                 None
             };
-            let image = scaled.map_or_else(|| member.image.clone(), |scaled| scaled[0].clone());
+            // 縮めた画像を待っている間は何も描かない。
+            let image = match scaled {
+                Some(scaled) => Some(scaled[0].clone()),
+                None if member.resampling.reduced.is_some() => None,
+                None => Some(member.image.clone()),
+            };
+            // 差分マップの表示では、現在の画像を灰色にして下地に敷く。
+            let grayscale = session.layout == compare::Layout::Difference && index == 1;
             images.push(
-                // 既定のContainは、丸め誤差で1画素未満の縮小と中央寄せを入れる。IDは付けない
-                // （同じ親に同じIDを並べると状態を共有する）。
-                img(image)
-                    .object_fit(ObjectFit::Fill)
+                // 範囲いっぱいに描く（`img` の既定のContainは、丸め誤差で1画素未満の縮小と
+                // 中央寄せを入れる）。
+                gpu_limit::picture(image, 0, grayscale, self.unshown.clone())
                     .absolute()
                     .left(px(origin[0]))
                     .top(px(origin[1]))
@@ -757,16 +769,18 @@ impl Viewer {
                     .into_any_element()
             }
             compare::Layout::Difference => {
-                let current = images
-                    .swap_remove(1)
-                    .grayscale(true)
-                    .opacity(DIFFERENCE_BACKDROP);
+                let current = images.swap_remove(1).opacity(DIFFERENCE_BACKDROP);
                 let field = [session.field.width, session.field.height];
                 // Fieldの表示寸法（物理画素）。差分マップは、これとFieldの寸法の小さい方で作る
-                // （縮小は最大値で間引くので、1画素の差も消えない）。
+                // （縮小は最大値で間引くので、1画素の差も消えない）。GPUのテクスチャの1辺を
+                // 超えるなら、縦横比を保って収まる寸法で作り、GPUで引き伸ばす。
                 let shown = field.map(|side| physical(side as f32) as u32);
+                let wanted = [shown[0].min(field[0]), shown[1].min(field[1])];
+                let fit = (limits.side as f32 / wanted[0].max(1) as f32)
+                    .min(limits.side as f32 / wanted[1].max(1) as f32)
+                    .min(1.);
                 session.map.want(compare::MapKey {
-                    size: [shown[0].min(field[0]), shown[1].min(field[1])],
+                    size: wanted.map(|side| ((side as f32 * fit) as u32).max(1)),
                     threshold: session.threshold,
                 });
                 let map = session.map.image().cloned().map(|image| {
@@ -783,7 +797,7 @@ impl Viewer {
                             std::slice::from_ref(&image),
                             shown,
                             resample::Algorithm::Nearest,
-                            limit,
+                            limits,
                             None,
                             &mut self.retired,
                         )
@@ -792,8 +806,8 @@ impl Viewer {
                         None
                     };
                     // 作り直す前の寸法の画像は、届くまで引き伸ばして表示する。
-                    img(scaled.map_or(image, |scaled| scaled[0].clone()))
-                        .object_fit(ObjectFit::Fill)
+                    let image = scaled.map_or(image, |scaled| scaled[0].clone());
+                    gpu_limit::picture(Some(image), 0, false, self.unshown.clone())
                         .absolute()
                         .left(px(origin[0]))
                         .top(px(origin[1]))

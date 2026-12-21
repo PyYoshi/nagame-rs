@@ -784,6 +784,14 @@ impl Session {
         self.field.bytes()
     }
 
+    /// GPUのテクスチャの上限に収めて縮めて表示しているメンバーがあれば、その上限。差分マップは
+    /// 上限に収まる寸法で作るので含めない。
+    pub fn reduced(&self) -> Option<u32> {
+        self.members
+            .iter()
+            .find_map(|member| member.resampling.reduced)
+    }
+
     /// 補間の集約した状態（上限によるGPU表示、エラー、補間待ち）。差分マップの拡大は、
     /// 差分マップを表示しているときだけ含める。
     pub fn resampling(&self) -> (bool, Option<&String>, bool) {
@@ -810,10 +818,13 @@ impl Session {
         changed | self.map.resampling.tick(retired)
     }
 
-    /// メモリー逼迫の段階2。補間結果と差分マップの拡大結果を捨て、GPU表示に戻す。
+    /// メモリー逼迫の段階2。補間結果と差分マップの拡大結果を捨て、GPU表示に戻す。GPUの
+    /// テクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。
     pub fn reduce(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         for member in &mut self.members {
-            member.resampling.disable(true, retired);
+            if member.resampling.reduced.is_none() {
+                member.resampling.disable(true, retired);
+            }
         }
         self.map.resampling.disable(true, retired);
     }

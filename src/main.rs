@@ -7,6 +7,7 @@ mod compare;
 mod compare_ui;
 mod diff;
 mod failure;
+mod gpu_limit;
 mod helpers;
 mod i18n;
 mod memory;
@@ -108,6 +109,14 @@ struct Viewer {
     /// GPUからの解放を待つ画像。2フレーム後に、まだ描画に使う画像を除いて解放する。
     retired: Vec<Arc<RenderImage>>,
     resampling: resample::State,
+    /// GPUが載せられるテクスチャの1辺（`gpu_limit`）。読めなければ `gpu_limit::UNKNOWN`。
+    texture_side: u32,
+    /// GPUの申告値（読めたとき）。`texture_side` は `ui-smoke` で差し替えることがある。
+    gpu_texture_side: Option<u32>,
+    /// GPUIが描けなかった画像。`render` がフレームの初めに前のフレームの記録を取り出して
+    /// `unshown_shown` にし、ステータスバーに出す。`tick` は記録が変わったら描き直させる。
+    unshown: gpu_limit::Unshown,
+    unshown_shown: Option<gpu_limit::Failure>,
     ledger: Arc<memory::Ledger>,
     /// 現在のメモリー予算。budget_atは最後に求めた時刻で、1秒ごとに求め直す。
     budget: memory::Budget,
@@ -197,6 +206,7 @@ impl Viewer {
     fn new(
         paths: Vec<PathBuf>,
         window_state: window_state::WindowState,
+        adapters: &[gpu_limit::Adapter],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -228,6 +238,10 @@ impl Viewer {
             dimensions: [1., 1.],
             retired: vec![],
             resampling: resample::State::default(),
+            texture_side: gpu_limit::UNKNOWN,
+            gpu_texture_side: None,
+            unshown: gpu_limit::Unshown::default(),
+            unshown_shown: None,
             budget: memory::current(ledger.held()),
             ledger,
             budget_at: Instant::now(),
@@ -299,6 +313,7 @@ impl Viewer {
             std::future::ready(())
         })
         .detach();
+        viewer.read_texture_side(adapters, window);
         let executor = cx.background_executor().clone();
         viewer.ticker = Some(cx.spawn(async move |entity, cx| {
             loop {
@@ -310,6 +325,29 @@ impl Viewer {
         }));
         viewer.open_paths(&paths, cx);
         viewer
+    }
+
+    /// GPUIが選んだGPUのテクスチャの上限を、起動時に列挙したアダプターから名前で探す。`ui-smoke`
+    /// では `NAGAME_UI_TEXTURE_LIMIT` で決められる（小さい上限の環境を再現する。読んだ値は
+    /// `gpu_texture_side` に残す）。
+    fn read_texture_side(&mut self, adapters: &[gpu_limit::Adapter], window: &Window) {
+        self.gpu_texture_side = window
+            .gpu_specs()
+            .and_then(|specs| gpu_limit::texture_side(adapters, &specs));
+        if std::env::var_os("NAGAME_PROFILE").is_some() {
+            match self.gpu_texture_side {
+                Some(side) => eprintln!("gpu texture side: {side}"),
+                None => eprintln!("gpu texture side: unknown"),
+            }
+        }
+        self.texture_side = self.gpu_texture_side.unwrap_or(gpu_limit::UNKNOWN);
+        #[cfg(feature = "ui-smoke")]
+        if let Some(side) = std::env::var("NAGAME_UI_TEXTURE_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            self.texture_side = side;
+        }
     }
 
     fn save_window_state(&self) {
@@ -438,11 +476,14 @@ impl Viewer {
                     self.requests.playing(stopper);
                 }
             }
-            if self.pressure_level >= 2 {
+            // GPUのテクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。
+            if self.pressure_level >= 2 && self.resampling.reduced.is_none() {
                 self.resampling.disable(true, &mut self.retired);
-                if let Some(session) = &mut self.compare {
-                    session.reduce(&mut self.retired);
-                }
+            }
+            if self.pressure_level >= 2
+                && let Some(session) = &mut self.compare
+            {
+                session.reduce(&mut self.retired);
             }
             // 補助プロセス（静止画・PDF）は、転送バッファーを手放して停止し、内部のメモリーを返す
             // （次の要求で起動し直す。手放したバッファーのマッピングを持ち続けさせないため、段階1
@@ -860,6 +901,11 @@ impl Viewer {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        // GPUIが描けなかった画像の記録が、ステータスバーに出しているものと変わったら（描けなく
+        // なった・描かなくなった）描き直す。描き続けて失敗する間は同じ記録が続くので、描き直さない。
+        if self.unshown.get() != self.unshown_shown {
+            cx.notify();
+        }
         if self.resampling.tick(&mut self.retired) {
             self.live_dirty = true;
             cx.notify();
@@ -1632,6 +1678,8 @@ impl Render for Viewer {
             self.frames += 1;
             self.last_frame = Instant::now();
         }
+        // 前のフレームでGPUIが描けなかった画像を取り出し、このフレームの記録を始める。
+        self.unshown_shown = self.unshown.take();
         let area = self.area(window);
         self.view.clamp(self.dimensions, area);
         let scale = self.view.scale(self.dimensions, area);
@@ -1645,18 +1693,28 @@ impl Render for Viewer {
         } else {
             self.settings.enlarge_algorithm
         };
+        let limits = resample::Limits {
+            bytes: self.budget.resample,
+            side: self.texture_side,
+        };
         // 描画する画像とフレーム番号。アニメーションはチャンクの画像とその中のフレーム番号。
+        // 元の画像がGPUのテクスチャに載らず、縮めた画像を待っている間はNone（何も描かない）。
         let display_image = if let Some(player) = &self.player {
             let (index, chunk, frame) = player.current();
             let scaled = match player.clip() {
-                Some(clip) if self.pressure_level < 2 => self.resampling.prepare(
-                    &clip.images,
-                    target,
-                    algorithm,
-                    self.budget.resample,
-                    None,
-                    &mut self.retired,
-                ),
+                // テクスチャに載らない元の画像は、逼迫の段階2でも縮める（元の画像は描けない）。
+                Some(clip)
+                    if self.pressure_level < 2 || resample::exceeds(&clip.images, limits.side) =>
+                {
+                    self.resampling.prepare(
+                        &clip.images,
+                        target,
+                        algorithm,
+                        limits,
+                        None,
+                        &mut self.retired,
+                    )
+                }
                 // 全フレームを保持していない間（1周目のデコード中・逐次デコード中）と、逼迫の
                 // 段階2では、補間せずGPUで拡大縮小する。
                 // 逐次デコードは再生済みのフレームを捨てるため、補間しても使い回せない。
@@ -1669,12 +1727,15 @@ impl Render for Viewer {
                     None
                 }
             };
-            Some((
-                scaled.map_or_else(|| chunk.clone(), |images| images[index].clone()),
-                Some(frame),
-            ))
+            match scaled {
+                Some(images) => Some((images[index].clone(), frame)),
+                None if self.resampling.reduced.is_some() => None,
+                None => Some((chunk.clone(), frame)),
+            }
         } else if let Some(image) = &self.image {
-            let scaled = if self.pressure_level < 2 {
+            let scaled = if self.pressure_level < 2
+                || resample::exceeds(std::slice::from_ref(image), limits.side)
+            {
                 // 文字・図形を含むPDFのページ（見開きを含む）は、拡大時に表示解像度で描き直す。
                 let vector = self
                     .pdf
@@ -1691,7 +1752,7 @@ impl Render for Viewer {
                     std::slice::from_ref(image),
                     target,
                     algorithm,
-                    self.budget.resample,
+                    limits,
                     vector.as_ref().map(|vector| (vector, &self.helpers)),
                     &mut self.retired,
                 )
@@ -1700,13 +1761,15 @@ impl Render for Viewer {
                     .disable(algorithm != resample::Algorithm::Gpu, &mut self.retired);
                 None
             };
-            Some((
-                scaled.map_or_else(|| image.clone(), |images| images[0].clone()),
-                None,
-            ))
+            match scaled {
+                Some(images) => Some((images[0].clone(), 0)),
+                None if self.resampling.reduced.is_some() => None,
+                None => Some((image.clone(), 0)),
+            }
         } else {
             None
         };
+        let reducing = display_image.is_none() && self.resampling.reduced.is_some();
         // 比較中は通常側の画像を持たない。比較の内容は全メンバーの補間を準備する。
         let compared = self.compare_content(area, device_scale);
         if compared.is_some() {
@@ -1759,6 +1822,8 @@ impl Render for Viewer {
             tr!("loading")
         } else if let Some(error) = &self.error {
             i18n::error_status(error)
+        } else if let Some(failure) = self.unshown_shown {
+            i18n::image_unshown(failure.size)
         } else if let Some(error) = &self.settings_error {
             i18n::settings_error_status(error)
         } else if let Some(notice) = &self.notice {
@@ -1792,6 +1857,13 @@ impl Render for Viewer {
                 self.resampling.pending(),
             ),
         };
+        let reduced = match &self.compare {
+            Some(session) => session.reduced(),
+            None => self.resampling.reduced,
+        };
+        if let Some(side) = reduced {
+            status.push_str(&i18n::texture_reduced(side));
+        }
         if fallback {
             status.push_str(&tr!("resampling-fallback"));
         } else if let Some(error) = resampling_error {
@@ -1808,38 +1880,19 @@ impl Render for Viewer {
                 px((((area[0] - w) / 2. + self.view.pan[0]) * device_scale).round() / device_scale);
             let top =
                 px((((area[1] - h) / 2. + self.view.pan[1]) * device_scale).round() / device_scale);
-            if let Some(frame) = frame {
-                // GPUIのimgは、画像に含まれる全フレームを自前でコマ送りする。
-                // 描くフレームはPlayerが選ぶため、直接描画する。
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let _ = window.paint_image(
-                            bounds,
-                            bounds,
-                            Corners::default(),
-                            image,
-                            frame,
-                            false,
-                        );
-                    },
-                )
+            // GPUIのimgは、画像に含まれる全フレームを自前でコマ送りし、描けなかったことをログへ
+            // 出すだけなので使わない。描くフレームはPlayerが選び（静止画は0）、描けなければ記録する。
+            gpu_limit::picture(Some(image), frame, false, self.unshown.clone())
                 .absolute()
                 .left(left)
                 .top(top)
                 .w(px(w))
                 .h(px(h))
                 .into_any_element()
-            } else {
-                img(image)
-                    .id(("photo", self.generation as usize))
-                    .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(px(w))
-                    .h(px(h))
-                    .into_any_element()
-            }
+        } else if reducing {
+            // 元の画像はテクスチャに載らない。縮めた画像ができるまで何も描かない（ステータスバーに
+            // 補間中と出る）。
+            div().into_any_element()
         } else {
             div()
                 .size_full()
@@ -2042,6 +2095,9 @@ fn main() {
         println!("{}", tr!("cli-help"));
         return;
     }
+    // GPUのアダプターとテクスチャの上限を、GPUIが自分のインスタンスを作る前（最初の窓を開く
+    // 前）に列挙しておく（gpu_limit::adapters。描画中に並行して作ると異常終了しうる）。
+    let adapters = std::thread::spawn(gpu_limit::adapters);
     // ウィンドウを開けなかった。イベントループを終えた後、0以外の終了コードで終える。
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let failed_in_app = failed.clone();
@@ -2100,6 +2156,15 @@ fn main() {
         if position_supported {
             window_state.position = Some([bounds.origin.x.into(), bounds.origin.y.into()]);
         }
+        let waiting = Instant::now();
+        let adapters = adapters.join().unwrap_or_default();
+        if std::env::var_os("NAGAME_PROFILE").is_some() {
+            eprintln!(
+                "gpu adapters: {} (waited {} ms before opening the window)",
+                adapters.len(),
+                waiting.elapsed().as_millis()
+            );
+        }
         let opening = cx.open_window(
             WindowOptions {
                 app_id: Some("nagame".into()),
@@ -2115,7 +2180,7 @@ fn main() {
                 )),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| Viewer::new(paths, window_state, window, cx)),
+            move |window, cx| cx.new(|cx| Viewer::new(paths, window_state, &adapters, window, cx)),
         );
         // GPUI 0.3.0はウィンドウを次の周回で開く。結果を受け取ってから、0.2.2と同じく
         // 位置の復元・ui-smokeの開始・activateの順に進める。

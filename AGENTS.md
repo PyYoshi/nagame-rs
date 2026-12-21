@@ -18,6 +18,7 @@
 - 利用者向け文言は `locales/{ja,en}/nagame.ftl` に置き、`src/i18n.rs` の `tr!` で参照する。初回はOSの主言語が日本語なら日本語、それ以外は英語。保存した手動指定を優先する。選定理由と検証上の注意は [多言語対応](docs/localization.md) を参照する。
 
 - GPUIへ渡す画像は **BGRA**。保存・外部コピーのRGBA変換と混同しない。
+- GPUIへ渡す画像の1辺は、GPUのテクスチャの上限（GPUの申告値。`gpu_limit` で読んだ `Viewer.texture_side`）までにする。元の画像が超えるときは `resample::State::prepare` が上限に収めて縮める（`Limits` に上限を渡し、逼迫の段階2でも `resample::exceeds` なら呼ぶ）。画像は `img` ではなく `gpu_limit::picture` で描く（GPUIが描けなかったら記録し、ステータスバーに出す。`img` はログへ出すだけ）。位置・大きさ・不透明度は `picture` が返すDivに付ける（GPUI 0.3.0では `canvas` に直接 `opacity` を付けても効かない）。GPUIが描画している間に、wgpuのインスタンスを作らない（Vulkanのローダーが競合して異常終了する）。アダプターの列挙は `gpu_limit::adapters` で、最初の窓を開く前の1回だけにする。理由は [GPUのテクスチャの上限](docs/architecture.md#gpuのテクスチャの上限) を参照する。
 - `Rgba32FImage` の補間入力は **0〜1**。アルファも正規化し、補間後に色・アルファとも8bitへ戻す。
 - 表示用リサイズは非同期。元画像を維持し、保存・コピーに表示解像度の画像を使わない。
 - 古いデコード・補間結果を現在の画像へ反映させない。世代管理を維持する。
