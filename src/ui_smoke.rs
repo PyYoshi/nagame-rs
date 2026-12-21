@@ -745,31 +745,101 @@ async fn texture_check(
     let reduced = handle
         .read_with(cx, |v, _| v.resampling.ready_id().unwrap())
         .unwrap();
-    for zoom in ["fit", "+", "+", "-", "-", "-"] {
-        if zoom != "fit" {
-            key(handle, cx, zoom);
-        }
+    // 表示の倍率（物理の画素で元の画像の何倍か）を決める。パンは画面の中央からのずれ（大きい値は
+    // 端へ寄せる）。
+    let show = |cx: &mut AsyncApp, scale: f32, pan: [f32; 2]| {
+        handle
+            .update(cx, |v, window, cx| {
+                v.view.fit = false;
+                v.view.zoom = scale / window.scale_factor();
+                v.view.pan = pan;
+                cx.notify();
+            })
+            .unwrap();
+    };
+    let drawn = |v: &Viewer| v.unshown.drawn.borrow().clone();
+    // 縮めた画像（64×38）以下の大きさで表示するときは、どの倍率でも同じ縮めた画像（作り直さない）
+    // だけを描き、小片は作らない。
+    for scale in [0.3, 0.25, 0.31] {
+        show(cx, scale, [0., 0.]);
         next_frame(handle, cx, executor).await;
         next_frame(handle, cx, executor).await;
         handle
             .read_with(cx, |v, _| {
-                assert_eq!(v.resampling.reduced, Some(64), "{zoom}");
-                // 倍率によらず同じ縮めた画像（作り直さない）で、それを実際に描いている。
-                assert_eq!(v.resampling.ready_id(), Some(reduced), "{zoom}");
-                assert!(!v.resampling.pending(), "{zoom}");
-                assert_eq!(v.unshown.drawn.get(), Some(reduced), "{zoom}");
+                assert_eq!(v.resampling.reduced, Some(64), "{scale}");
+                assert_eq!(v.resampling.ready_id(), Some(reduced), "{scale}");
+                assert!(!v.resampling.pending(), "{scale}");
+                assert_eq!(drawn(v), [reduced], "{scale}");
+                assert!(!v.tiles.active(), "{scale}");
                 assert_ne!(v.image.as_ref().unwrap().id, reduced);
                 let size = v.resampling.ready_image().unwrap().size(0);
                 let size = [u32::from(size.width), u32::from(size.height)];
-                assert_eq!(size, [64, 38], "{zoom}");
-                assert!(v.unshown_shown.is_none(), "{zoom}");
-                assert!(v.unshown.get().is_none(), "{zoom}");
+                assert_eq!(size, [64, 38], "{scale}");
+                assert!(v.unshown_shown.is_none(), "{scale}");
+                assert!(v.unshown.get().is_none(), "{scale}");
             })
             .unwrap();
     }
     eprintln!(
-        "PASS: images larger than the GPU texture limit are drawn reduced to fit, once for any zoom"
+        "PASS: images larger than the GPU texture limit are drawn reduced to fit, once for any small zoom"
     );
+    // 縮めた画像より大きく表示するときは、元の画像の小片（中身62画素の4×2枚。重なりを含めて
+    // 64以下）で描く。等倍では全部が見える。縮めた画像は保ったまま（縮めて表示するときに使う）。
+    show(cx, 1., [0., 0.]);
+    wait_for(handle, cx, executor, "all tiles at 100%", |v| {
+        let tiles = v.tiles.ready_ids();
+        let mut shown = drawn(v);
+        shown.sort();
+        let mut ids: Vec<_> = tiles.values().copied().collect();
+        ids.sort();
+        tiles.len() == 8 && shown == ids && v.tiles.shown()
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            for image in v.tiles.ready_images() {
+                let size = image.size(0);
+                assert!(u32::from(size.width) <= 64 && u32::from(size.height) <= 64);
+            }
+            assert_eq!(v.resampling.ready_id(), Some(reduced));
+            assert!(v.unshown_shown.is_none() && v.unshown.get().is_none());
+        })
+        .unwrap();
+    eprintln!("PASS: at 100% the image is drawn from tiles of the original pixels");
+    // 物理の画素で32倍に拡大して角へ寄せると、見える小片だけを描く。窓の大きさによらないよう、
+    // 寄せた角の小片を描き、反対の角の小片を描かず、描いたのは小片だけで全部ではないことを確かめる
+    // （3,840×2,160の画面いっぱいの窓でも、見えるのは元の画像の120×68画素まで）。
+    for (pan, near, far) in [([1e6, 1e6], [0, 0], [3, 1]), ([-1e6, -1e6], [3, 1], [0, 0])] {
+        show(cx, 32., pan);
+        wait_for(handle, cx, executor, "the visible tiles at 32x", move |v| {
+            let tiles = v.tiles.ready_ids();
+            let shown = drawn(v);
+            let ids: std::collections::HashSet<_> = tiles.values().copied().collect();
+            tiles.get(&near).is_some_and(|id| shown.contains(id))
+                && tiles.get(&far).is_none_or(|id| !shown.contains(id))
+                && !shown.is_empty()
+                && shown.len() < 8
+                && shown.iter().all(|id| ids.contains(id))
+        })
+        .await;
+    }
+    eprintln!("PASS: zoomed in, only the visible tiles are drawn and panning changes them");
+    // 縮めた画像以下の大きさへ戻すと、小片を手放して縮めた画像を描く。
+    let tile_ids: Vec<_> = handle
+        .read_with(cx, |v, _| v.tiles.ready_ids().into_values().collect())
+        .unwrap();
+    show(cx, 0.25, [0., 0.]);
+    wait_for(handle, cx, executor, "the reduced image again", move |v| {
+        !v.tiles.active() && drawn(v) == [reduced]
+    })
+    .await;
+    handle
+        .read_with(cx, |v, _| {
+            let live = v.live_ids();
+            assert!(tile_ids.iter().all(|id| !live.contains(id)));
+        })
+        .unwrap();
+    eprintln!("PASS: zooming out releases the tiles and draws the reduced image");
 
     // 実際の上限を超える画像。Nagameの判定を外し（縮めない）、GPUIに描かせる。
     let real = handle
@@ -1244,6 +1314,115 @@ async fn compare_check(
         .read_with(cx, |v, _| assert!(v.compare.is_some() && v.image.is_none()))
         .unwrap();
     eprintln!("PASS: comparison resampling, memory pressure, reload and saving the settings");
+    // GPUのテクスチャの上限を64にすると、等倍のメンバーは元の画像の小片（4×2枚）で描く。描く小片は
+    // 表示方法の切り抜きに従う（重ねるは2枚、差分は下地の現在の画像だけ、スワイプは境界の両側）。
+    let real_side = handle.read_with(cx, |v, _| v.texture_side).unwrap();
+    let set_layout = |cx: &mut AsyncApp, layout: Layout| {
+        handle
+            .update(cx, |v, window, cx| {
+                v.texture_side = 64;
+                v.pressure_level = 0;
+                let session = v.compare.as_mut().unwrap();
+                session.layout = layout;
+                session.split = 0.5;
+                session.view.fit = false;
+                session.view.zoom = 1. / window.scale_factor();
+                session.view.pan = [0., 0.];
+                cx.notify();
+            })
+            .unwrap();
+    };
+    // メンバーごとの小片（位置→画像）と、このフレームで描いた画像。
+    let tiles_of = |v: &Viewer| -> Vec<std::collections::HashMap<[u32; 2], ImageId>> {
+        let session = v.compare.as_ref().unwrap();
+        session
+            .members
+            .iter()
+            .map(|member| member.tiles.ready_ids())
+            .collect()
+    };
+    let drawn_tiles = |v: &Viewer| -> std::collections::HashSet<ImageId> {
+        v.unshown.drawn.borrow().iter().copied().collect()
+    };
+    let all = |tiles: &std::collections::HashMap<[u32; 2], ImageId>| tiles.len() == 8;
+    set_layout(cx, Layout::SideBySide);
+    wait_for(handle, cx, executor, "tiled members side by side", |v| {
+        let tiles = tiles_of(v);
+        let drawn = drawn_tiles(v);
+        tiles.iter().all(all)
+            && tiles
+                .iter()
+                .all(|t| t.values().all(|id| drawn.contains(id)))
+            && v.compare.as_ref().unwrap().tiled()
+    })
+    .await;
+    set_layout(cx, Layout::Overlay);
+    wait_for(handle, cx, executor, "tiled members overlaid", |v| {
+        let tiles = tiles_of(v);
+        let drawn = drawn_tiles(v);
+        tiles[..2]
+            .iter()
+            .all(|t| all(t) && t.values().all(|id| drawn.contains(id)))
+            && tiles[2].values().all(|id| !drawn.contains(id))
+    })
+    .await;
+    set_layout(cx, Layout::Difference);
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "the tiled backdrop of the difference",
+        |v| {
+            let tiles = tiles_of(v);
+            let drawn = drawn_tiles(v);
+            all(&tiles[1])
+                && tiles[1].values().all(|id| drawn.contains(id))
+                && tiles[0].values().all(|id| !drawn.contains(id))
+                && v.unshown_shown.is_none()
+        },
+    )
+    .await;
+    set_layout(cx, Layout::Swipe);
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "tiles on each side of the swipe",
+        |v| {
+            let tiles = tiles_of(v);
+            let drawn = drawn_tiles(v);
+            let has = |member: usize, key: [u32; 2]| {
+                tiles[member].get(&key).is_some_and(|id| drawn.contains(id))
+            };
+            // 現在の画像は全面に描き、基準は境界（画像の中央）まで切り抜くので、左の小片だけを描く。
+            has(0, [0, 0]) && !has(0, [3, 1]) && has(1, [0, 0]) && has(1, [3, 1])
+        },
+    )
+    .await;
+    // 上限を戻すと、小片を手放す。
+    handle
+        .update(cx, |v, _, cx| {
+            v.texture_side = real_side;
+            let session = v.compare.as_mut().unwrap();
+            session.layout = Layout::SideBySide;
+            session.view.fit = true;
+            cx.notify();
+        })
+        .unwrap();
+    wait_for(
+        handle,
+        cx,
+        executor,
+        "no tiles after restoring the limit",
+        |v| {
+            let session = v.compare.as_ref().unwrap();
+            session.members.iter().all(|member| !member.tiles.active())
+        },
+    )
+    .await;
+    eprintln!(
+        "PASS: comparison members larger than the GPU texture limit are drawn from tiles in every layout"
+    );
     // 表示方法と調整値を続けて変えても、退役した画像の解放で落ちない。
     for _ in 0..200 {
         key(handle, cx, "tab");

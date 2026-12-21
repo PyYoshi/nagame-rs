@@ -223,6 +223,7 @@ resampling-fallback = { "    " }Filter: GPU (size limit)
 
 resampling-pending = { "    " }Resampling…
 resampling-texture-limit = { "    " }Filter: reduced to the GPU limit ({ $side })
+resampling-texture-tiled = { "    " }Filter: GPU (tiled to fit the GPU limit of { $side })
 
 empty-folder = No images in this folder
 

@@ -643,10 +643,33 @@ impl Viewer {
             };
             // 差分マップの表示では、現在の画像を灰色にして下地に敷く。
             let grayscale = session.layout == compare::Layout::Difference && index == 1;
-            images.push(
+            // 元の画像がテクスチャに載らず、縮めた画像より大きく表示するなら、元の画像の小片で
+            // 描く（通常の表示と同じ規則。逼迫の段階2は縮めた画像だけ）。
+            let tiled = member.resampling.reduced_size().filter(|reduced| {
+                self.pressure_level < 2 && (target[0] > reduced[0] || target[1] > reduced[1])
+            });
+            let drawing = if tiled.is_some() {
+                let retiring = self.retired.len();
+                let view = member.tiles.prepare(
+                    &member.image,
+                    limits.side,
+                    limits.bytes,
+                    &mut self.retired,
+                );
+                // 元の画像・格子が替わって小片を手放したなら、台帳を直す。
+                self.live_dirty |= self.retired.len() > retiring;
+                gpu_limit::tiled(view, image, grayscale, self.unshown.clone())
+            } else {
+                if member.tiles.active() {
+                    member.tiles.clear(&mut self.retired);
+                    self.live_dirty = true;
+                }
                 // 範囲いっぱいに描く（`img` の既定のContainは、丸め誤差で1画素未満の縮小と
                 // 中央寄せを入れる）。
                 gpu_limit::picture(image, 0, grayscale, self.unshown.clone())
+            };
+            images.push(
+                drawing
                     .absolute()
                     .left(px(origin[0]))
                     .top(px(origin[1]))

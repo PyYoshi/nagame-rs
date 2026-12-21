@@ -20,6 +20,7 @@ mod scrollbar;
 mod settings;
 mod settings_ui;
 mod still;
+mod tiles;
 #[cfg(feature = "ui-smoke")]
 mod ui_smoke;
 mod viewer_io;
@@ -109,6 +110,9 @@ struct Viewer {
     /// GPUからの解放を待つ画像。2フレーム後に、まだ描画に使う画像を除いて解放する。
     retired: Vec<Arc<RenderImage>>,
     resampling: resample::State,
+    /// 元の画像がGPUのテクスチャに載らず、縮めた画像より細かく表示するときの小片（静止画・見開き・
+    /// PDFのページ。GIFは縮めた画像だけ）。
+    tiles: tiles::Tiles,
     /// GPUが載せられるテクスチャの1辺（`gpu_limit`）。読めなければ `gpu_limit::UNKNOWN`。
     texture_side: u32,
     /// GPUの申告値（読めたとき）。`texture_side` は `ui-smoke` で差し替えることがある。
@@ -238,6 +242,7 @@ impl Viewer {
             dimensions: [1., 1.],
             retired: vec![],
             resampling: resample::State::default(),
+            tiles: tiles::Tiles::default(),
             texture_side: gpu_limit::UNKNOWN,
             gpu_texture_side: None,
             unshown: gpu_limit::Unshown::default(),
@@ -379,6 +384,7 @@ impl Viewer {
     fn clear_image(&mut self) {
         let held = self.live_images().map(|(_, bytes)| bytes).sum::<u64>();
         self.resampling.clear(&mut self.retired);
+        self.tiles.clear(&mut self.retired);
         if let Some(player) = self.player.take() {
             player.retire(&mut self.retired);
         }
@@ -425,6 +431,7 @@ impl Viewer {
             .chain(
                 self.resampling
                     .ready_images()
+                    .chain(self.tiles.ready_images())
                     .map(|image| (image.id, memory::image_bytes(image))),
             )
             .chain(self.compare.iter().flat_map(compare::Session::images))
@@ -476,9 +483,13 @@ impl Viewer {
                     self.requests.playing(stopper);
                 }
             }
-            // GPUのテクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。
+            // GPUのテクスチャの上限に収めて縮めた画像は、描ける唯一の画像なので残す。小片は手放す
+            // （段階2の間は作らない）。
             if self.pressure_level >= 2 && self.resampling.reduced.is_none() {
                 self.resampling.disable(true, &mut self.retired);
+            }
+            if self.pressure_level >= 2 {
+                self.tiles.clear(&mut self.retired);
             }
             if self.pressure_level >= 2
                 && let Some(session) = &mut self.compare
@@ -907,6 +918,13 @@ impl Viewer {
             cx.notify();
         }
         if self.resampling.tick(&mut self.retired) {
+            self.live_dirty = true;
+            cx.notify();
+        }
+        let held = self.tiles.bytes();
+        if self.tiles.tick(&mut self.retired) {
+            // 上限を超えて退役させた小片の分も、解放したヒープをOSへ返す。
+            self.release_later(held.saturating_sub(self.tiles.bytes()));
             self.live_dirty = true;
             cx.notify();
         }
@@ -1769,12 +1787,41 @@ impl Render for Viewer {
         } else {
             None
         };
+        // 元の画像がテクスチャに載らず、縮めた画像より大きく表示するなら、元の画像の小片で描く
+        // （元の細かさを見せる）。GIFと逼迫の段階2は、縮めた画像だけ。
+        let retiring = self.retired.len();
+        let tiled = match (&self.image, self.resampling.reduced_size()) {
+            (Some(image), Some(reduced))
+                if self.player.is_none()
+                    && self.pressure_level < 2
+                    && (target[0] > reduced[0] || target[1] > reduced[1]) =>
+            {
+                Some(self.tiles.prepare(
+                    image,
+                    limits.side,
+                    self.budget.resample,
+                    &mut self.retired,
+                ))
+            }
+            _ => None,
+        };
+        if tiled.is_none() && self.tiles.active() {
+            let held = self.tiles.bytes();
+            self.tiles.clear(&mut self.retired);
+            self.release_later(held);
+        }
+        // 小片を手放した（元の画像・格子が替わった、縮めた画像以下へ戻した）なら、台帳を直す。
+        self.live_dirty |= self.retired.len() > retiring;
         let reducing = display_image.is_none() && self.resampling.reduced.is_some();
         // 比較中は通常側の画像を持たない。比較の内容は全メンバーの補間を準備する。
         let compared = self.compare_content(area, device_scale);
         if compared.is_some() {
             self.resampling.disable(false, &mut self.retired);
         }
+        let tiles_shown = match &self.compare {
+            Some(session) => session.tiled(),
+            None => tiled.is_some() && self.tiles.shown(),
+        };
         // フレームを決めてから退役させる。prepare・disableも画像を退役させることがある。
         if !self.retired.is_empty() {
             // 表示とその次の1フレームまで保ってから解放する。GPUI 0.2.2（Blade）で、待機中の
@@ -1862,7 +1909,11 @@ impl Render for Viewer {
             None => self.resampling.reduced,
         };
         if let Some(side) = reduced {
-            status.push_str(&i18n::texture_reduced(side));
+            status.push_str(&if tiles_shown {
+                i18n::texture_tiled(side)
+            } else {
+                i18n::texture_reduced(side)
+            });
         }
         if fallback {
             status.push_str(&tr!("resampling-fallback"));
@@ -1871,18 +1922,33 @@ impl Render for Viewer {
         } else if pending {
             status.push_str(&tr!("resampling-pending"));
         }
+        // GPUIのimgは、画像に含まれる全フレームを自前でコマ送りし、描けなかったことをログへ
+        // 出すだけなので使わない。描くフレームはPlayerが選び（静止画は0）、描けなければ記録する。
+        let drawing = match (tiled, display_image) {
+            (Some(view), reduced) => Some(gpu_limit::tiled(
+                view,
+                reduced.map(|(image, _)| image),
+                false,
+                self.unshown.clone(),
+            )),
+            (None, Some((image, frame))) => Some(gpu_limit::picture(
+                Some(image),
+                frame,
+                false,
+                self.unshown.clone(),
+            )),
+            (None, None) => None,
+        };
         let content = if let Some(content) = compared {
             content
-        } else if let Some((image, frame)) = display_image {
+        } else if let Some(drawing) = drawing {
             let w = target[0] as f32 / device_scale;
             let h = target[1] as f32 / device_scale;
             let left =
                 px((((area[0] - w) / 2. + self.view.pan[0]) * device_scale).round() / device_scale);
             let top =
                 px((((area[1] - h) / 2. + self.view.pan[1]) * device_scale).round() / device_scale);
-            // GPUIのimgは、画像に含まれる全フレームを自前でコマ送りし、描けなかったことをログへ
-            // 出すだけなので使わない。描くフレームはPlayerが選び（静止画は0）、描けなければ記録する。
-            gpu_limit::picture(Some(image), frame, false, self.unshown.clone())
+            drawing
                 .absolute()
                 .left(left)
                 .top(top)

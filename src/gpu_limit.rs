@@ -6,6 +6,8 @@
 //! wgpuで申告値を読む。理由と挙動は docs/architecture.md の「GPUのテクスチャの上限」を参照。
 
 use gpui::{Corners, Div, GpuSpecs, ImageId, ParentElement, RenderImage, Styled, canvas, div};
+#[cfg(feature = "ui-smoke")]
+use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 /// 上限が分からないときの値。画像の1辺の上限（`decode::MAX_SIDE`）と同じで、従来の前提のまま
@@ -76,9 +78,9 @@ pub fn texture_side(adapters: &[Adapter], specs: &GpuSpecs) -> Option<u32> {
 #[derive(Clone, Default)]
 pub struct Unshown {
     failed: Rc<Cell<Option<Failure>>>,
-    /// 最後に描けた画像（`ui-smoke` で、実際に描いた画像を確かめる）。
+    /// このフレームで描けた画像（`ui-smoke` で、実際に描いた画像を確かめる）。`take` で空にする。
     #[cfg(feature = "ui-smoke")]
-    pub drawn: Rc<Cell<Option<ImageId>>>,
+    pub drawn: Rc<RefCell<Vec<ImageId>>>,
 }
 
 /// 描けなかった画像とその寸法（画素）。
@@ -95,7 +97,26 @@ impl Unshown {
     }
     /// 前のフレームの失敗を取り出し、このフレームの記録を始める。
     pub fn take(&self) -> Option<Failure> {
+        #[cfg(feature = "ui-smoke")]
+        self.drawn.borrow_mut().clear();
         self.failed.take()
+    }
+
+    /// GPUIに描かせた結果を記録する。
+    fn record(&self, image: &RenderImage, frame: usize, result: gpui::Result<()>) {
+        match result {
+            Ok(()) => {
+                #[cfg(feature = "ui-smoke")]
+                self.drawn.borrow_mut().push(image.id);
+            }
+            Err(_) => {
+                let size = image.size(frame);
+                self.failed.set(Some(Failure {
+                    image: image.id,
+                    size: [u32::from(size.width), u32::from(size.height)],
+                }));
+            }
+        }
     }
 }
 
@@ -119,24 +140,36 @@ pub fn picture(
                 let Some(image) = image else {
                     return;
                 };
-                let size = image.size(frame);
-                let id = image.id;
-                match window.paint_image(
+                let result = window.paint_image(
                     bounds,
                     bounds,
                     Corners::default(),
-                    image,
+                    image.clone(),
                     frame,
                     grayscale,
-                ) {
-                    Ok(()) => {
-                        #[cfg(feature = "ui-smoke")]
-                        unshown.drawn.set(Some(id));
-                    }
-                    Err(_) => unshown.failed.set(Some(Failure {
-                        image: id,
-                        size: [u32::from(size.width), u32::from(size.height)],
-                    })),
+                );
+                unshown.record(&image, frame, result);
+            },
+        )
+        .size_full(),
+    )
+}
+
+/// 元の画像を小片（`tiles`）で、要素の範囲いっぱいに描く。見える小片だけを描き、まだ無い小片の
+/// 範囲にはreduced（元の画像を上限に収めて縮めた画像）の同じ部分を描く。描けなかった画像は
+/// unshownに記録する。位置・大きさ・不透明度は `picture` と同じく返すDivに付ける。
+pub fn tiled(
+    view: crate::tiles::View,
+    reduced: Option<Arc<RenderImage>>,
+    grayscale: bool,
+    unshown: Unshown,
+) -> Div {
+    div().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for (image, result) in view.paint(bounds, reduced.as_ref(), grayscale, window) {
+                    unshown.record(&image, 0, result);
                 }
             },
         )

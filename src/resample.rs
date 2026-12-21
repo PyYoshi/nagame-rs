@@ -408,6 +408,12 @@ impl State {
     pub fn ready_id(&self) -> Option<ImageId> {
         self.ready.as_ref().map(|(_, images)| images[0].id)
     }
+    /// 元の画像を上限に収めて縮めているとき（`reduced`）、縮めた画像の寸法（できる前も決まっている）。
+    /// これより大きく表示するときは、元の画像の小片（`tiles`）で描く。
+    pub fn reduced_size(&self) -> Option<[u32; 2]> {
+        self.reduced?;
+        self.wanted.as_ref().map(|(key, _)| [key.width, key.height])
+    }
     /// 補間済みの画像。台帳とGPU画像の再利用判定に使う。
     pub fn ready_images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
         self.ready.iter().flat_map(|(_, images)| images.iter())
