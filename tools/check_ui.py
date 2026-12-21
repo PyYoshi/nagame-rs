@@ -78,13 +78,28 @@ def main():
                         help='画面に出さず実行する代わりに、今のセッションの画面で実行する（実行中は入力に触れず、ウィンドウを最小化・覆わない）')
     parser.add_argument('--size', type=headless.parse_size, metavar='幅x高さ',
                         help='ヘッドレスの仮想画面の大きさ（既定: %d×%d）' % headless.DEFAULT_SIZE)
+    parser.add_argument('--scale', type=headless.parse_scale, metavar='拡大率',
+                        help='ヘッドレスの仮想の出力の拡大率（例 1.25。Waylandの分数の拡大率の確認に使う。kscreen-doctorが要る）')
     args = parser.parse_args()
-    if args.visible and args.size:
-        parser.error('--size only applies to the headless run')
+    if args.visible and (args.size or args.scale):
+        parser.error('--size and --scale only apply to the headless run')
+    if args.scale and not args.wayland:
+        parser.error('--scale only applies with --wayland')
     if not args.visible and not headless.inside():
         # 画面に出さない表示環境の中で、自分自身を実行し直す。
-        sys.exit(headless.run([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
-                              args.size or headless.DEFAULT_SIZE))
+        script = str(Path(__file__).resolve())
+        code = headless.run([sys.executable, script, *sys.argv[1:]], args.size or headless.DEFAULT_SIZE,
+                            scale=args.scale)
+        # Waylandでは、分数の拡大率でも窓が縮まないことも確かめる（GPUIの画面は物理の画素を切り上げた整数の
+        # 拡大率で割るので、論理の画面より小さい。1100×620は、1920×1080の125%の論理の画面（1536×864）に
+        # 収まり、GPUIの画面（960×540）には収まらない）。
+        if code == 0 and args.wayland and args.scale is None:
+            if shutil.which('kscreen-doctor'):
+                code = headless.run([sys.executable, script, args.binary, '--window-state-only', '--wayland'],
+                                    (1920, 1080), scale=1.25)
+            else:
+                print('SKIP: window state at a fractional scale (kscreen-doctor not found)', flush=True)
+        sys.exit(code)
     binary = Path(args.binary).resolve()
     with tempfile.TemporaryDirectory(prefix='nagame-window-check-') as temporary:
         root = Path(temporary)

@@ -5,8 +5,13 @@
 開かず、フォーカスも奪わず、利用者の入力も届かない。実ウィンドウを使う補助ツール（`check_ui.py`、
 メモリーの計測など）を包むために使う。
 
-使い方: python3 tools/headless.py [--size 幅x高さ] コマンド [引数...]
-必要なもの: kwin_wayland・dbus-run-session・Xwayland・xrdb（KDE Plasmaの環境なら入っている）。
+使い方: python3 tools/headless.py [--size 幅x高さ] [--scale 拡大率] コマンド [引数...]
+必要なもの: kwin_wayland・dbus-run-session・Xwayland・xrdb（KDE Plasmaの環境なら入っている）。`--scale` には
+kscreen-doctorも要る。
+
+`--scale` は、仮想の出力の拡大率（Waylandの分数の拡大率。例 1.25）を、コマンドの前にKWinの出力の設定で変える。
+KWinは125%の出力に整数の `wl_output.scale` 2を送るので、実機の分数の拡大率と同じ形を再現できる
+（`kwin_wayland --scale` は仮想の出力に効かない）。
 
 終了コード: コマンドのもの（シグナルで終わったら128+番号）。必要なものが無ければ127。コマンドが
 始まらなかった、または終わる前に表示環境が終わったときは125（KWinのログの置き場と末尾を出す）。
@@ -80,14 +85,59 @@ def parse_size(text):
     return size
 
 
+# 拡大率の範囲（KWinの出力の設定が受け付ける範囲の内側）。
+SCALE_RANGE = (0.5, 3.0)
+
+
+def parse_scale(text):
+    """`1.25` のような拡大率。argparseのtypeとして使う。"""
+    try:
+        scale = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{text!r}: use a number, e.g. 1.25') from None
+    if not SCALE_RANGE[0] <= scale <= SCALE_RANGE[1]:
+        raise argparse.ArgumentTypeError(f'{text!r}: use {SCALE_RANGE[0]:g} to {SCALE_RANGE[1]:g}')
+    return scale
+
+
 def inside():
     """このプロセスが、`run` が作った表示環境の中で動いているか。"""
     return (os.environ.get(ENV_MARKER) == '1' and os.environ.get('WAYLAND_DISPLAY') == SOCKET
             and os.path.basename(os.environ.get('XDG_RUNTIME_DIR', '')).startswith('nh-'))
 
 
-def missing_tools():
-    return [name for name in REQUIRED if shutil.which(name) is None]
+def missing_tools(scale=None):
+    required = REQUIRED + (('kscreen-doctor',) if scale is not None else ())
+    return [name for name in required if shutil.which(name) is None]
+
+
+def set_scale(scale):
+    """表示環境の中で、仮想の出力（1つ）の拡大率をscaleにし、反映されたことを確かめる。
+
+    専用のセッションバスはサービスを自動起動しないので、kscreen-doctorの後端（KWayland）を
+    プロセスの中で動かす。一覧は標準出力か標準エラーに色付きで出るので、両方を読んで色を除く。
+    KWinは拡大率を1/120の刻みに丸めるので、その差までは同じとみなす。失敗したときは、kscreen-doctorの
+    出力を例外の文言に含める。
+    """
+    env = dict(os.environ, KSCREEN_BACKEND='KWayland', KSCREEN_BACKEND_INPROCESS='1')
+
+    def doctor(*arguments):
+        result = subprocess.run(['kscreen-doctor', *arguments], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors='replace', timeout=20)
+        text = re.sub(r'\x1b\[[0-9;]*m', '', result.stdout + result.stderr)
+        if result.returncode:
+            raise RuntimeError(f'kscreen-doctor {" ".join(arguments)} exited with {result.returncode}: {text.strip()}')
+        return text
+
+    listing = doctor('-o')
+    names = re.findall(r'^Output: \d+ (\S+)', listing, re.M)
+    if len(names) != 1:
+        raise RuntimeError(f'expected one virtual output in kscreen-doctor -o: {listing.strip()}')
+    doctor(f'output.{names[0]}.scale.{scale:g}')
+    listing = doctor('-o')
+    applied = re.findall(r'^\s*Scale: (\S+)', listing, re.M)
+    if len(applied) != 1 or abs(float(applied[0]) - scale) > 1 / 120:
+        raise RuntimeError(f'the output scale is not {scale:g}: {listing.strip()}')
 
 
 def _stat(pid):
@@ -173,8 +223,8 @@ def _forward(path, sink, stop):
             time.sleep(0.05)
 
 
-def run(command, size=DEFAULT_SIZE, cwd=None):
-    """commandを画面に出さない表示環境の中で実行し、終了コードを返す。
+def run(command, size=DEFAULT_SIZE, cwd=None, scale=None):
+    """commandを画面に出さない表示環境の中で実行し、終了コードを返す。scaleは仮想の出力の拡大率（`set_scale`）。
 
     表示環境の起動と後片付けは、専用の子プロセス（見張り役。`supervise`）が行う。見張り役だけがsubreaperに
     なり、表示環境の孤児になった子孫を集めて、終了後に止めて回収する。呼び出し側のプロセスの性質は変えず、
@@ -182,12 +232,12 @@ def run(command, size=DEFAULT_SIZE, cwd=None):
     割り込み（Ctrl+C、SIGTERM、SIGHUP）は見張り役へ渡し、後片付けが済んでから、130（SIGINT）か143を返す。
     終了後に残った子孫を止めたときは、その数と名前を見張り役が標準エラーへ出す。
     """
-    missing = missing_tools()
+    missing = missing_tools(scale)
     if missing:
         print(f'headless: required commands not found: {", ".join(missing)}', file=sys.stderr)
         return 127
     spec = json.dumps({'argv': list(command), 'size': list(size), 'cwd': os.fspath(cwd or os.getcwd()),
-                       'caller': os.getpid()})
+                       'caller': os.getpid(), 'scale': scale})
     process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--supervise', spec],
                                stdin=subprocess.DEVNULL)
     previous = {sig: signal.signal(sig, lambda number, _: process.send_signal(number))
@@ -256,7 +306,8 @@ def supervise(spec):
         control.mkdir(mode=0o700)
         started, status, abort = control / 'started', control / 'status', control / 'abort'
         (control / 'spec.json').write_text(json.dumps({
-            'argv': command, 'cwd': cwd, 'supervisor': os.getpid(), 'dpi': XFT_DPI, 'base': str(base),
+            'argv': command, 'cwd': cwd, 'supervisor': os.getpid(), 'dpi': XFT_DPI, 'scale': spec.get('scale'),
+            'base': str(base),
             'runtime': str(runtime), 'started': str(started), 'abort': str(abort),
             'out': str(base / 'out'), 'err': str(base / 'err'), 'status': str(status),
         }))
@@ -348,7 +399,7 @@ def supervise(spec):
 
 
 def inner(spec_path):
-    """KWinの中で動く側。Xft.dpiを設定してコマンドを実行し、終了コードをファイルへ書く。
+    """KWinの中で動く側。Xft.dpi（と指定があれば出力の拡大率）を設定してコマンドを実行し、終了コードをファイルへ書く。
 
     見張り役が `abort` を作る、または消えたら、コマンドのプロセスグループを止めて終わる。消えた場合
     （強制終了）は、誰も片付けないので、表示環境が終わった後（最大60秒待つ）に一時ディレクトリーも消す。
@@ -360,9 +411,14 @@ def inner(spec_path):
     with open(spec['out'], 'ab') as out, open(spec['err'], 'ab') as err:
         try:
             subprocess.run(['xrdb', '-merge'], input=f'Xft.dpi: {spec["dpi"]}\n'.encode(), check=True)
+            if spec.get('scale') is not None:
+                set_scale(spec['scale'])
+                # 拡大率の設定は `started` の後なので、その間の中止と見張り役の消滅をここで見る。
+                if Path(spec['abort']).exists() or select.select([pidfd], [], [], 0)[0]:
+                    raise RuntimeError('aborted while setting the output scale')
             process = subprocess.Popen(spec['argv'], cwd=spec['cwd'], stdin=subprocess.DEVNULL, stdout=out,
                                        stderr=err, start_new_session=True)
-        except (OSError, subprocess.CalledProcessError) as error:
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             err.write(f'headless: {error}\n'.encode())
             Path(spec['status']).write_text(str(NOT_STARTED))
             return
@@ -401,12 +457,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--size', type=parse_size, default=DEFAULT_SIZE, metavar='幅x高さ',
                         help='仮想画面の大きさ（既定: %d×%d、上限 %d×%d）' % (DEFAULT_SIZE + MAX_SIZE))
+    parser.add_argument('--scale', type=parse_scale, metavar='拡大率',
+                        help='仮想の出力の拡大率（例 1.25。既定は1。kscreen-doctorが要る）')
     parser.add_argument('command', nargs=argparse.REMAINDER, help='実行するコマンドと引数')
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         parser.error('a command is required')
-    sys.exit(run(command, args.size))
+    sys.exit(run(command, args.size, scale=args.scale))
 
 
 if __name__ == '__main__':
