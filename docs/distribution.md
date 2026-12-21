@@ -76,6 +76,16 @@ AppDirにはPNGアイコン・desktopファイル・独自のAppRunと、`usr/sh
 
 WaylandライブラリはホストのGPUドライバーと揃える。古い `libwayland-client` を同梱すると `LD_LIBRARY_PATH` で優先され、ホストの新しいMesaドライバーが必要とするシンボルを提供できない場合がある。実際に `wl_fixes_interface` が解決できず、GPUIが `NoSupportedDeviceFound` で停止したため、linuxdeployの `--exclude-library libwayland-*.so*` で明示的に除外している。ライブラリ構成を変更する際は、古いUbuntu内の描画テストに加え、新しいホストのドライバーでも検証する。
 
+GPUI 0.3.0（描画がbladeからwgpuへ）でも、同梱するライブラリーは変わらない。2026-12-21に、2つのmainでAppImageを作って比べた。
+
+- **比べたもの:** #10のマージ前のmain（`c714d35`、GPUI 0.2.2）と、そのときのmain（`e9ce578`、GPUI 0.3.0）。
+- **同梱するもの・リンクするもの:** 同梱する共有ライブラリーは、どちらも同じ22ファイルだった。本体が直接リンクするライブラリー（NEEDED）も同じだった。
+- **0.3.0で新しく実行時に読み込むもの:** wgpuのOpenGL ESの経路の `libEGL.so.1` と `libwayland-egl.so.1`。どちらもホストのグラフィックスタックのものを使う。Waylandのライブラリーは上の理由で同梱しない。EGLはドライバーの一部なので同梱しない。
+- **明示して同梱しているもの:**
+  - `package.py` は、`libfontconfig.so.1`・`libfreetype.so.6`・`libX11.so.6`・`libX11-xcb.so.1` を明示して同梱している。
+  - fontconfigはPDFの補助プロセスが実行時に読み込み、`libfreetype.so.6` はそのfontconfigが使う。
+  - `libX11.so.6`・`libX11-xcb.so.1` は、どちらの版の本体も名前で読み込まない。ホストのドライバーがこれらを読み込むときは、同梱の版が `LD_LIBRARY_PATH` で優先される。
+
 ```sh
 chmod +x Nagame-0.1.0-x86_64.AppImage
 ./Nagame-0.1.0-x86_64.AppImage /path/to/image.png
