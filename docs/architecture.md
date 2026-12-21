@@ -32,7 +32,7 @@
 | [compare.rs](../src/compare.rs) | `Pair`, `detect`, `opening`, `load`, `Session`, `DiffMap`, `slider_fraction` | 比較モードの組と役割、命名規則からの相方の検出、起動引数の振り分け、組の読み込みと予算の検査、比較中の状態（表示方法・共有の倍率・調整値）、比較バーのスライダーの位置と値、差分マップの作り直し |
 | [compare_ui.rs](../src/compare_ui.rs) | `compare_bar`, `compare_content`, `compare_key`, `compare_command`, `compare_status` | 比較中だけ出す比較バー（表示方法・調整欄・操作ボタン・スライダー）、比較中の描画（表示方法ごとの配置・差分マップ・枠）、固定キー（Tab・Esc）、コマンドの振り分け、スワイプの境界のドラッグ、ステータス |
 | [settings.rs](../src/settings.rs) | `Settings`, `BoundaryAction`, `SortOrder` | 設定値、既定値、正規化、JSONの読み書き |
-| [window_state.rs](../src/window_state.rs) | `WindowState`, `restore_position` | 通常サイズ・位置・最大化の保存、画面変更時の補正、X11の位置復元 |
+| [window_state.rs](../src/window_state.rs) | `WindowState`, `restore_position`, `wayland_displays` | 通常サイズ・位置・最大化の保存、画面変更時の補正（Waylandは各出力の論理の大きさで）、X11の位置復元 |
 | [settings_ui.rs](../src/settings_ui.rs) | `Tab`, `Field`, `Selector` | 設定の下書き編集、候補一覧、キー割り当ての入力 |
 | [bindings.rs](../src/bindings.rs) | `Shortcut`, `defaults` | 割り当て可能な操作と初期キー |
 | [menu_ui.rs](../src/menu_ui.rs) | `Menu`, `command_key` | メニューバー（ファイル・移動・並び順・表示）、右クリックメニュー（`Menu::Context`）、区切り線と✓・●の印、割り当てたキーの表示、メニュー内のキー操作 |
@@ -481,7 +481,17 @@ PNGの生成・更新後は `just optimize-png` でoxipngによる可逆圧縮�
 
 `window-state.json` は `settings.json` と同じディレクトリに置く。起動時に読み込み、欠損・破損時は既定値を使う。`observe_window_bounds` で通常のサイズ・位置と最大化状態をメモリーへ記録し、ウィンドウ破棄・アプリ終了時に一時ファイルからrenameして保存する。リサイズのたびにディスクへ書き込まない。全画面中の変更は記録せず、最大化中も通常の矩形を保持する。
 
-Waylandではグローバル位置を取得・指定できないため、サイズと最大化状態を復元する。ヘッドレスのKWin（`tools/headless.py`）では、GPUI 0.2.2の起動直後の画面の一覧は空、0.3.0は取得済みだった。取得済みなら、保存した矩形を画面内へ補正する。起動直後に出力情報が未取得の場合は保存サイズを維持し、実際の制約はコンポジターのconfigureに任せる。画面情報がある場合は矩形を画面内へ補正する。X11のGPUI 0.3.0はXのスクリーン（全モニターを含む仮想スクリーン）全体を1つの画面として返すため、モニター間の空白領域までは判定しない。
+Waylandではグローバル位置を取得・指定できないため、サイズと最大化状態を復元する。
+
+Waylandで保存した大きさを画面に収めるときは、GPUIの画面の一覧（`cx.displays()`）ではなく、各出力の論理の矩形（`xdg_output` の `logical_position`・`logical_size`）を使う（`window_state::wayland_displays`）。
+- GPUI 0.3.0の画面の大きさは、出力のモード（物理の画素）を整数の `wl_output.scale` で割ったものなので、分数の拡大率では本当の論理の大きさより小さい。
+  - KWinは125%・150%の出力に `scale` 2を送る（125%は実機の4Kと `tools/headless.py --scale` で、150%はヘッドレスで確かめた）。
+  - 例えば3840×2160を125%で使うと、論理の大きさは3072×1728だが、GPUIからは1920×1080に見える。
+  - これに収めると、それより大きい窓が起動のたびに縮んだ（ヘッドレスのKWinの1920×1080・125%で、1100×620が960×540になった）。
+- 論理の矩形は、GPUIとは別の短い接続で読む（装飾の確認の `window_frame` と同じ形）。
+- 読めない（xdg-outputが無い等）ときは画面では収めず、実際の制約はコンポジターのconfigureに任せる（理由は `NAGAME_PROFILE` で出す）。GPUI 0.2.2は起動直後の画面の一覧が空で、同じ扱いだった。GPUIの一覧には戻さない。分数の拡大率では、縮む不具合が戻るため（画面より大きい保存値はコンポジター次第になる）。
+
+X11のGPUI 0.3.0はXのスクリーン（全モニターを含む仮想スクリーン）全体を1つの画面として返すため、モニター間の空白領域までは判定しない。
 
 X11ではGPUIへの初期座標指定がWMの自動配置で変更されるため、マップ後に [EWMHの `_NET_MOVERESIZE_WINDOW`](https://specifications.freedesktop.org/wm/latest/ar01s04.html) を送る。GPUI 0.2.2はX11のraw window handleを実装していなかったため、`x11rb` で `_NET_CLIENT_LIST` と `_NET_WM_PID` から自身のプロセスのウィンドウだけを特定する（0.3.0では実装されたが、この探索は変えていない）。配置の最終判断はWMが行う。GPUI 0.3.0もX11では初期位置をWMへの指示（`WM_NORMAL_HINTS` の位置）にせず、初期最大化も反映しないので、マップ後に最大化する。これらはWaylandでは実行しない。
 

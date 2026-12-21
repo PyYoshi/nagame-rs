@@ -2213,9 +2213,18 @@ fn main() {
         }
         let position_supported = cx.compositor_name() != "Wayland";
         let restore_position = position_supported && window_state.position.is_some();
+        // WaylandのGPUIの画面の大きさは、分数の拡大率では本当の論理の大きさより小さい（物理の
+        // 画素を整数の拡大率で割る）。xdg_outputの論理の大きさで収め、読めなければ画面では収めず
+        // コンポジターに任せる（`restored_bounds` の画面の一覧が無い場合）。
+        let logical = (!position_supported).then(window_state::wayland_displays);
         #[cfg(feature = "ui-smoke")]
         if std::env::var_os("NAGAME_UI_WINDOW_STATE").is_some() {
-            eprintln!("Window restore: {window_state:?}, displays: {displays:?}");
+            eprintln!(
+                "Window restore: {window_state:?}, displays: {displays:?}, logical: {logical:?}"
+            );
+        }
+        if let Some(logical) = logical {
+            displays = logical.unwrap_or_default();
         }
         let bounds = window_state.restored_bounds(&displays, position_supported);
         window_state.size = [bounds.size.width.into(), bounds.size.height.into()];
