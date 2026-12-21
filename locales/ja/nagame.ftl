@@ -221,6 +221,7 @@ status-open-hint = Ctrl+O で画像を開く · ファイルやフォルダを�
 resampling-fallback = { "    " }補間: GPU（サイズ上限）
 
 resampling-pending = { "    " }表示補間中…
+resampling-texture-limit = { "    " }補間: GPUの上限（{ $side }）に合わせて縮小
 
 empty-folder = このフォルダに画像はありません
 
@@ -309,6 +310,7 @@ error-status = エラー: { $error }
 settings-error-status = 設定: { $error }
 
 resampling-error = { "    " }補間: { $error }
+image-unshown = GPUが画像（{ $width }×{ $height }）を描けませんでした（テクスチャの上限を超える等）
 
 window-open-error = ウィンドウを開けません: { $error }
 window-open-no-display = 表示サーバーがありません（WAYLAND_DISPLAY・DISPLAY が未設定か空）

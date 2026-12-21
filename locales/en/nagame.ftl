@@ -222,6 +222,7 @@ status-open-hint = Ctrl+O to open an image · Drop a file or folder
 resampling-fallback = { "    " }Filter: GPU (size limit)
 
 resampling-pending = { "    " }Resampling…
+resampling-texture-limit = { "    " }Filter: reduced to the GPU limit ({ $side })
 
 empty-folder = No images in this folder
 
@@ -313,6 +314,7 @@ error-status = Error: { $error }
 settings-error-status = Settings: { $error }
 
 resampling-error = { "    " }Filter: { $error }
+image-unshown = The GPU could not draw the image ({ $width }×{ $height }), for example because it exceeds the texture limit
 
 window-open-error = Cannot open window: { $error }
 window-open-no-display = no display server (WAYLAND_DISPLAY and DISPLAY are unset or empty)

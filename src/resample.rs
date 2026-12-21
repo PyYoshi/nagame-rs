@@ -53,6 +53,37 @@ impl Algorithm {
         }
     }
 }
+/// 補間の出力の上限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// 出力の全フレームの合計のバイト数。
+    pub bytes: u64,
+    /// GPUが載せられるテクスチャの1辺（`gpu_limit`）。出力の1辺がこれを超えるなら補間しない。
+    /// 元の画像の1辺がこれを超えるなら、元の画像はGPUへ渡せないので、収まるよう縮めて描く。
+    pub side: u32,
+}
+
+/// 集合の画像（先頭のフレーム）の1辺が、GPUのテクスチャの上限を超える。
+pub fn exceeds(sources: &[Arc<RenderImage>], side: u32) -> bool {
+    sources.first().is_some_and(|source| {
+        let size = source.size(0);
+        u32::from(size.width) > side || u32::from(size.height) > side
+    })
+}
+
+/// 元の画像がGPUのテクスチャに載らないときに描く寸法。元の寸法を、縦横比を保ったまま
+/// テクスチャの1辺と出力の上限（全フレームの合計）に収めた最大の寸法（1辺は1以上）。
+fn reduced_size(source: [u32; 2], limits: Limits, frames: u64) -> [u32; 2] {
+    let [width, height] = source.map(|side| f64::from(side.max(1)));
+    let side = f64::from(limits.side.max(1));
+    let bytes = width * height * 4. * frames.max(1) as f64;
+    let scale = (side / width)
+        .min(side / height)
+        .min((limits.bytes as f64 / bytes).sqrt())
+        .min(1.);
+    [width, height].map(|value| ((value * scale).floor() as u32).max(1))
+}
+
 /// 補間対象の画像の集合を識別する。静止画は1枚、アニメーションは全チャンク。
 /// 先頭の `ImageId` は集合ごとに一意で、チャンクの並びは変わらない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +182,66 @@ struct Response {
 }
 
 /// 1枚の画像の全フレームをCPUで補間する。cancelledはフレームごとに確認する。
+/// 面積平均で縮める（GPUのテクスチャに載らない元の画像を、上限に収める）。乗算済みのアルファで
+/// 平均する（透明な画素の色が縁ににじまない）。8bitのまま行ごとに足すので、元の画像の写しや
+/// 浮動小数の作業バッファーを作らない（確保は出力と1行分の和だけ）。bytesはBGRAかRGBA
+/// （色の並びは問わない。アルファは4番目）。sourceより大きい寸法では最近傍で拡大する。
+fn area_average(
+    bytes: &[u8],
+    source: [u32; 2],
+    target: [u32; 2],
+    cancelled: &impl Fn() -> bool,
+) -> Result<image::RgbaImage, String> {
+    let [source_width, source_height] = source.map(|side| side as usize);
+    let [width, height] = target.map(|side| side.max(1) as usize);
+    if source_width == 0 || source_height == 0 || bytes.len() < source_width * source_height * 4 {
+        return Err(tr!("dimensions-invalid"));
+    }
+    // 出力の1列・1行が覆う、元の画像の範囲（終わりを含まない）。
+    let span = |index: usize, output: usize, input: usize| {
+        let start = index * input / output;
+        (start, ((index + 1) * input / output).max(start + 1))
+    };
+    let columns: Vec<_> = (0..width).map(|x| span(x, width, source_width)).collect();
+    let mut output = vec![0u8; width * height * 4];
+    let mut sums = vec![[0u64; 4]; width];
+    for y in 0..height {
+        if y % 32 == 0 && cancelled() {
+            return Err("cancelled".into());
+        }
+        let (top, bottom) = span(y, height, source_height);
+        sums.fill([0; 4]);
+        let rows = &bytes[top * source_width * 4..bottom * source_width * 4];
+        for row in rows.chunks_exact(source_width * 4) {
+            for (sum, &(left, right)) in sums.iter_mut().zip(&columns) {
+                for pixel in row[left * 4..right * 4].as_chunks::<4>().0 {
+                    let alpha = u64::from(pixel[3]);
+                    sum[0] += u64::from(pixel[0]) * alpha;
+                    sum[1] += u64::from(pixel[1]) * alpha;
+                    sum[2] += u64::from(pixel[2]) * alpha;
+                    sum[3] += alpha;
+                }
+            }
+        }
+        let line = &mut output[y * width * 4..(y + 1) * width * 4];
+        let pixels = line.as_chunks_mut::<4>().0.iter_mut();
+        for ((out, sum), &(left, right)) in pixels.zip(&sums).zip(&columns) {
+            let count = ((right - left) * (bottom - top)) as u64;
+            let alpha = (sum[3] + count / 2) / count;
+            if alpha == 0 {
+                continue;
+            }
+            // 色は乗算済みの和をアルファの和で割る（どちらも同じ範囲の和）。
+            for channel in 0..3 {
+                out[channel] = ((sum[channel] + sum[3] / 2) / sum[3]) as u8;
+            }
+            out[3] = alpha as u8;
+        }
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, output)
+        .ok_or_else(|| tr!("dimensions-invalid"))
+}
+
 fn resize(
     source: &RenderImage,
     width: u32,
@@ -165,6 +256,12 @@ fn resize(
         }
         let dimensions = source.size(index);
         let bytes = source.as_bytes(index).ok_or(tr!("frame-missing"))?;
+        if algorithm == Algorithm::Gpu {
+            let size = [u32::from(dimensions.width), u32::from(dimensions.height)];
+            let pixels = area_average(bytes, size, [width, height], &cancelled)?;
+            frames.push(image::Frame::from_parts(pixels, 0, 0, source.delay(index)));
+            continue;
+        }
         let original = image::RgbaImage::from_raw(
             u32::from(dimensions.width),
             u32::from(dimensions.height),
@@ -228,6 +325,9 @@ pub struct State {
     /// CPU補間を選んでいるのに、GPUで拡大縮小している（出力が上限を超える、全フレームを
     /// 保持していないアニメーション、逼迫の段階2）。ステータスバーに表示する。
     pub fallback: bool,
+    /// 元の画像の1辺がGPUのテクスチャの上限（値）を超えるので、上限に収めて縮めた画像を描く。
+    /// 縮めた画像ができるまで、元の画像は描かない（GPUIが描けない）。ステータスバーに表示する。
+    pub reduced: Option<u32>,
     pub error: Option<String>,
 }
 impl Default for State {
@@ -294,6 +394,7 @@ impl Default for State {
             sent: false,
             ready: None,
             fallback: false,
+            reduced: None,
             error: None,
         }
     }
@@ -320,6 +421,7 @@ impl State {
         self.sent = false;
         self.error = None;
         self.fallback = false;
+        self.reduced = None;
         if let Some((_, images)) = self.ready.take() {
             retired.extend(images.iter().cloned());
         }
@@ -330,27 +432,79 @@ impl State {
             self.clear(retired);
         }
         self.fallback = fallback;
+        self.reduced = None;
     }
     /// sourcesの補間済み画像があれば返す。なければ元画像をGPUで拡大縮小して表示する。
-    /// limitは出力の全フレーム合計の上限。vectorのページを元画像より大きく表示するときは、
-    /// 方式によらず表示解像度で描き直す（helpersのPDFの補助プロセスで描く）。
+    /// vectorのページを元画像より大きく表示するときは、方式によらず表示解像度で描き直す
+    /// （helpersのPDFの補助プロセスで描く）。元の画像の1辺がGPUのテクスチャの上限を超えるときは、
+    /// 表示の寸法・方式・逼迫によらず、上限に収めて縮めた画像を作る（`reduced`。できるまでNoneを
+    /// 返し、呼び出し側は元の画像を描かない）。
     pub fn prepare(
         &mut self,
         sources: &[Arc<RenderImage>],
         target: [u32; 2],
         algorithm: Algorithm,
-        limit: u64,
+        limits: Limits,
         vector: Option<(&Vector, &Arc<Helpers>)>,
         retired: &mut Vec<Arc<RenderImage>>,
     ) -> Option<Images> {
-        let [width, height] = target;
         let frames: u64 = sources.iter().map(|s| s.frame_count() as u64).sum();
+        let original = sources.first()?.size(0);
+        if exceeds(sources, limits.side) {
+            // 元の画像はGPUへ渡せない。表示の寸法と方式によらず、テクスチャの1辺と補間の上限に
+            // 収まる最大の寸法へ、面積平均で1回だけ縮める（倍率や窓の大きさを変えても作り直さない）。
+            // それと違う大きさの表示は、縮めた画像をGPUで拡大縮小する。
+            let [width, height] = reduced_size(
+                [u32::from(original.width), u32::from(original.height)],
+                limits,
+                frames,
+            );
+            // 予算（補間の上限）は1秒ごとに求め直すので、少し動くたびに作り直さない。今の縮めた
+            // 画像が上限に収まり、新しい最大の寸法の面積の半分以上あれば使い続ける。
+            if let Some((ready, images)) = &self.ready
+                && ready.source == sources[0].id
+                && ready.count == sources.len()
+                && ready.algorithm == Algorithm::Gpu
+                && !ready.vector
+                && self.wanted.as_ref().map(|(k, _)| *k) == Some(*ready)
+                && ready.width <= limits.side
+                && ready.height <= limits.side
+                && u64::from(ready.width) * u64::from(ready.height) * 4 * frames <= limits.bytes
+                && u64::from(ready.width) * u64::from(ready.height) * 2
+                    >= u64::from(width) * u64::from(height)
+            {
+                self.fallback = false;
+                self.reduced = Some(limits.side);
+                return Some(images.clone());
+            }
+            let key = Key {
+                source: sources[0].id,
+                count: sources.len(),
+                width,
+                height,
+                algorithm: Algorithm::Gpu,
+                vector: false,
+            };
+            if self.wanted.as_ref().map(|(k, _)| *k) != Some(key) {
+                self.clear(retired);
+                self.since = Instant::now();
+                self.wanted = Some((key, sources.into()));
+            }
+            self.fallback = false;
+            self.reduced = Some(limits.side);
+            return self
+                .ready
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, images)| images.clone());
+        }
+        self.reduced = None;
+        let [width, height] = target;
         let fallback = width == 0
             || height == 0
-            || width > 16384
-            || height > 16384
-            || u64::from(width) * u64::from(height) * 4 * frames > limit;
-        let original = sources.first()?.size(0);
+            || width > limits.side
+            || height > limits.side
+            || u64::from(width) * u64::from(height) * 4 * frames > limits.bytes;
         // 丸めによる1画素程度の拡大では描き直さない。
         let enlarged = width as f32 > u32::from(original.width) as f32 * 1.02
             || height as f32 > u32::from(original.height) as f32 * 1.02;
@@ -459,9 +613,164 @@ impl Drop for State {
 
 #[cfg(test)]
 mod tests {
-    use super::{Algorithm, Helpers, Vector, redraw, resize};
+    use super::{Algorithm, Helpers, Limits, Vector, redraw, resize};
     use crate::pdf;
     use gpui::RenderImage;
+
+    /// 出力のバイト数の上限だけを決め、テクスチャの1辺は上限が分からないときの値にする。
+    fn limits(bytes: u64) -> Limits {
+        Limits {
+            bytes,
+            side: crate::gpu_limit::UNKNOWN,
+        }
+    }
+
+    /// 補間の結果が届くまで待つ。
+    fn wait_ready(state: &mut super::State, retired: &mut Vec<std::sync::Arc<RenderImage>>) {
+        use std::time::{Duration, Instant};
+        state.since = Instant::now() - Duration::from_millis(100);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.ready_id().is_none() && state.error.is_none() && Instant::now() < deadline {
+            state.tick(retired);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_area_average_premultiplies_alpha_and_keeps_transparent_pixels_empty() {
+        use super::area_average;
+        let never = || false;
+        // 2×2 → 1×1: 不透明な赤と、透明な画素（色は緑）3つ。色は赤のまま、アルファは1/4。
+        let mut bytes = vec![0u8; 2 * 2 * 4];
+        bytes[..4].copy_from_slice(&[255, 0, 0, 255]);
+        for pixel in bytes[4..].as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[0, 255, 0, 0]);
+        }
+        let output = area_average(&bytes, [2, 2], [1, 1], &never).unwrap();
+        assert_eq!(output.get_pixel(0, 0).0, [255, 0, 0, 64]);
+        // 4×1 → 2×1: 左の2画素は不透明な青と白の平均、右の2画素は透明なので空。
+        let bytes = [0, 0, 255, 255, 255, 255, 255, 255, 9, 9, 9, 0, 9, 9, 9, 0];
+        let output = area_average(&bytes, [4, 1], [2, 1], &never).unwrap();
+        assert_eq!(output.get_pixel(0, 0).0, [128, 128, 255, 255]);
+        assert_eq!(output.get_pixel(1, 0).0, [0, 0, 0, 0]);
+        // 中止を確かめる。
+        assert!(area_average(&bytes, [4, 1], [2, 1], &|| true).is_err());
+    }
+
+    #[test]
+    fn images_larger_than_the_gpu_texture_are_reduced_to_fit_whatever_the_algorithm() {
+        use super::{State, exceeds, reduced_size};
+        use std::sync::Arc;
+        let source = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(300, 60, image::Rgba([200, 30, 20, 255])),
+        )]));
+        let sources = std::slice::from_ref(&source);
+        let side = 100;
+        let limits = Limits {
+            bytes: 64 << 20,
+            side,
+        };
+        assert!(exceeds(sources, side));
+        assert!(!exceeds(sources, 300));
+        // 表示の寸法がテクスチャに収まればその寸法、収まらなければ縦横比を保って1辺に収める。
+        assert_eq!(reduced_size([90, 18], limits, 1), [90, 18]);
+        assert_eq!(reduced_size([600, 120], limits, 1), [100, 20]);
+        // 出力の上限（全フレームの合計）にも収める。
+        let small = Limits {
+            bytes: 50 * 10 * 4 * 2,
+            side,
+        };
+        assert_eq!(reduced_size([100, 20], small, 2), [50, 10]);
+        for algorithm in [Algorithm::Gpu, Algorithm::Nearest, Algorithm::Lanczos3] {
+            let mut state = State::default();
+            let mut retired = Vec::new();
+            // 縮めた画像ができるまでは何も返さず（元の画像は描けない）、縮めていることを示す。
+            assert!(
+                state
+                    .prepare(sources, [600, 120], algorithm, limits, None, &mut retired)
+                    .is_none()
+            );
+            assert_eq!(state.reduced, Some(side));
+            assert!(!state.fallback);
+            assert!(state.pending());
+            wait_ready(&mut state, &mut retired);
+            let output = state
+                .prepare(sources, [600, 120], algorithm, limits, None, &mut retired)
+                .unwrap();
+            let size = output[0].size(0);
+            assert_eq!(
+                [u32::from(size.width), u32::from(size.height)],
+                [100, 20],
+                "{algorithm:?}"
+            );
+            assert_eq!(state.reduced, Some(side));
+            // 縮める寸法は表示の寸法によらないので、倍率を変えても作り直さない。
+            let again = state
+                .prepare(sources, [50, 10], algorithm, limits, None, &mut retired)
+                .unwrap();
+            assert_eq!(again[0].id, output[0].id);
+            assert!(!state.pending());
+            // 上限が少し動いても（新しい最大140×28の面積の半分以上あり、上限に収まる）作り直さない。
+            let wider = Limits {
+                side: 140,
+                ..limits
+            };
+            let kept = state
+                .prepare(sources, [600, 120], algorithm, wider, None, &mut retired)
+                .unwrap();
+            assert_eq!(kept[0].id, output[0].id);
+            assert!(!state.pending());
+            // 大きく広がれば（200×40の面積の半分未満）作り直す。
+            let roomier = Limits {
+                side: 200,
+                ..limits
+            };
+            assert!(
+                state
+                    .prepare(sources, [600, 120], algorithm, roomier, None, &mut retired)
+                    .is_none()
+            );
+            assert!(state.pending());
+            // 上限に収まらなくなれば作り直す。
+            let narrower = Limits { side: 90, ..limits };
+            assert!(
+                state
+                    .prepare(sources, [600, 120], algorithm, narrower, None, &mut retired)
+                    .is_none()
+            );
+            wait_ready(&mut state, &mut retired);
+            let output = state
+                .prepare(sources, [600, 120], algorithm, narrower, None, &mut retired)
+                .unwrap();
+            let size = output[0].size(0);
+            assert_eq!([u32::from(size.width), u32::from(size.height)], [90, 18]);
+            retired.clear();
+            // 画像を手放すと、縮めている状態も消える（読み込み中に古い表示を残さない）。
+            state.clear(&mut retired);
+            assert_eq!(state.reduced, None);
+            assert_eq!(retired.len(), 1);
+            retired.clear();
+            // 上限が元の画像より大きければ、従来どおりGPUで拡大縮小する（補間しない）。
+            let roomy = Limits {
+                side: 300,
+                ..limits
+            };
+            assert!(
+                state
+                    .prepare(
+                        sources,
+                        [600, 120],
+                        Algorithm::Gpu,
+                        roomy,
+                        None,
+                        &mut retired
+                    )
+                    .is_none()
+            );
+            assert_eq!(state.reduced, None);
+            assert!(!state.pending());
+        }
+    }
 
     #[test]
     fn pdf_spreads_are_redrawn_side_by_side_at_one_scale() {
@@ -537,7 +846,14 @@ mod tests {
         let mut retired = Vec::new();
         assert!(
             state
-                .prepare(sources, [16, 16], Algorithm::Gpu, limit, None, &mut retired)
+                .prepare(
+                    sources,
+                    [16, 16],
+                    Algorithm::Gpu,
+                    limits(limit),
+                    None,
+                    &mut retired
+                )
                 .is_none()
         );
         assert!(!state.pending());
@@ -545,7 +861,7 @@ mod tests {
             sources,
             [16, 16],
             Algorithm::Nearest,
-            limit,
+            limits(limit),
             None,
             &mut retired,
         );
@@ -556,7 +872,7 @@ mod tests {
             sources,
             [24, 24],
             Algorithm::Linear,
-            limit,
+            limits(limit),
             None,
             &mut retired,
         );
@@ -573,7 +889,7 @@ mod tests {
                 sources,
                 [24, 24],
                 Algorithm::Linear,
-                limit,
+                limits(limit),
                 None,
                 &mut retired,
             )
@@ -586,7 +902,7 @@ mod tests {
                     sources,
                     [u32::MAX, u32::MAX],
                     Algorithm::Lanczos3,
-                    limit,
+                    limits(limit),
                     None,
                     &mut retired
                 )
@@ -602,7 +918,7 @@ mod tests {
                     sources,
                     [24, 24],
                     Algorithm::Linear,
-                    24 * 24 * 4 - 1,
+                    limits(24 * 24 * 4 - 1),
                     None,
                     &mut retired
                 )
@@ -634,7 +950,7 @@ mod tests {
                     &sources,
                     [8, 8],
                     Algorithm::Nearest,
-                    8 * 8 * 4 * 4,
+                    limits(8 * 8 * 4 * 4),
                     None,
                     &mut retired
                 )
@@ -651,7 +967,7 @@ mod tests {
                 &sources,
                 [8, 8],
                 Algorithm::Nearest,
-                8 * 8 * 4 * 4,
+                limits(8 * 8 * 4 * 4),
                 None,
                 &mut retired,
             )

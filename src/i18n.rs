@@ -252,6 +252,20 @@ pub fn resampling_error(error: &str) -> String {
     tr!("resampling-error", error = error)
 }
 
+/// 元の画像がGPUのテクスチャの上限を超えるので、上限に収めて縮めて表示している。
+pub fn texture_reduced(side: u32) -> String {
+    tr!("resampling-texture-limit", side = grouped(u64::from(side)))
+}
+
+/// GPUIが画像を描けなかった（テクスチャの上限を超えた等）。
+pub fn image_unshown(size: [u32; 2]) -> String {
+    tr!(
+        "image-unshown",
+        width = grouped(u64::from(size[0])),
+        height = grouped(u64::from(size[1]))
+    )
+}
+
 pub fn window_open_error(error: &str) -> String {
     tr!("window-open-error", error = error)
 }
@@ -542,6 +556,7 @@ mod tests {
                 "current",
                 "diff",
                 "max",
+                "side",
             ] {
                 args.set(key, "test {literal}");
             }

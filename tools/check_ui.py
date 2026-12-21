@@ -104,6 +104,8 @@ def main():
         env.pop('NAGAME_UI_ANIMATION', None)
         env.pop('NAGAME_UI_PDF', None)
         env.pop('NAGAME_UI_STILL', None)
+        env.pop('NAGAME_UI_TEXTURE', None)
+        env.pop('NAGAME_UI_TEXTURE_LIMIT', None)
         env.pop('NAGAME_UI_COMPARE', None)
         env.pop('NAGAME_UI_COMPARE_LAUNCH', None)
         env.pop('NAGAME_UI_COMPARE_BAR', None)
@@ -186,6 +188,12 @@ def main():
         png(stills / '07', 40, 30, (30, 160, 90, 255))
         (stills / 'notes').write_text('not an image\n')
         run(stills / '01.png', {'NAGAME_UI_STILL': '1'})
+        # GPUのテクスチャの上限を64に下げ、それを超える200×120の画像を縮めて描くこと。続けて実際の
+        # 上限を超える画像をGPUIに描かせ、文言が出ること。
+        textures = root / 'textures'
+        textures.mkdir()
+        png(textures / 'wide.png', 200, 120, (200, 120, 40, 255), [(10, 10, 20, 12, (30, 60, 200, 255))])
+        run(textures / 'wide.png', {'NAGAME_UI_TEXTURE': '1', 'NAGAME_UI_TEXTURE_LIMIT': '64'})
         # 比較モード: 基準、矩形（10×6）と離れた1画素だけ違う現在、差分画像の組。
         shots = root / 'shots'
         shots.mkdir()

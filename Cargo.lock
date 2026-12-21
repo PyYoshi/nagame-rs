@@ -3361,10 +3361,12 @@ dependencies = [
  "libc",
  "nagame-codec",
  "nagame-helper",
+ "pollster",
  "rust-embed",
  "serde",
  "serde_json",
  "wayland-client",
+ "wgpu",
  "x11rb",
 ]
 
