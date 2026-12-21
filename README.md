@@ -126,13 +126,35 @@ Visual Regression Test（VRT）が失敗したときに残る基準（expected�
 
 ## ビルド環境
 
-Rust 1.100以降が必要です。Rust 1.100.1、GPUI 0.3.0 でビルド・テストしています（0.2.2のX11では、起動の約1.7%で窓の写像の通知が処理されないまま残り、入力が届くまで画面が更新されないことがありました。ヘッドレスの300回の起動で、0.2.2は5回、0.3.0は0回です）。依存は `Cargo.lock` に固定しています。LinuxではVulkan対応環境（GPUI 0.3.0の描画（wgpu）はVulkanを優先し、無ければOpenGL ESを使う。OpenGL ESでの動作は未確認）、WaylandまたはX11、Fontconfig、FreeType、xkbcommon関連とlibheifの開発ライブラリが必要です。AVIF用AV1デコーダーとHEIC用HEVCデコーダーも必要です。
+Rust 1.100以降が必要です。Rust 1.100.1、GPUI 0.3.0 でビルド・テストしています（0.2.2のX11では、起動の約1.7%で窓の写像の通知が処理されないまま残り、入力が届くまで画面が更新されないことがありました。ヘッドレスの300回の起動で、0.2.2は5回、0.3.0は0回です）。依存は `Cargo.lock` に固定しています。
+
+ビルドに要るのは、Cコンパイラー・pkg-config と、次の開発ライブラリです。
+
+- libheif（pkg-configの `libheif.pc` が要求するzlib等も含む）
+- xkbcommon・xkbcommon-x11
+- xcb
+
+FontconfigとFreeTypeの開発ライブラリは要りません。Fontconfigは実行時に読み込み、FreeTypeはシステムに無ければ同梱のソースからビルドします。Waylandのライブラリも実行時に読み込みます。
 
 Fedora/Nobara系の開発用パッケージ例：
 
 ```sh
 sudo dnf install libheif-devel libxkbcommon-x11-devel
 ```
+
+Ubuntu 24.04の開発用パッケージ例（UbuntuのlibheifのパッケージはzlibをRequires.privateに挙げながら依存に含めないので、`zlib1g-dev` も入れます）：
+
+```sh
+sudo apt install build-essential pkg-config libheif-dev zlib1g-dev libxkbcommon-x11-dev
+```
+
+実行に要るものは次のとおりです。
+
+- **描画:** Vulkanのドライバー、またはOpenGL ES（EGL）。GPUI 0.3.0の描画（wgpu）はVulkanを優先し、無ければOpenGL ESを使います。OpenGL ESでの動作は未確認です。
+- **表示環境:** WaylandまたはX11。xkbcommon・xkbcommon-x11・xcbはリンクしているので、Waylandでも要ります。
+- **画像の復号:** libheifと、AVIF用のAV1デコーダー・HEIC用のHEVCデコーダーのプラグイン。
+- **PDF:** PDFium（下記）。
+- **Fontconfig（任意）:** PDFに埋め込まれていないフォントの代わりを選ぶのに使います。読み込めなければ、PDFium既定のフォント探索を使います。
 
 通常のビルドコマンドは以下です。
 

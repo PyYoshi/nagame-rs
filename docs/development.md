@@ -6,6 +6,8 @@
 
 検証済み環境はRust 1.100.1、Nobara/Fedora系Linux。`Cargo.toml` の `rust-version` もこの版（1.100）に合わせる。Nagameはライブラリーではないので、検証していない古いRustとの互換性は保たない。配布用のRustを更新するときは `rust-version` も上げ、CargoがMSRVを理由に依存の更新を止めないようにする。GPUIは0.3.0に固定し（プラットフォームは `gpui_platform` の `x11`・`wayland`）、依存は `Cargo.lock` に従う。開発ビルドも画像処理の速度を保つため最適化を有効にしている。表示にはWaylandまたはX11と、Vulkanが必要（GPUI 0.3.0の描画はwgpuで、Linuxでは `Backends::VULKAN | Backends::GL` からアダプターを選び、Vulkanを優先する。Vulkanが無くOpenGL ESだけの環境で動くかは未確認）。
 
+READMEのビルドに要るライブラリーは、2026-12-21に、FontconfigとFreeTypeの開発パッケージを入れないUbuntu 24.04のコンテナー（`build-essential`・`pkg-config`・`libheif-dev`・`zlib1g-dev`・`libxkbcommon-x11-dev` だけ）で、ホストのRust 1.100.1とレジストリーを読み込んで `cargo build --locked --offline` が通ることで確かめた。`freetype-sys` は同梱のソースからビルドされた。`yeslogic-fontconfig-sys` は `nagame-codec` が有効にする `dlopen` で、ビルドではライブラリーを探さない。`zlib1g-dev` を除くと、libheifの `.pc` が要求するzlibが見つからずに失敗し、xkbcommonの開発パッケージを除くとリンクで失敗した。できたバイナリーが直接リンクするのは、xkbcommon・xkbcommon-x11・xcb・libheifとlibcの類で、ホストのビルドと同じ（Wayland・Vulkan・EGL・fontconfig・PDFiumは実行時に読み込む）。
+
 ```sh
 cargo build --locked
 ./target/debug/nagame /path/to/image.jpg
