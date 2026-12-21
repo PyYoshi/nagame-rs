@@ -84,6 +84,125 @@ pub fn restore_position(window: &gpui::Window, origin: gpui::Point<Pixels>) -> R
     Ok(())
 }
 
+/// Waylandの各出力の論理の矩形（`xdg_output` の位置と大きさ。論理ピクセル）。GPUIとは別の短い
+/// 接続で読む。xdg-outputが無い・読めない・矩形が1つも無ければNone（理由は `NAGAME_PROFILE` で
+/// 標準エラーへ出す）。
+///
+/// GPUI 0.3.0の画面の大きさ（`cx.displays()`）は、出力のモード（物理の画素）を整数の
+/// `wl_output.scale` で割ったものなので、分数の拡大率では本当の論理の大きさより小さくなる
+/// （KWinは125%の出力に `scale` 2を送るので、3840×2160の画面が1920×1080になる）。窓の大きさを
+/// 画面に収めるときは、こちらを使う。
+pub fn wayland_displays() -> Option<Vec<Bounds<Pixels>>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle, delegate_noop,
+            globals::{GlobalListContents, registry_queue_init},
+            protocol::{
+                wl_output::WlOutput,
+                wl_registry::{self, WlRegistry},
+            },
+        };
+        use wayland_protocols::xdg::xdg_output::zv1::client::{
+            zxdg_output_manager_v1::ZxdgOutputManagerV1,
+            zxdg_output_v1::{self, ZxdgOutputV1},
+        };
+        /// 出力ごとの論理の位置と大きさ（届いたものだけ）。
+        struct Outputs(Vec<Logical>);
+        delegate_noop!(Outputs: ignore WlOutput);
+        delegate_noop!(Outputs: ignore ZxdgOutputManagerV1);
+        impl Dispatch<WlRegistry, GlobalListContents> for Outputs {
+            fn event(
+                _: &mut Self,
+                _: &WlRegistry,
+                _: wl_registry::Event,
+                _: &GlobalListContents,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZxdgOutputV1, usize> for Outputs {
+            fn event(
+                outputs: &mut Self,
+                _: &ZxdgOutputV1,
+                event: zxdg_output_v1::Event,
+                index: &usize,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                let Some(output) = outputs.0.get_mut(*index) else {
+                    return;
+                };
+                match event {
+                    zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                        output.position = Some([x, y]);
+                    }
+                    zxdg_output_v1::Event::LogicalSize { width, height } => {
+                        output.size = Some([width, height]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let read = || -> Result<Vec<Logical>, Box<dyn std::error::Error>> {
+            let connection = Connection::connect_to_env()?;
+            let (globals, mut queue) = registry_queue_init::<Outputs>(&connection)?;
+            let handle = queue.handle();
+            let manager: ZxdgOutputManagerV1 = globals.bind(&handle, 1..=3, ())?;
+            let outputs: Vec<WlOutput> = globals.contents().with_list(|list| {
+                list.iter()
+                    .filter(|global| global.interface == "wl_output")
+                    .map(|global| globals.registry().bind(global.name, 1, &handle, ()))
+                    .collect()
+            });
+            let mut state = Outputs(vec![Logical::default(); outputs.len()]);
+            for (index, output) in outputs.iter().enumerate() {
+                manager.get_xdg_output(output, &handle, index);
+            }
+            // 論理の位置と大きさは、xdg_outputを作った直後に送られる。作ったオブジェクトは、
+            // 接続を閉じればコンポジターが片付ける。
+            queue.roundtrip(&mut state)?;
+            Ok(state.0)
+        };
+        let displays = match read() {
+            Ok(outputs) => logical_bounds(&outputs),
+            Err(error) => {
+                if std::env::var_os("NAGAME_PROFILE").is_some() {
+                    eprintln!("wayland outputs: {error}");
+                }
+                Vec::new()
+            }
+        };
+        (!displays.is_empty()).then_some(displays)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    None
+}
+
+/// xdg_outputから届いた、1つの出力の論理の位置と大きさ。
+#[derive(Clone, Copy, Debug, Default)]
+struct Logical {
+    position: Option<[i32; 2]>,
+    size: Option<[i32; 2]>,
+}
+
+/// 位置と大きさの両方が届き、大きさが正の出力の矩形。
+fn logical_bounds(outputs: &[Logical]) -> Vec<Bounds<Pixels>> {
+    outputs
+        .iter()
+        .filter_map(|output| {
+            let ([x, y], [width, height]) = output.position.zip(output.size)?;
+            (width > 0 && height > 0).then(|| {
+                Bounds::new(
+                    point(px(x as f32), px(y as f32)),
+                    size(px(width as f32), px(height as f32)),
+                )
+            })
+        })
+        .collect()
+}
+
 /// 次回の起動で復元するウィンドウの状態。最大化・全画面の間も、通常時の大きさと位置を保つ。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -330,6 +449,55 @@ mod tests {
             state.restored_bounds(&displays, true),
             bounds(460., 170., 1000., 740.)
         );
+        // Waylandの分数の拡大率（1920×1080の出力を125%）。GPUIの画面は物理の画素を整数の拡大率2で
+        // 割った960×540で、それに収めると縮む。xdg_outputの論理の大きさ（1536×864）なら保つ。
+        let wayland = WindowState {
+            size: [1100., 620.],
+            position: None,
+            maximized: false,
+        };
+        assert_eq!(
+            wayland.restored_bounds(&[bounds(0., 0., 1536., 864.)], false),
+            bounds(218., 122., 1100., 620.)
+        );
+        assert_eq!(
+            wayland
+                .restored_bounds(&[bounds(0., 0., 960., 540.)], false)
+                .size,
+            size(px(960.), px(540.))
+        );
+    }
+
+    #[test]
+    fn logical_outputs_need_a_position_and_a_positive_size() {
+        let outputs = [
+            Logical {
+                position: Some([0, 0]),
+                size: Some([3072, 1728]),
+            },
+            Logical {
+                position: Some([3072, 0]),
+                size: Some([1536, 864]),
+            },
+            // 届かなかった・大きさが0の出力は除く。
+            Logical {
+                position: None,
+                size: Some([800, 600]),
+            },
+            Logical {
+                position: Some([0, 0]),
+                size: None,
+            },
+            Logical {
+                position: Some([0, 0]),
+                size: Some([0, 600]),
+            },
+        ];
+        assert_eq!(
+            logical_bounds(&outputs),
+            [bounds(0., 0., 3072., 1728.), bounds(3072., 0., 1536., 864.)]
+        );
+        assert!(logical_bounds(&[]).is_empty());
     }
 
     #[test]

@@ -37,6 +37,9 @@ x11rb = { version = "0.13", default-features = false }
 # Waylandのコンポジターがサーバー側装飾（xdg-decoration）を提供するかを起動時に調べる
 # （src/window_frame.rs）。GPUI 0.3.0（gpui_platform_linux）と同じ0.31系。
 wayland-client = "0.31"
+# 起動時に、Waylandの各出力の論理の大きさ（xdg-output）を読む（src/window_state.rs）。GPUI 0.3.0
+# （gpui_platform_linux）が同じ0.32系を client・staging・unstable で使うので、新しいクレートは入らない。
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # GPUIが選んだGPUのテクスチャの上限を読む（src/gpu_limit.rs）。GPUI 0.3.0（gpui_renderer_wgpu）
 # と同じ版で、featureもその一部だけにして、別の版や新しいクレートを入れない。
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "vulkan", "gles"] }

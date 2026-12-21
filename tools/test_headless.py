@@ -172,6 +172,22 @@ class Headless(unittest.TestCase):
             with self.assertRaises(Exception):
                 headless.parse_size(bad)
 
+    def test_scale_is_validated(self):
+        self.assertEqual(headless.parse_scale('1.25'), 1.25)
+        self.assertEqual(headless.parse_scale('3'), 3.0)
+        for bad in ('', 'x', '0.4', '3.5', 'nan', '-1'):
+            with self.assertRaises(Exception):
+                headless.parse_scale(bad)
+
+    @unittest.skipUnless(headless.shutil.which('kscreen-doctor') and headless.shutil.which('wayland-info'),
+                         'kscreen-doctor and wayland-info are required')
+    def test_scale_reaches_wayland_clients_as_a_rounded_up_integer(self):
+        # 125%の出力は、論理の大きさが1/1.25になり、wl_outputの整数の拡大率は2に切り上がる（実機のKWinと同じ形）。
+        code, err = run_capturing_stderr(
+            ['sh', '-c', 'wayland-info | grep -q "scale: 2," && wayland-info | grep -q "logical_width: 1536, logical_height: 864"'],
+            size=(1920, 1080), scale=1.25)
+        self.assertEqual(code, 0, err)
+
 
 if __name__ == '__main__':
     unittest.main()
