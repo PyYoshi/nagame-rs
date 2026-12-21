@@ -125,7 +125,7 @@ PDF対応の段階2（fontconfigによる代替フォント、補助プロセス
 
 2026-12-09の依存更新（Rust 1.100.1、PDFium `chromium/8193`、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.599.0、Cargoの依存）の後にも、`just dist-test`（単体テスト77件）、`just dist-check-appimage`、`just dist-check-appimage-host` が成功した。
 
-2026-12-20の依存更新（PDFium `chromium/8206`、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.608.0、Cargoの依存）の後にも、`just dist-test`（ワークスペースの単体テスト272件）と `just dist-check-appimage` が成功した。この日、`avif_and_heic_decode_real_encoded_images` は配布用のコンテナー（libheif 1.17）でAVIFの向きを確かめなくなった（libheif 1.18まではAV1で向きを書かないため。[開発・検証](development.md) のテストの表）。`just dist-check-appimage-host` は利用者の環境で確認する。
+2026-12-20の依存更新（PDFium `chromium/8206`、Ubuntu 24.04のベースイメージのdigest、aquaの標準レジストリv4.608.0、Cargoの依存）の後にも、`just dist-test`（ワークスペースの単体テスト272件）と `just dist-check-appimage` が成功した。この日、`avif_and_heic_decode_real_encoded_images` は配布用のコンテナー（libheif 1.17）でAVIFの向きを確かめなくなった（libheif 1.18まではAV1で向きを書かないため。[開発・検証](development.md) のテストの表）。`just dist-check-appimage-host` はまだ流していない。代わりに2026-12-21、拡張子のないファイルの対応（#16）と依存の更新（#17）を取り込んだmainのAppImageを利用者の環境で手動で確かめた。確かめたのは、拡張子のないファイルを開けることと、同じフォルダの拡張子のないファイルへ続けて送れること。
 
 `readelf --version-info` でバイナリが要求するGLIBCシンボルの最大版は2.39だった（2026-11-18・2026-11-27・2026-12-09・2026-12-20の更新後も同じ）。バイナリに開発ディレクトリの絶対パスが含まれないことも確認した。
 
